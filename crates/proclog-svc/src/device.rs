@@ -1,10 +1,11 @@
 //! `\\.\ProcLog` デバイスとの通信 (Win32 API の薄いラッパ)
 
-use std::{io, mem::size_of, ptr, time::Duration};
+use std::{io, marker::PhantomData, mem::size_of, ptr, time::Duration};
 
 use proclog_common::{
-    IOCTL_PROCLOG_READ_EVENTS, IOCTL_PROCLOG_REGISTER_EVENT, PROTOCOL_VERSION, ProcessEvent,
-    ReadEventsHeader, USER_DEVICE_PATH,
+    FileEvent, IOCTL_PROCLOG_READ_EVENTS, IOCTL_PROCLOG_READ_FILE_EVENTS,
+    IOCTL_PROCLOG_REGISTER_EVENT, PROTOCOL_VERSION, ProcessEvent, ReadEventsHeader,
+    USER_DEVICE_PATH,
 };
 use windows_sys::Win32::{
     Foundation::{
@@ -91,14 +92,30 @@ impl Device {
         }
     }
 
-    /// 溜まっているイベントを `buf` に入るだけ取り出す
+    /// 溜まっているプロセスイベントを `buf` に入るだけ取り出す
     pub fn read_events<'a>(
         &self,
-        buf: &'a mut EventBuffer,
+        buf: &'a mut EventBuffer<ProcessEvent>,
     ) -> io::Result<(ReadEventsHeader, &'a [ProcessEvent])> {
+        self.read(IOCTL_PROCLOG_READ_EVENTS, buf)
+    }
+
+    /// 溜まっているファイル操作イベントを `buf` に入るだけ取り出す
+    pub fn read_file_events<'a>(
+        &self,
+        buf: &'a mut EventBuffer<FileEvent>,
+    ) -> io::Result<(ReadEventsHeader, &'a [FileEvent])> {
+        self.read(IOCTL_PROCLOG_READ_FILE_EVENTS, buf)
+    }
+
+    fn read<'a, T>(
+        &self,
+        code: u32,
+        buf: &'a mut EventBuffer<T>,
+    ) -> io::Result<(ReadEventsHeader, &'a [T])> {
         let returned = ioctl(
             self.file.0,
-            IOCTL_PROCLOG_READ_EVENTS,
+            code,
             ptr::null(),
             0,
             buf.as_mut_ptr(),
@@ -135,22 +152,28 @@ fn ioctl(
     Ok(returned as usize)
 }
 
-/// `ReadEventsHeader` + `ProcessEvent` × N を受け取る、8 バイト境界に揃えたバッファ
-pub struct EventBuffer {
+/// `ReadEventsHeader` + `T` × N を受け取る、8 バイト境界に揃えたバッファ
+pub struct EventBuffer<T> {
     storage: Vec<u64>,
     capacity: usize,
+    _event: PhantomData<T>,
 }
 
-impl EventBuffer {
+impl<T> EventBuffer<T> {
     const HDR: usize = size_of::<ReadEventsHeader>();
-    const EV: usize = size_of::<ProcessEvent>();
+    const EV: usize = size_of::<T>();
 
     pub fn new(capacity: usize) -> Self {
         let bytes = Self::HDR + capacity * Self::EV;
         Self {
             storage: vec![0u64; bytes.div_ceil(8)],
             capacity,
+            _event: PhantomData,
         }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
     }
 
     fn byte_len(&self) -> usize {
@@ -161,7 +184,7 @@ impl EventBuffer {
         self.storage.as_mut_ptr().cast()
     }
 
-    fn parse(&self, returned: usize) -> io::Result<(ReadEventsHeader, &[ProcessEvent])> {
+    fn parse(&self, returned: usize) -> io::Result<(ReadEventsHeader, &[T])> {
         if returned < Self::HDR {
             return Err(io::Error::other(format!("short read: {returned} bytes")));
         }
@@ -181,7 +204,7 @@ impl EventBuffer {
             )));
         }
         let events = unsafe {
-            std::slice::from_raw_parts(base.add(Self::HDR).cast::<ProcessEvent>(), count)
+            std::slice::from_raw_parts(base.add(Self::HDR).cast::<T>(), count)
         };
         Ok((header, events))
     }

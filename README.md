@@ -25,7 +25,9 @@ Windows のプロセス起動/終了をカーネルドライバで捕捉し、SQ
 - [x] インストーラー: Inno Setup の `proclog-setup-<ver>.exe` (アプリと機能からアンインストール可)
 - [x] F1: Filter Manager (fltKernel.h) のバインディングを build.rs の bindgen で生成
 - [x] F2: ミニフィルタとして登録 (FSFilter Activity Monitor, Altitude 385217)。ファイル操作の捕捉はまだ
-- [ ] F3〜F6: ファイル操作の捕捉・受け渡し・fileops.db・検証
+- [x] F3/F4: ファイル操作 (作成/オープン・書き込み・削除・名前変更) を捕捉し、専用リング + `IOCTL_PROCLOG_READ_FILE_EVENTS` (プロトコル v3) で受け渡し。
+  `proclog-svc --file-events [FILTER]` でコンソールに表示 (DB 保存はまだ)
+- [ ] F5〜F6: fileops.db への保存・保持期間、負荷検証
 
 ## 配布パッケージを作る (ホスト)
 
@@ -133,12 +135,25 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 - インスタンス設定 (Altitude 385217, 全ボリューム) は INF でサービスキーの `Instances` と `Parameters\Instances` の両方に書く
   (Windows 11 24H2 より前は前者しか読まない)。そのため `infverif /w` は ERROR 1323 になるが、`/v` は通る
 - `fltmc unload` はサービスが接続中でも外せる。その場合サービスは読み取りエラーで異常終了し、回復動作で再起動を試みる
+- ファイルイベントは別リング 4096 件 (1 件 2136 バイト, ページプール ~8.7MB)。通知 Event はプロセス側と共用
+- 作成/オープン: 成功したものだけ。ディレクトリは新規作成のみ、属性参照だけのオープン (READ_ATTRIBUTES 等) は除外
+- 書き込み: ハンドルごとに post-write で成功分の回数・バイト数を数え、cleanup で 1 件にまとめる (ページング I/O は除外)
+- 削除/名前変更: SetInformation (Disposition / Rename、Ex 含む) の成功時。名前変更は変更後パスも記録
+- 接続中のサービス自身の操作は除外 (自分の DB 書き込みでループしないため)。パスはデバイス形式 (`\Device\HarddiskVolume2\...`)
 
 ### テスト結果 (フェーズ 7, Win10 22H2 VM)
 
 - Driver Verifier (`/standard`) 下でロード/アンロード 20 回、`cmd.exe` 3000 個を 8 並列で起動 (41 秒)
   → BSOD なし、6049 イベントをすべて記録、ドロップ 0、プール割り当て失敗 0、サービスのメモリ ~8MB
 - `LOCAL SERVICE` から `\\.\ProcLog` を開くとアクセス拒否 (os error 5)。DB・ログも読めない
+
+### テスト結果 (F3/F4, Win10 22H2 VM)
+
+- Set-Content / Add-Content / 64KB×16 書き込み / 名前変更 / 削除 / `del` (delete-on-close) がすべて期待どおりの件数・バイト数で出る
+- Driver Verifier (`/standard`) 下で 4 並列のファイル作成・追記・名前変更・削除 6000 組 + `cmd.exe` 300 個 (34 秒)
+  → BSOD なし、ファイルイベント 53709 件・プロセスイベント 669 件をドロップ 0 で受信、
+  fltmc detach/attach と unload/load 5 回も問題なし、プール割り当て失敗 0、残りはリング 2 つ (ページ 14MB) のみ
+- `--file-events` で 1 行ずつ表示するとそれ自体が遅く、上記負荷ではドロップする。件数だけ見るなら `--quiet`
 
 ### トラブルシュート
 

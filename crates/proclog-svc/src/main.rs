@@ -37,6 +37,7 @@ struct Args {
     db: Option<PathBuf>,
     duration: Option<Duration>,
     quiet: bool,
+    file_events: Option<String>,
 }
 
 fn main() {
@@ -82,6 +83,7 @@ fn main() {
                 db,
                 duration: None,
                 print: false,
+                file_events: None,
             };
             match service::run_dispatcher(opts) {
                 Ok(()) => 0,
@@ -98,6 +100,7 @@ fn main() {
                 db,
                 duration: args.duration,
                 print: !args.quiet,
+                file_events: args.file_events.clone(),
             };
             match recorder::run(&opts, &CONSOLE_STOP) {
                 Ok(()) => 0,
@@ -134,6 +137,7 @@ fn parse_args() -> Args {
         db: None,
         duration: None,
         quiet: false,
+        file_events: None,
     };
     match it.peek().map(String::as_str) {
         Some("install") => {
@@ -171,6 +175,12 @@ fn parse_args() -> Args {
             }
             "--service" => args.command = Command::Service,
             "-q" | "--quiet" => args.quiet = true,
+            "--file-events" => {
+                args.file_events = Some(match it.peek() {
+                    Some(v) if !v.starts_with("-") => it.next().unwrap_or_default(),
+                    _ => String::new(),
+                })
+            }
             "-h" | "--help" => usage(""),
             other => usage(&format!("unknown argument: {other}")),
         }
@@ -183,6 +193,7 @@ fn usage(msg: &str) -> ! {
         eprintln!("{msg}");
     }
     eprintln!("usage: proclog-svc [--db PATH] [--duration SECONDS] [--quiet]   record in console");
+    eprintln!("       proclog-svc --file-events [FILTER] [--quiet] [--duration S]  also print file events (F3 test)");
     eprintln!("       proclog-svc --show N [--db PATH]                        show recent processes");
     eprintln!("       proclog-svc install [--db PATH]                         register Windows service");
     eprintln!("       proclog-svc uninstall                                   remove Windows service");

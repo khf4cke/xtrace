@@ -11,7 +11,7 @@ pub const SYMLINK_NAME: &str = r"\DosDevices\ProcLog";
 pub const USER_DEVICE_PATH: &str = r"\\.\ProcLog";
 
 /// プロトコルのバージョン。構造体レイアウトを変えたら上げる。
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// 文字列フィールドの最大長 (UTF-16 コードユニット数)。超えた分は切り詰める。
 pub const MAX_IMAGE_PATH: usize = 520;
@@ -42,6 +42,10 @@ pub const IOCTL_PROCLOG_REGISTER_EVENT: u32 =
 /// 出力: `ReadEventsHeader` に続けて `ProcessEvent` が `count` 個。
 pub const IOCTL_PROCLOG_READ_EVENTS: u32 =
     ctl_code(FILE_DEVICE_UNKNOWN, 0x801, METHOD_BUFFERED, FILE_READ_ACCESS);
+
+/// 出力: `ReadEventsHeader` に続けて `FileEvent` が `count` 個。通知は REGISTER_EVENT と同じ Event。
+pub const IOCTL_PROCLOG_READ_FILE_EVENTS: u32 =
+    ctl_code(FILE_DEVICE_UNKNOWN, 0x802, METHOD_BUFFERED, FILE_READ_ACCESS);
 
 // ---- イベント --------------------------------------------------------------
 
@@ -139,6 +143,74 @@ pub struct ReadEventsHeader {
     /// ドライバ起動以降にキューあふれで捨てたイベント数 (累計)
     pub dropped_total: u64,
 }
+
+// ---- ファイル操作イベント --------------------------------------------------
+
+/// パスの最大長 (UTF-16 コードユニット数)
+pub const MAX_FILE_PATH: usize = 520;
+
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileOp {
+    /// 作成/オープン (成功したもののみ)
+    Create = 1,
+    /// ハンドルを閉じるまでの書き込みの集計 (cleanup 時に 1 件)
+    Write = 2,
+    /// 削除の指定 (FileDispositionInformation)
+    Delete = 3,
+    /// 名前変更 (`new_path` が変更後)
+    Rename = 4,
+}
+
+/// `FileEvent::flags` のビット
+pub const FILE_FLAG_DIRECTORY: u32 = 1 << 0;
+pub const FILE_FLAG_PATH_TRUNCATED: u32 = 1 << 1;
+pub const FILE_FLAG_NEW_PATH_TRUNCATED: u32 = 1 << 2;
+/// FILE_DELETE_ON_CLOSE 付きで開いた
+pub const FILE_FLAG_DELETE_ON_CLOSE: u32 = 1 << 3;
+
+/// 1 ファイル操作イベント (固定長)
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FileEvent {
+    /// `FileOp` の値
+    pub op: u32,
+    /// 操作したプロセス (FltGetRequestorProcessId)
+    pub pid: u32,
+    /// 操作の NTSTATUS
+    pub status: i32,
+    pub flags: u32,
+    /// FILETIME (UTC)
+    pub timestamp: i64,
+    /// Create: 要求したアクセス権
+    pub desired_access: u32,
+    /// Create: CreateOptions (上位 8 ビットが CreateDisposition)
+    pub create_options: u32,
+    /// Create: IoStatus.Information (0 上書き置換 / 1 オープン / 2 作成 / 3 上書き)
+    pub create_result: u32,
+    /// Write: 書き込み回数
+    pub write_count: u32,
+    /// Write: 書き込んだバイト数の合計
+    pub write_bytes: u64,
+    pub path_len: u16,
+    pub new_path_len: u16,
+    pub _reserved: u32,
+    pub path: [u16; MAX_FILE_PATH],
+    pub new_path: [u16; MAX_FILE_PATH],
+}
+
+impl FileEvent {
+    pub fn path(&self) -> &[u16] {
+        &self.path[..(self.path_len as usize).min(MAX_FILE_PATH)]
+    }
+
+    pub fn new_path(&self) -> &[u16] {
+        &self.new_path[..(self.new_path_len as usize).min(MAX_FILE_PATH)]
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<FileEvent>() == 56 + MAX_FILE_PATH * 4);
+const _: () = assert!(core::mem::offset_of!(FileEvent, path) == 56);
 
 // レイアウトが意図せず変わったらコンパイルエラーにする
 const _: () = assert!(core::mem::size_of::<ReadEventsHeader>() == 16);

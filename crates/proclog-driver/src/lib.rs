@@ -3,6 +3,7 @@
 
 #![no_std]
 
+mod fileops;
 mod flt;
 
 #[cfg(not(test))]
@@ -18,7 +19,7 @@ static GLOBAL_ALLOCATOR: WdkAllocator = WdkAllocator;
 use core::{mem::size_of, ptr};
 
 use proclog_common::{
-    EventKind, IOCTL_PROCLOG_READ_EVENTS, IOCTL_PROCLOG_REGISTER_EVENT, MAX_COMMAND_LINE,
+    EventKind, IOCTL_PROCLOG_READ_EVENTS, IOCTL_PROCLOG_READ_FILE_EVENTS, IOCTL_PROCLOG_REGISTER_EVENT, MAX_COMMAND_LINE,
     MAX_IMAGE_PATH, MAX_SID, PROTOCOL_VERSION, ProcessEvent, ReadEventsHeader, TOKEN_ELEVATED,
     TOKEN_INFO_VALID,
 };
@@ -36,7 +37,7 @@ use wdk_sys::{
         IoDeleteDevice, IoDeleteSymbolicLink, IofCompleteRequest, KeAcquireGuardedMutex,
         KeInitializeGuardedMutex, KeQuerySystemTimePrecise, KeReleaseGuardedMutex, KeSetEvent,
         ObOpenObjectByPointer, ObReferenceObjectByHandle, ObfDereferenceObject,
-        PsGetProcessExitStatus, PsReferencePrimaryToken, PsSetCreateProcessNotifyRoutineEx,
+        PsGetCurrentProcessId, PsGetProcessExitStatus, PsReferencePrimaryToken, PsSetCreateProcessNotifyRoutineEx,
         RtlLengthSid, RtlSubAuthorityCountSid, RtlSubAuthoritySid, ZwClose,
         ZwQueryInformationToken,
     },
@@ -422,9 +423,19 @@ unsafe extern "C" fn dispatch_cleanup(_dev: *mut DEVICE_OBJECT, irp: *mut IRP) -
             unsafe { ObfDereferenceObject(st.event.cast()) };
             st.event = ptr::null_mut();
             st.event_owner = ptr::null_mut();
+            fileops::set_excluded_pid(0);
         }
     }
     unsafe { complete(irp, STATUS_SUCCESS, 0) }
+}
+
+/// 登録済みの Event をシグナルして読み手を起こす (ファイル用リングから呼ぶ)
+fn notify_reader() {
+    let mut guard = unsafe { Locked::acquire() };
+    let st = guard.get();
+    if !st.event.is_null() {
+        unsafe { KeSetEvent(st.event, 0, FALSE) };
+    }
 }
 
 unsafe extern "C" fn dispatch_device_control(
@@ -441,6 +452,7 @@ unsafe extern "C" fn dispatch_device_control(
     let (status, info) = match params.IoControlCode {
         IOCTL_PROCLOG_REGISTER_EVENT => unsafe { ioctl_register_event(irp, stack, buf, in_len) },
         IOCTL_PROCLOG_READ_EVENTS => unsafe { ioctl_read_events(buf, out_len) },
+        IOCTL_PROCLOG_READ_FILE_EVENTS => unsafe { fileops::ioctl_read(buf, out_len) },
         _ => (STATUS_INVALID_DEVICE_REQUEST, 0),
     };
     unsafe { complete(irp, status, info) }
@@ -479,7 +491,9 @@ unsafe fn ioctl_register_event(
         let old = st.event;
         st.event = object.cast();
         st.event_owner = stack.FileObject;
-        // 既に溜まっていればすぐ知らせる
+        // 読み手 (proclog-svc) 自身のファイル操作は記録しない (DB 書き込みの無限ループ防止)
+        fileops::set_excluded_pid(handle_to_u32(unsafe { PsGetCurrentProcessId() }));
+        // 既に溜まっていればすぐ知らせる (ファイル側は次の 1 秒タイムアウトで読まれる)
         if st.len > 0 {
             unsafe { KeSetEvent(st.event, 0, FALSE) };
         }
@@ -537,6 +551,7 @@ unsafe fn teardown() {
             flt::FltUnregisterFilter((*st).filter);
             (*st).filter = ptr::null_mut();
         }
+        fileops::free();
         // 1. コールバック解除 (実行中のコールバックの完了を待ってから戻る)
         if (*st).callback_registered {
             let _ = PsSetCreateProcessNotifyRoutineEx(Some(on_process_notify), TRUE);
@@ -575,13 +590,15 @@ unsafe extern "C" fn filter_unload(_flags: flt::FLT_FILTER_UNLOAD_FLAGS) -> NTST
     STATUS_SUCCESS
 }
 
-/// Filter Manager に渡す登録情報。ファイル操作のコールバックは F3 で追加する。
+/// Filter Manager に渡す登録情報 (操作とコンテキストの一覧は fileops)
 fn filter_registration() -> flt::FLT_REGISTRATION {
     // SAFETY: すべてポインタ/Option/整数なのでゼロ初期化でよい
     let mut reg: flt::FLT_REGISTRATION = unsafe { core::mem::zeroed() };
     reg.Size = size_of::<flt::FLT_REGISTRATION>() as u16;
     reg.Version = flt::FLT_REGISTRATION_VERSION as u16;
     reg.FilterUnloadCallback = Some(filter_unload);
+    reg.OperationRegistration = (&raw const fileops::OPERATIONS).cast();
+    reg.ContextRegistration = (&raw const fileops::CONTEXTS).cast();
     reg
 }
 
@@ -673,6 +690,10 @@ unsafe fn init(driver: &mut DRIVER_OBJECT) -> NTSTATUS {
         (*st).callback_registered = true;
 
         // 最後にミニフィルタとして登録・開始する (INF の Instances/Altitude が必要)
+        let status = fileops::init();
+        if status != STATUS_SUCCESS {
+            return status;
+        }
         let reg = filter_registration();
         let mut filter: flt::PFLT_FILTER = ptr::null_mut();
         let status = flt::FltRegisterFilter(driver, &reg, &mut filter);

@@ -7,7 +7,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use proclog_common::{EventKind, ProcessEvent, TOKEN_ELEVATED};
+use proclog_common::{
+    EventKind, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_DIRECTORY, FileEvent, FileOp, ProcessEvent,
+    TOKEN_ELEVATED,
+};
 
 use crate::{
     db::DbWriter,
@@ -21,6 +24,8 @@ pub struct RunOptions {
     pub duration: Option<Duration>,
     /// 受信したイベントを stdout に表示する
     pub print: bool,
+    /// ファイル操作イベントも読んで表示する。値はパスの絞り込み (部分一致、大小無視。空なら全部)
+    pub file_events: Option<String>,
 }
 
 /// `stop` が立つか `duration` が経つまで記録する。失敗時は Err。
@@ -39,18 +44,22 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
 
     let start = Instant::now();
     let mut buf = device::EventBuffer::new(64);
+    let mut file_buf = device::EventBuffer::new(256);
+    let mut file_stats = FileStats::default();
     let mut last_dropped = None::<u64>;
     let mut total = 0u64;
     let mut result = Ok(());
 
+    let mut file_pending = false;
     'outer: while !stop.load(Ordering::Relaxed) {
         if let Some(d) = opts.duration
             && start.elapsed() >= d
         {
             break;
         }
-        // 1 秒ごとに起きて停止要求を確認する
-        if let Err(e) = device.wait(Duration::from_secs(1)) {
+        // 1 秒ごとに起きて停止要求を確認する。ファイル側の読み残しがあれば待たない
+        // (ドライバはリングが空→非空になった時しかシグナルしないため)
+        if !file_pending && let Err(e) = device.wait(Duration::from_secs(1)) {
             result = Err(format!("wait failed: {e}"));
             break;
         }
@@ -87,6 +96,28 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
                 break;
             }
         }
+
+        if let Some(filter) = &opts.file_events {
+            let print = opts.print.then_some(filter.as_str());
+            match drain_file_events(&device, &mut file_buf, print, &mut file_stats) {
+                Ok(pending) => file_pending = pending,
+                Err(e) => {
+                    result = Err(format!("read file events failed: {e}"));
+                    break;
+                }
+            }
+        }
+    }
+    if opts.file_events.is_some() {
+        log!(
+            "file events: create={} write={} delete={} rename={} printed={} driver dropped_total={}",
+            file_stats.by_op[1],
+            file_stats.by_op[2],
+            file_stats.by_op[3],
+            file_stats.by_op[4],
+            file_stats.printed,
+            file_stats.dropped
+        );
     }
 
     // デバイスを先に閉じてから DB を閉じる
@@ -122,6 +153,92 @@ fn open(opts: &RunOptions) -> Result<(Device, DbWriter), String> {
     let writer = DbWriter::start(&opts.db)
         .map_err(|e| format!("failed to open database {}: {e}", opts.db.display()))?;
     Ok((device, writer))
+}
+
+#[derive(Default)]
+struct FileStats {
+    /// FileOp の値ごとの件数
+    by_op: [u64; 5],
+    printed: u64,
+    dropped: u64,
+}
+
+/// 1 回の drain で読む最大回数 (プロセス側や停止確認を飢えさせないため)
+const FILE_READS_PER_PASS: usize = 16;
+
+/// ファイル用リングを読み、`filter` (None なら表示しない) に合うものを表示する。
+/// 読み残しがあるかもしれなければ true。
+fn drain_file_events(
+    device: &Device,
+    buf: &mut device::EventBuffer<FileEvent>,
+    filter: Option<&str>,
+    stats: &mut FileStats,
+) -> std::io::Result<bool> {
+    use std::io::Write;
+    let filter = filter.map(str::to_lowercase);
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    for _ in 0..FILE_READS_PER_PASS {
+        let (header, events) = device.read_file_events(buf)?;
+        if header.dropped_total != stats.dropped {
+            log!(
+                "driver dropped {} file events (total {})",
+                header.dropped_total - stats.dropped,
+                header.dropped_total
+            );
+            stats.dropped = header.dropped_total;
+        }
+        for ev in events {
+            if let Some(n) = stats.by_op.get_mut(ev.op as usize) {
+                *n += 1;
+            }
+            let Some(filter) = &filter else { continue };
+            let path = String::from_utf16_lossy(ev.path());
+            let new_path = String::from_utf16_lossy(ev.new_path());
+            if filter.is_empty()
+                || path.to_lowercase().contains(filter)
+                || new_path.to_lowercase().contains(filter)
+            {
+                stats.printed += 1;
+                print_file_event(&mut out, ev, &path, &new_path)?;
+            }
+        }
+        if events.len() < buf.capacity() {
+            out.flush()?;
+            return Ok(false);
+        }
+    }
+    out.flush()?;
+    Ok(true)
+}
+
+fn print_file_event(
+    out: &mut impl std::io::Write,
+    ev: &FileEvent,
+    path: &str,
+    new_path: &str,
+) -> std::io::Result<()> {
+    let time = device::format_filetime(ev.timestamp);
+    let dir = if ev.flags & FILE_FLAG_DIRECTORY != 0 { " [dir]" } else { "" };
+    let detail = match ev.op {
+        x if x == FileOp::Create as u32 => {
+            let result = match ev.create_result {
+                0 => "superseded",
+                1 => "opened",
+                2 => "created",
+                3 => "overwritten",
+                _ => "?",
+            };
+            let doc = if ev.flags & FILE_FLAG_DELETE_ON_CLOSE != 0 { " delete-on-close" } else { "" };
+            format!("CREATE  {result} access=0x{:08X}{doc}", ev.desired_access)
+        }
+        x if x == FileOp::Write as u32 => {
+            format!("WRITE   {} times, {} bytes", ev.write_count, ev.write_bytes)
+        }
+        x if x == FileOp::Delete as u32 => "DELETE ".into(),
+        x if x == FileOp::Rename as u32 => format!("RENAME  -> {new_path}"),
+        other => format!("op={other}"),
+    };
+    writeln!(out, "{time} pid={:<6} {detail} {path}{dir}", ev.pid)
 }
 
 fn print_event(ev: &ProcessEvent) {
