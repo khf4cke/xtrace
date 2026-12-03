@@ -23,6 +23,9 @@ Windows のプロセス起動/終了をカーネルドライバで捕捉し、SQ
 - [x] フェーズ 7: デバイス/データフォルダの ACL、Program Files への配置、Driver Verifier・負荷テスト
 - [x] 配布形式: INF/CAT 付きの zip パッケージ、Driver Store 経由のインストール/アンインストール
 - [x] インストーラー: Inno Setup の `proclog-setup-<ver>.exe` (アプリと機能からアンインストール可)
+- [x] F1: Filter Manager (fltKernel.h) のバインディングを build.rs の bindgen で生成
+- [x] F2: ミニフィルタとして登録 (FSFilter Activity Monitor, Altitude 385217)。ファイル操作の捕捉はまだ
+- [ ] F3〜F6: ファイル操作の捕捉・受け渡し・fileops.db・検証
 
 ## 配布パッケージを作る (ホスト)
 
@@ -126,6 +129,10 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 - キューは 1024 件 (1 件 5272 バイト, ページプール ~5MB)。あふれたら最古を捨て、`dropped_total` に累計を返す
 - ロックは KGUARDED_MUTEX (PASSIVE_LEVEL のまま)。ImageFileName 等がページ可能メモリにあり得るため
 - デバイスは `IoCreateDeviceSecure` で SDDL `D:P(A;;GA;;;SY)(A;;GA;;;BA)`。非管理者・非昇格の管理者は開けない
+- ミニフィルタとしても登録する (`FltRegisterFilter`)。アンロードは Filter Manager 経由 (`filter_unload`) で、`sc stop ProcLog` か `fltmc unload ProcLog`
+- インスタンス設定 (Altitude 385217, 全ボリューム) は INF でサービスキーの `Instances` と `ParametersInstances` の両方に書く
+  (Windows 11 24H2 より前は前者しか読まない)。そのため `infverif /w` は ERROR 1323 になるが、`/v` は通る
+- `fltmc unload` はサービスが接続中でも外せる。その場合サービスは読み取りエラーで異常終了し、回復動作で再起動を試みる
 
 ### テスト結果 (フェーズ 7, Win10 22H2 VM)
 

@@ -1,12 +1,12 @@
 ;
 ; proclog_driver.inf
-; Primitive (non-PnP) driver. scripts\package.ps1 が stampinf で DriverVer を埋めて .inf にする。
+; Primitive (non-PnP) minifilter. scripts\package.ps1 stamps DriverVer and copies this to .inf.
 ;
 
 [Version]
 Signature   = "$WINDOWS NT$"
-Class       = System
-ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Class       = ActivityMonitor
+ClassGuid   = {b86dff51-a31e-4bac-b3cf-e8cfe75c9fc2}
 Provider    = %ProviderName%
 CatalogFile = proclog_driver.cat
 DriverVer   =
@@ -31,11 +31,24 @@ DelService = ProcLog, 0x200
 proclog_driver.sys
 
 [ProcLog.Service]
-DisplayName   = %ServiceDesc%
-ServiceType   = 1 ; SERVICE_KERNEL_DRIVER
-StartType     = 3 ; SERVICE_DEMAND_START
-ErrorControl  = 1 ; SERVICE_ERROR_NORMAL
-ServiceBinary = %13%\proclog_driver.sys
+DisplayName      = %ServiceDesc%
+ServiceType      = 2 ; SERVICE_FILE_SYSTEM_DRIVER
+StartType        = 3 ; SERVICE_DEMAND_START (manual, avoids boot-time BSOD loops)
+ErrorControl     = 1 ; SERVICE_ERROR_NORMAL
+ServiceBinary    = %13%\proclog_driver.sys
+LoadOrderGroup   = "FSFilter Activity Monitor"
+Dependencies     = FltMgr
+AddReg           = ProcLog.AddRegistry
+
+; Instance settings read by Filter Manager (HKR = service key).
+; Windows 11 24H2+ reads Parameters\Instances; older versions read Instances directly.
+[ProcLog.AddRegistry]
+HKR, "Instances", "DefaultInstance", 0x00000000, %DefaultInstance%
+HKR, "Instances\"%Instance1.Name%, "Altitude", 0x00000000, %Instance1.Altitude%
+HKR, "Instances\"%Instance1.Name%, "Flags", 0x00010001, %Instance1.Flags%
+HKR, "Parameters\Instances", "DefaultInstance", 0x00000000, %DefaultInstance%
+HKR, "Parameters\Instances\"%Instance1.Name%, "Altitude", 0x00000000, %Instance1.Altitude%
+HKR, "Parameters\Instances\"%Instance1.Name%, "Flags", 0x00010001, %Instance1.Flags%
 
 [SourceDisksNames]
 1 = %DiskName%,,,""
@@ -44,6 +57,11 @@ ServiceBinary = %13%\proclog_driver.sys
 proclog_driver.sys = 1,,
 
 [Strings]
-ProviderName = "proclog"
-ServiceDesc  = "ProcLog process event driver"
-DiskName     = "proclog Installation Disk"
+ProviderName       = "proclog"
+ServiceDesc        = "ProcLog process and file activity monitor"
+DiskName           = "proclog Installation Disk"
+DefaultInstance    = "ProcLog Instance"
+Instance1.Name     = "ProcLog Instance"
+; FSFilter Activity Monitor range (360000-389999); unregistered value for personal use
+Instance1.Altitude = "385217"
+Instance1.Flags    = 0x0 ; attach to all volumes automatically

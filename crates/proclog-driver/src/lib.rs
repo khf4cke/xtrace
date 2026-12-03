@@ -106,6 +106,8 @@ struct State {
     device: PDEVICE_OBJECT,
     symlink_created: bool,
     callback_registered: bool,
+    /// ミニフィルタとしての登録ハンドル
+    filter: flt::PFLT_FILTER,
 }
 
 // 通知コールバックはコンテキスト引数を持たないのでグローバルに置く。
@@ -122,6 +124,7 @@ static mut STATE: State = State {
     device: ptr::null_mut(),
     symlink_created: false,
     callback_registered: false,
+    filter: ptr::null_mut(),
 };
 
 /// グローバル状態への生ポインタ
@@ -500,6 +503,10 @@ unsafe fn ioctl_read_events(buf: PVOID, out_len: usize) -> (NTSTATUS, usize) {
 
     let mut guard = unsafe { Locked::acquire() };
     let st = guard.get();
+    // アンロード後も開いたままのハンドルから IOCTL が来ることがある
+    if st.ring.is_null() {
+        return (STATUS_INVALID_DEVICE_REQUEST, 0);
+    }
     let n = st.len.min(max);
     // リングは 2 区間に分かれ得る
     let first = n.min(QUEUE_CAPACITY - st.head);
@@ -525,6 +532,11 @@ unsafe fn ioctl_read_events(buf: PVOID, out_len: usize) -> (NTSTATUS, usize) {
 unsafe fn teardown() {
     let st = state();
     unsafe {
+        // 0. ミニフィルタの登録解除 (実行中のファイル操作コールバックの完了を待つ)
+        if !(*st).filter.is_null() {
+            flt::FltUnregisterFilter((*st).filter);
+            (*st).filter = ptr::null_mut();
+        }
         // 1. コールバック解除 (実行中のコールバックの完了を待ってから戻る)
         if (*st).callback_registered {
             let _ = PsSetCreateProcessNotifyRoutineEx(Some(on_process_notify), TRUE);
@@ -553,12 +565,24 @@ unsafe fn teardown() {
     }
 }
 
-unsafe extern "C" fn driver_unload(_driver: PDRIVER_OBJECT) {
+/// ミニフィルタのアンロード (`sc stop` / `fltmc unload`)。DriverUnload の代わりに呼ばれる。
+unsafe extern "C" fn filter_unload(_flags: flt::FLT_FILTER_UNLOAD_FLAGS) -> NTSTATUS {
     let dropped = unsafe { (*state()).dropped };
     unsafe {
         teardown();
         DbgPrint(c"[proclog] unload (dropped=%llu)\n".as_ptr(), dropped);
     }
+    STATUS_SUCCESS
+}
+
+/// Filter Manager に渡す登録情報。ファイル操作のコールバックは F3 で追加する。
+fn filter_registration() -> flt::FLT_REGISTRATION {
+    // SAFETY: すべてポインタ/Option/整数なのでゼロ初期化でよい
+    let mut reg: flt::FLT_REGISTRATION = unsafe { core::mem::zeroed() };
+    reg.Size = size_of::<flt::FLT_REGISTRATION>() as u16;
+    reg.Version = flt::FLT_REGISTRATION_VERSION as u16;
+    reg.FilterUnloadCallback = Some(filter_unload);
+    reg
 }
 
 /// エントリポイント
@@ -639,14 +663,27 @@ unsafe fn init(driver: &mut DRIVER_OBJECT) -> NTSTATUS {
         driver.MajorFunction[IRP_MJ_CLOSE as usize] = Some(dispatch_create_close);
         driver.MajorFunction[IRP_MJ_CLEANUP as usize] = Some(dispatch_cleanup);
         driver.MajorFunction[IRP_MJ_DEVICE_CONTROL as usize] = Some(dispatch_device_control);
-        driver.DriverUnload = Some(driver_unload);
+        // アンロードは Filter Manager 経由 (filter_unload) なので DriverUnload は設定しない
 
-        // 最後にコールバック登録。ACCESS_DENIED なら /INTEGRITYCHECK が付いていない
+        // プロセス通知の登録。ACCESS_DENIED なら /INTEGRITYCHECK が付いていない
         let status = PsSetCreateProcessNotifyRoutineEx(Some(on_process_notify), FALSE);
         if status != STATUS_SUCCESS {
             return status;
         }
         (*st).callback_registered = true;
+
+        // 最後にミニフィルタとして登録・開始する (INF の Instances/Altitude が必要)
+        let reg = filter_registration();
+        let mut filter: flt::PFLT_FILTER = ptr::null_mut();
+        let status = flt::FltRegisterFilter(driver, &reg, &mut filter);
+        if status != STATUS_SUCCESS {
+            return status;
+        }
+        (*st).filter = filter;
+        let status = flt::FltStartFiltering(filter);
+        if status != STATUS_SUCCESS {
+            return status;
+        }
     }
     STATUS_SUCCESS
 }
