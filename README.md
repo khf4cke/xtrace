@@ -30,6 +30,9 @@ Windows のプロセス起動/終了をカーネルドライバで捕捉し、SQ
 - [x] F5: `fileops.db` に保存 (プロセスへの紐付け、パスは NT 形式で保存、保持期間 7 日)、`--show-files`
 - [x] F6: 性能測定・長時間テスト・保持期間の実データ検証。見つかった問題 (チェックポイント待ち、受信の優先度、
   DB サイズ、空き領域の返却) を修正
+- [x] R1/R2: レジストリ操作 (キー作成・値の書き込み・キー削除・値削除) を `CmRegisterCallbackEx` で捕捉し、
+  可変長レコードのリング + `IOCTL_PROCLOG_READ_REG_EVENTS` (プロトコル v4, METHOD_OUT_DIRECT) で受け渡し。
+  `proclog-svc --reg-events [FILTER]` でコンソールに表示。registry.db への保存 (R3) はまだ
 
 ## 配布パッケージを作る (ホスト)
 
@@ -91,6 +94,7 @@ $exe = 'C:\Program Files\proclog\proclog-svc.exe'
 & $exe --show-files 50            # fileops.db の直近 50 件のファイル操作を表示
 & $exe --quiet --duration 10      # コンソールで 10 秒記録 (サービスを止めてから。Ctrl+C でも終了)
 & $exe --file-events work --duration 10   # パスに "work" を含むファイル操作も画面に出す
+& $exe --reg-events ProclogTest --duration 10   # キー/値の名前に "ProclogTest" を含むレジストリ操作も画面に出す
 ```
 
 既定の DB は `C:\ProgramData\proclog\proclog.db` (プロセス) と `C:\ProgramData\proclog\fileops.db` (ファイル操作)。
@@ -179,6 +183,13 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 - 書き込み: ハンドルごとに post-write で成功分の回数・バイト数を数え、cleanup で 1 件にまとめる (ページング I/O は除外)
 - 削除/名前変更: SetInformation (Disposition / Rename、Ex 含む) の成功時。名前変更は変更後パスも記録
 - 接続中のサービス自身の操作は除外 (自分の DB 書き込みでループしないため)。パスはデバイス形式 (`\Device\HarddiskVolume2\...`)
+- レジストリは `CmRegisterCallbackEx` (Altitude 385217)。キーパスは NT 形式 (`\REGISTRY\MACHINE\...`, `\REGISTRY\USER\<SID>\...`) のまま
+- キー作成は post-CreateKeyEx で Disposition が REG_CREATED_NEW_KEY のものだけ (既存キーのオープンは除外)。
+  値の書き込み・値削除・キー削除は pre でレコードを組み立てて CallContext に置き、post で成功したものだけ積む
+- 値の名前・データは呼び出し元 (ユーザーモード可) のメモリなので `MmCopyMemory` でコピーする。
+  コピー先は非ページプール必須 (ページプールにしたら IRQL_NOT_LESS_OR_EQUAL で落ちた)。データは 1MB で切り詰め、元のサイズを残す
+- レジストリのリングは可変長レコード (ヘッダ 48 バイト + キー + 値の名前 + データ, 8 バイト境界) で 8MB (ページプール)。
+  出力バッファが大きいので IOCTL は METHOD_OUT_DIRECT
 
 ### テスト結果 (フェーズ 7, Win10 22H2 VM)
 

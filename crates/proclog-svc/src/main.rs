@@ -7,6 +7,7 @@ mod filedb;
 mod enrich;
 mod log;
 mod recorder;
+mod regval;
 mod service;
 
 use std::{
@@ -45,6 +46,7 @@ struct Args {
     file_db: Option<PathBuf>,
     no_file_db: bool,
     file_retention_days: Option<u32>,
+    reg_events: Option<String>,
 }
 
 fn main() {
@@ -117,6 +119,7 @@ fn main() {
                 file_events: None,
                 file_db,
                 file_retention_days,
+                reg_events: None,
             };
             match service::run_dispatcher(opts) {
                 Ok(()) => 0,
@@ -136,6 +139,7 @@ fn main() {
                 file_events: args.file_events.clone(),
                 file_db,
                 file_retention_days,
+                reg_events: args.reg_events.clone(),
             };
             match recorder::run(&opts, &CONSOLE_STOP) {
                 Ok(()) => 0,
@@ -176,6 +180,7 @@ fn parse_args() -> Args {
         file_db: None,
         no_file_db: false,
         file_retention_days: None,
+        reg_events: None,
     };
     match it.peek().map(String::as_str) {
         Some("install") => {
@@ -215,6 +220,12 @@ fn parse_args() -> Args {
             "-q" | "--quiet" => args.quiet = true,
             "--file-events" => {
                 args.file_events = Some(match it.peek() {
+                    Some(v) if !v.starts_with("-") => it.next().unwrap_or_default(),
+                    _ => String::new(),
+                })
+            }
+            "--reg-events" => {
+                args.reg_events = Some(match it.peek() {
                     Some(v) if !v.starts_with("-") => it.next().unwrap_or_default(),
                     _ => String::new(),
                 })
@@ -262,6 +273,7 @@ fn usage(msg: &str) -> ! {
     eprintln!("         --no-file-db              do not record file operations");
     eprintln!("         --file-retention-days N   delete file operations older than N days (default {DEFAULT_FILE_RETENTION_DAYS}, 0 = keep)");
     eprintln!("         --file-events [FILTER]    also print file operations whose path contains FILTER");
+    eprintln!("         --reg-events [FILTER]     also print registry operations whose key/value name contains FILTER");
     eprintln!("data dir: {DATA_DIR} (proclog.db, fileops.db, proclog-svc.log)");
     std::process::exit(2);
 }

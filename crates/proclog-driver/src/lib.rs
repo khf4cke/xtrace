@@ -5,6 +5,7 @@
 
 mod fileops;
 mod flt;
+mod regops;
 
 #[cfg(not(test))]
 extern crate wdk_panic;
@@ -19,7 +20,7 @@ static GLOBAL_ALLOCATOR: WdkAllocator = WdkAllocator;
 use core::{mem::size_of, ptr};
 
 use proclog_common::{
-    EventKind, IOCTL_PROCLOG_READ_EVENTS, IOCTL_PROCLOG_READ_FILE_EVENTS, IOCTL_PROCLOG_REGISTER_EVENT, MAX_COMMAND_LINE,
+    EventKind, IOCTL_PROCLOG_READ_EVENTS, IOCTL_PROCLOG_READ_FILE_EVENTS, IOCTL_PROCLOG_READ_REG_EVENTS, IOCTL_PROCLOG_REGISTER_EVENT, MAX_COMMAND_LINE,
     MAX_IMAGE_PATH, MAX_SID, PROTOCOL_VERSION, ProcessEvent, ReadEventsHeader, TOKEN_ELEVATED,
     TOKEN_INFO_VALID,
 };
@@ -453,6 +454,7 @@ unsafe extern "C" fn dispatch_device_control(
         IOCTL_PROCLOG_REGISTER_EVENT => unsafe { ioctl_register_event(irp, stack, buf, in_len) },
         IOCTL_PROCLOG_READ_EVENTS => unsafe { ioctl_read_events(buf, out_len) },
         IOCTL_PROCLOG_READ_FILE_EVENTS => unsafe { fileops::ioctl_read(buf, out_len) },
+        IOCTL_PROCLOG_READ_REG_EVENTS => unsafe { regops::ioctl_read((*irp).MdlAddress, out_len) },
         _ => (STATUS_INVALID_DEVICE_REQUEST, 0),
     };
     unsafe { complete(irp, status, info) }
@@ -546,6 +548,8 @@ unsafe fn ioctl_read_events(buf: PVOID, out_len: usize) -> (NTSTATUS, usize) {
 unsafe fn teardown() {
     let st = state();
     unsafe {
+        // レジストリコールバックの解除 (実行中のコールバックの完了を待つ) とリング解放
+        regops::free();
         // 0. ミニフィルタの登録解除 (実行中のファイル操作コールバックの完了を待つ)
         if !(*st).filter.is_null() {
             flt::FltUnregisterFilter((*st).filter);
@@ -702,6 +706,12 @@ unsafe fn init(driver: &mut DRIVER_OBJECT) -> NTSTATUS {
         }
         (*st).filter = filter;
         let status = flt::FltStartFiltering(filter);
+        if status != STATUS_SUCCESS {
+            return status;
+        }
+
+        // レジストリ操作の捕捉
+        let status = regops::init(driver);
         if status != STATUS_SUCCESS {
             return status;
         }

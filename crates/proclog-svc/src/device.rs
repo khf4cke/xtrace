@@ -4,8 +4,8 @@ use std::{io, marker::PhantomData, mem::size_of, ptr, time::Duration};
 
 use proclog_common::{
     FileEvent, IOCTL_PROCLOG_READ_EVENTS, IOCTL_PROCLOG_READ_FILE_EVENTS,
-    IOCTL_PROCLOG_REGISTER_EVENT, PROTOCOL_VERSION, ProcessEvent, ReadEventsHeader,
-    USER_DEVICE_PATH,
+    IOCTL_PROCLOG_READ_REG_EVENTS, IOCTL_PROCLOG_REGISTER_EVENT, PROTOCOL_VERSION, ProcessEvent,
+    REG_MAX_RECORD, ReadEventsHeader, RegEventHeader, USER_DEVICE_PATH,
 };
 use windows_sys::Win32::{
     Foundation::{
@@ -106,6 +106,22 @@ impl Device {
         buf: &'a mut EventBuffer<FileEvent>,
     ) -> io::Result<(ReadEventsHeader, &'a [FileEvent])> {
         self.read(IOCTL_PROCLOG_READ_FILE_EVENTS, buf)
+    }
+
+    /// 溜まっているレジストリ操作レコードを `buf` に入るだけ取り出す
+    pub fn read_reg_events<'a>(
+        &self,
+        buf: &'a mut RegBuffer,
+    ) -> io::Result<(ReadEventsHeader, RegRecords<'a>)> {
+        let returned = ioctl(
+            self.file.0,
+            IOCTL_PROCLOG_READ_REG_EVENTS,
+            ptr::null(),
+            0,
+            buf.storage.as_mut_ptr().cast(),
+            buf.storage.len() * 8,
+        )?;
+        buf.parse(returned)
     }
 
     fn read<'a, T>(
@@ -231,4 +247,96 @@ pub fn format_filetime(ft: i64) -> String {
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}Z",
         st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds
     )
+}
+
+/// レジストリ操作レコードを受け取るバッファ (8 バイト境界)
+pub struct RegBuffer {
+    storage: Vec<u64>,
+}
+
+impl RegBuffer {
+    const HDR: usize = size_of::<ReadEventsHeader>();
+
+    /// `bytes` は 1 レコードの最大サイズより小さくても、その分まで広げる
+    pub fn new(bytes: usize) -> Self {
+        let bytes = bytes.max(Self::HDR + REG_MAX_RECORD);
+        Self { storage: vec![0u64; bytes.div_ceil(8)] }
+    }
+
+    fn parse(&self, returned: usize) -> io::Result<(ReadEventsHeader, RegRecords<'_>)> {
+        let bytes = unsafe {
+            std::slice::from_raw_parts(self.storage.as_ptr().cast::<u8>(), self.storage.len() * 8)
+        };
+        if returned < Self::HDR || returned > bytes.len() {
+            return Err(io::Error::other(format!("short read: {returned} bytes")));
+        }
+        let header = unsafe { bytes.as_ptr().cast::<ReadEventsHeader>().read() };
+        if header.version != PROTOCOL_VERSION {
+            return Err(io::Error::other(format!(
+                "protocol mismatch: driver v{}, app v{PROTOCOL_VERSION}",
+                header.version
+            )));
+        }
+        Ok((
+            header,
+            RegRecords { rest: &bytes[Self::HDR..returned], remaining: header.count },
+        ))
+    }
+}
+
+/// 1 件のレジストリ操作 (バッファを借用)
+pub struct RegRecord<'a> {
+    pub header: RegEventHeader,
+    /// NT パス (UTF-16)
+    pub key: &'a [u16],
+    pub value_name: &'a [u16],
+    pub data: &'a [u8],
+}
+
+/// `RegBuffer` 内のレコードを順に返す。壊れたレコードがあればそこで止まる。
+pub struct RegRecords<'a> {
+    rest: &'a [u8],
+    remaining: u32,
+}
+
+impl<'a> Iterator for RegRecords<'a> {
+    type Item = io::Result<RegRecord<'a>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        self.remaining -= 1;
+        let fail = |this: &mut Self, msg: String| {
+            this.remaining = 0;
+            Some(Err(io::Error::other(msg)))
+        };
+        if self.rest.len() < RegEventHeader::SIZE {
+            return fail(self, format!("truncated record header ({} bytes left)", self.rest.len()));
+        }
+        // SAFETY: レコードは 8 バイト境界に並ぶ
+        let header = unsafe { self.rest.as_ptr().cast::<RegEventHeader>().read() };
+        let size = header.size as usize;
+        let key_bytes = header.key_len as usize * 2;
+        let name_bytes = header.value_name_len as usize * 2;
+        let data_len = header.data_len as usize;
+        if !size.is_multiple_of(8)
+            || size > self.rest.len()
+            || RegEventHeader::SIZE + key_bytes + name_bytes + data_len > size
+        {
+            return fail(self, format!("invalid record size {size}"));
+        }
+        let body = &self.rest[RegEventHeader::SIZE..size];
+        let u16s = |b: &'a [u8]| unsafe {
+            std::slice::from_raw_parts(b.as_ptr().cast::<u16>(), b.len() / 2)
+        };
+        let rec = RegRecord {
+            header,
+            key: u16s(&body[..key_bytes]),
+            value_name: u16s(&body[key_bytes..key_bytes + name_bytes]),
+            data: &body[key_bytes + name_bytes..key_bytes + name_bytes + data_len],
+        };
+        self.rest = &self.rest[size..];
+        Some(Ok(rec))
+    }
 }

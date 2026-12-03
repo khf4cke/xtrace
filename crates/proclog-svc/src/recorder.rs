@@ -9,7 +9,7 @@ use std::{
 
 use proclog_common::{
     EventKind, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_DIRECTORY, FileEvent, FileOp, ProcessEvent,
-    TOKEN_ELEVATED,
+    REG_FLAG_DATA_TRUNCATED, REG_FLAG_UNREADABLE, RegOp, TOKEN_ELEVATED,
 };
 
 use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
@@ -18,7 +18,7 @@ use crate::{
     db::DbWriter,
     device::{self, Device},
     filedb::FileDbWriter,
-    enrich, log,
+    enrich, log, regval,
 };
 
 pub struct RunOptions {
@@ -33,11 +33,17 @@ pub struct RunOptions {
     pub file_db: Option<PathBuf>,
     /// fileops.db の保持日数 (0 なら消さない)
     pub file_retention_days: u32,
+    /// レジストリ操作を表示する。値はキーパス/値の名前の絞り込み (部分一致、大小無視。空なら全部)
+    pub reg_events: Option<String>,
 }
 
 impl RunOptions {
     fn reads_files(&self) -> bool {
         self.file_events.is_some() || self.file_db.is_some()
+    }
+
+    fn reads_registry(&self) -> bool {
+        self.reg_events.is_some()
     }
 }
 
@@ -65,6 +71,9 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
     let mut buf = device::EventBuffer::new(64);
     let mut file_buf = device::EventBuffer::new(256);
     let mut file_stats = FileStats::default();
+    let mut reg_buf = device::RegBuffer::new(4 << 20);
+    let mut reg_stats = RegStats::default();
+    let mut reg_pending = false;
     let mut last_dropped = None::<u64>;
     let mut total = 0u64;
     let mut result = Ok(());
@@ -78,7 +87,7 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
         }
         // 1 秒ごとに起きて停止要求を確認する。ファイル側の読み残しがあれば待たない
         // (ドライバはリングが空→非空になった時しかシグナルしないため)
-        if !file_pending && let Err(e) = device.wait(Duration::from_secs(1)) {
+        if !file_pending && !reg_pending && let Err(e) = device.wait(Duration::from_secs(1)) {
             result = Err(format!("wait failed: {e}"));
             break;
         }
@@ -130,6 +139,16 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
                 }
             }
         }
+        if opts.reads_registry() {
+            let print = opts.reg_events.as_deref().filter(|_| opts.print);
+            match drain_reg_events(&device, &mut reg_buf, print, &mut reg_stats) {
+                Ok(pending) => reg_pending = pending,
+                Err(e) => {
+                    result = Err(format!("read registry events failed: {e}"));
+                    break;
+                }
+            }
+        }
     }
     if opts.reads_files() {
         log!(
@@ -141,6 +160,19 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
             file_stats.printed,
             file_stats.dropped - file_stats.dropped_at_start.unwrap_or(0),
             file_stats.dropped
+        );
+    }
+
+    if opts.reads_registry() {
+        log!(
+            "registry events: create-key={} set-value={} delete-key={} delete-value={} printed={} driver dropped={} (total {})",
+            reg_stats.by_op[1],
+            reg_stats.by_op[2],
+            reg_stats.by_op[3],
+            reg_stats.by_op[4],
+            reg_stats.printed,
+            reg_stats.dropped - reg_stats.dropped_at_start.unwrap_or(0),
+            reg_stats.dropped
         );
     }
 
@@ -335,4 +367,98 @@ fn print_event(ev: &ProcessEvent) {
             ev.pid, ev.exit_status as u32
         );
     }
+}
+
+#[derive(Default)]
+struct RegStats {
+    /// RegOp の値ごとの件数
+    by_op: [u64; 5],
+    printed: u64,
+    dropped_at_start: Option<u64>,
+    dropped: u64,
+}
+
+/// 1 回の drain で読む最大回数
+const REG_READS_PER_PASS: usize = 8;
+
+/// レジストリ用リングを読み、`filter` (None なら表示しない) に合うものを表示する。
+/// 読み残しがあるかもしれなければ true。
+fn drain_reg_events(
+    device: &Device,
+    buf: &mut device::RegBuffer,
+    filter: Option<&str>,
+    stats: &mut RegStats,
+) -> std::io::Result<bool> {
+    use std::io::Write;
+    let filter = filter.map(str::to_lowercase);
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    for _ in 0..REG_READS_PER_PASS {
+        let (header, records) = device.read_reg_events(buf)?;
+        if stats.dropped_at_start.is_none() {
+            stats.dropped_at_start = Some(header.dropped_total);
+            stats.dropped = header.dropped_total;
+        }
+        if header.dropped_total != stats.dropped {
+            log!(
+                "driver dropped {} registry events (total {})",
+                header.dropped_total - stats.dropped,
+                header.dropped_total
+            );
+            stats.dropped = header.dropped_total;
+        }
+        if header.count == 0 {
+            out.flush()?;
+            return Ok(false);
+        }
+        for rec in records {
+            let rec = rec?;
+            if let Some(n) = stats.by_op.get_mut(rec.header.op as usize) {
+                *n += 1;
+            }
+            let Some(filter) = &filter else { continue };
+            let key = String::from_utf16_lossy(rec.key);
+            let name = String::from_utf16_lossy(rec.value_name);
+            if filter.is_empty()
+                || key.to_lowercase().contains(filter)
+                || name.to_lowercase().contains(filter)
+            {
+                stats.printed += 1;
+                print_reg_event(&mut out, &rec, &key, &name)?;
+            }
+        }
+    }
+    out.flush()?;
+    Ok(true)
+}
+
+fn print_reg_event(
+    out: &mut impl std::io::Write,
+    rec: &device::RegRecord,
+    key: &str,
+    name: &str,
+) -> std::io::Result<()> {
+    let h = &rec.header;
+    let time = device::format_filetime(h.timestamp);
+    let name = if name.is_empty() { "(default)" } else { name };
+    let unreadable = if h.flags & REG_FLAG_UNREADABLE != 0 { " (unreadable)" } else { "" };
+    let detail = match h.op {
+        x if x == RegOp::CreateKey as u32 => format!("CREATEKEY {key}"),
+        x if x == RegOp::DeleteKey as u32 => format!("DELETEKEY {key}"),
+        x if x == RegOp::DeleteValue as u32 => format!("DELVALUE  {key} : {name}{unreadable}"),
+        x if x == RegOp::SetValue as u32 => {
+            let trunc = if h.flags & REG_FLAG_DATA_TRUNCATED != 0 {
+                format!(" (truncated, original {} bytes)", h.data_original_len)
+            } else {
+                String::new()
+            };
+            format!(
+                "SETVALUE  {key} : {name} = {} {} [{} bytes]{trunc}{unreadable}",
+                regval::type_name(h.value_type),
+                regval::format_value(h.value_type, rec.data, 32),
+                rec.data.len()
+            )
+        }
+        other => format!("op={other} {key}"),
+    };
+    writeln!(out, "{time} pid={:<6} {detail}", h.pid)
 }

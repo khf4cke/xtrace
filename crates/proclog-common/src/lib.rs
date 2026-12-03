@@ -11,7 +11,7 @@ pub const SYMLINK_NAME: &str = r"\DosDevices\ProcLog";
 pub const USER_DEVICE_PATH: &str = r"\\.\ProcLog";
 
 /// プロトコルのバージョン。構造体レイアウトを変えたら上げる。
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// 文字列フィールドの最大長 (UTF-16 コードユニット数)。超えた分は切り詰める。
 pub const MAX_IMAGE_PATH: usize = 520;
@@ -27,6 +27,7 @@ pub const TOKEN_ELEVATED: u32 = 1 << 1;
 
 const FILE_DEVICE_UNKNOWN: u32 = 0x0000_0022;
 const METHOD_BUFFERED: u32 = 0;
+const METHOD_OUT_DIRECT: u32 = 2;
 const FILE_READ_ACCESS: u32 = 0x0001;
 const FILE_WRITE_ACCESS: u32 = 0x0002;
 
@@ -46,6 +47,11 @@ pub const IOCTL_PROCLOG_READ_EVENTS: u32 =
 /// 出力: `ReadEventsHeader` に続けて `FileEvent` が `count` 個。通知は REGISTER_EVENT と同じ Event。
 pub const IOCTL_PROCLOG_READ_FILE_EVENTS: u32 =
     ctl_code(FILE_DEVICE_UNKNOWN, 0x802, METHOD_BUFFERED, FILE_READ_ACCESS);
+
+/// 出力: `ReadEventsHeader` に続けて可変長の `RegEventHeader` レコードが `count` 個。
+/// 出力バッファは `REG_MAX_RECORD` 以上にすること。大きいので METHOD_OUT_DIRECT (MDL) で受け渡す。
+pub const IOCTL_PROCLOG_READ_REG_EVENTS: u32 =
+    ctl_code(FILE_DEVICE_UNKNOWN, 0x803, METHOD_OUT_DIRECT, FILE_READ_ACCESS);
 
 // ---- イベント --------------------------------------------------------------
 
@@ -211,6 +217,82 @@ impl FileEvent {
 
 const _: () = assert!(core::mem::size_of::<FileEvent>() == 56 + MAX_FILE_PATH * 4);
 const _: () = assert!(core::mem::offset_of!(FileEvent, path) == 56);
+
+// ---- レジストリ操作イベント ------------------------------------------------
+
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegOp {
+    /// キーの新規作成 (既存キーのオープンは含まない)
+    CreateKey = 1,
+    /// 値の書き込み
+    SetValue = 2,
+    /// キーの削除
+    DeleteKey = 3,
+    /// 値の削除
+    DeleteValue = 4,
+}
+
+/// キーパスの最大長 (UTF-16 コードユニット数)。NT パス (`\REGISTRY\MACHINE\...`)。
+pub const REG_MAX_KEY: usize = 2048;
+/// 値の名前の最大長 (レジストリの上限 16383 文字)
+pub const REG_MAX_VALUE_NAME: usize = 16383;
+/// 保存する値データの最大バイト数。超えた分は切り詰めて `data_original_len` に元の長さを残す。
+pub const REG_MAX_DATA: usize = 1 << 20;
+
+/// `RegEventHeader::flags` のビット
+pub const REG_FLAG_KEY_TRUNCATED: u32 = 1 << 0;
+pub const REG_FLAG_NAME_TRUNCATED: u32 = 1 << 1;
+pub const REG_FLAG_DATA_TRUNCATED: u32 = 1 << 2;
+/// 呼び出し元のバッファを読めなかった (値の名前/データは空)
+pub const REG_FLAG_UNREADABLE: u32 = 1 << 3;
+/// キー名を取得できなかった
+pub const REG_FLAG_NO_KEY_NAME: u32 = 1 << 4;
+
+/// 可変長レコードの先頭。後ろに key (UTF-16) → value_name (UTF-16) → data (バイト列) が続き、
+/// 全体を 8 バイト境界に揃えた長さが `size`。
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct RegEventHeader {
+    /// パディング込みのレコード全体のバイト数 (8 の倍数)
+    pub size: u32,
+    /// `RegOp` の値
+    pub op: u32,
+    /// 操作したプロセス
+    pub pid: u32,
+    /// 操作の NTSTATUS
+    pub status: i32,
+    /// FILETIME (UTC)
+    pub timestamp: i64,
+    pub flags: u32,
+    /// SetValue: REG_SZ などの型
+    pub value_type: u32,
+    /// 後続の data のバイト数 (切り詰め後)
+    pub data_len: u32,
+    /// SetValue: 元のデータサイズ
+    pub data_original_len: u32,
+    /// key の UTF-16 コードユニット数
+    pub key_len: u16,
+    /// value_name の UTF-16 コードユニット数
+    pub value_name_len: u16,
+    pub _reserved: u32,
+}
+
+impl RegEventHeader {
+    pub const SIZE: usize = core::mem::size_of::<Self>();
+
+    /// ヘッダと可変部からレコード全体のバイト数を求める
+    pub const fn record_size(key_len: usize, value_name_len: usize, data_len: usize) -> usize {
+        (Self::SIZE + (key_len + value_name_len) * 2 + data_len + 7) & !7
+    }
+}
+
+/// 1 レコードの最大バイト数
+pub const REG_MAX_RECORD: usize =
+    RegEventHeader::record_size(REG_MAX_KEY, REG_MAX_VALUE_NAME, REG_MAX_DATA);
+
+const _: () = assert!(RegEventHeader::SIZE == 48);
+const _: () = assert!(core::mem::offset_of!(RegEventHeader, timestamp) == 16);
 
 // レイアウトが意図せず変わったらコンパイルエラーにする
 const _: () = assert!(core::mem::size_of::<ReadEventsHeader>() == 16);
