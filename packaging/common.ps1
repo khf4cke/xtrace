@@ -56,6 +56,32 @@ function Remove-ProcLogDriver {
     if (Test-Path 'C:\proclog') { Remove-Item 'C:\proclog' -Recurse -Force }
 }
 
+# テスト証明書を LocalMachine の Root / TrustedPublisher に登録 (または削除) する
+function Set-TestCertTrust([string]$cerPath, [switch]$Remove) {
+    $cer = New-Object Security.Cryptography.X509Certificates.X509Certificate2 $cerPath
+    foreach ($store in 'Root', 'TrustedPublisher') {
+        $p = "Cert:\LocalMachine\$store\$($cer.Thumbprint)"
+        if ($Remove) {
+            if (Test-Path $p) { Remove-Item $p; Write-Host "Removed test certificate from LocalMachine\$store" }
+        } elseif (-not (Test-Path $p)) {
+            Import-Certificate -FilePath $cerPath -CertStoreLocation "Cert:\LocalMachine\$store" | Out-Null
+            Write-Host "Imported test certificate into LocalMachine\$store"
+        }
+    }
+}
+
+# ドライバを Driver Store に追加してインストールする (サービス ProcLog が作られる)
+function Install-ProcLogDriver([string]$inf) {
+    Invoke-Native pnputil.exe /add-driver $inf /install
+    if (-not (Get-Service $DriverName -ErrorAction SilentlyContinue)) { throw "driver service $DriverName was not created" }
+}
+
+# $SvcExe をサービスとして登録して開始する
+function Register-ProcLogService([string]$dbPath) {
+    if ($dbPath) { Invoke-Native $SvcExe install --db $dbPath } else { Invoke-Native $SvcExe install }
+    Invoke-Native sc.exe start $SvcName
+}
+
 function Show-ProcLogStatus {
     foreach ($n in $DriverName, $SvcName) {
         $s = Get-Service $n -ErrorAction SilentlyContinue

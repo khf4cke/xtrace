@@ -64,3 +64,17 @@ if (Test-Path $zip) { Remove-Item $zip -Force }
 Compress-Archive -Path "$stage\*" -DestinationPath $zip
 Write-Host "Package: $zip"
 Get-ChildItem $stage -Recurse -File | ForEach-Object { '  {0,-28} {1,9}' -f $_.FullName.Substring($stage.Length + 1), $_.Length }
+
+# ---- インストーラー (Inno Setup があれば) ----
+$iscc = @("$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe", "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe") |
+    Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $iscc) {
+    Write-Warning 'Inno Setup 6 (ISCC.exe) が見つからないのでインストーラーは作りません (winget install JRSoftware.InnoSetup)'
+    return
+}
+& $iscc /Q "/DAppVersion=$version" "/DStageDir=$stage" "/DOutDir=$distDir" (Join-Path $root 'packaging\proclog.iss')
+if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
+$setup = Join-Path $distDir "proclog-setup-$version.exe"
+& $signtool sign /q /fd SHA256 /s My /sha1 $cert.Thumbprint $setup
+if ($LASTEXITCODE -ne 0) { throw "signtool (setup) failed ($LASTEXITCODE)" }
+Write-Host ("Installer: {0} ({1:N0} bytes)" -f $setup, (Get-Item $setup).Length)

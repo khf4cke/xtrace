@@ -24,30 +24,16 @@ if (-not (Test-TestSigning)) {
     exit 0
 }
 
-# テスト証明書を信頼済みにする (ドライバの署名検証とインストール時の確認ダイアログ回避)
-$cerPath = Join-Path $PSScriptRoot 'ProcLogTestCert.cer'
-$cer = New-Object Security.Cryptography.X509Certificates.X509Certificate2 $cerPath
-foreach ($store in 'Root', 'TrustedPublisher') {
-    if (-not (Test-Path "Cert:\LocalMachine\$store\$($cer.Thumbprint)")) {
-        Import-Certificate -FilePath $cerPath -CertStoreLocation "Cert:\LocalMachine\$store" | Out-Null
-        Write-Host "Imported test certificate into LocalMachine\$store"
-    }
-}
+Set-TestCertTrust (Join-Path $PSScriptRoot 'ProcLogTestCert.cer')
 
 # 既存のものを止めて外す (旧バージョン・sc create で作った開発版も含む)
 Remove-ProcLogService
 Remove-ProcLogDriver
 
-# ドライバ: Driver Store に追加してインストール (サービス ProcLog が作られる)
-$inf = Join-Path $PSScriptRoot 'driver\proclog_driver.inf'
-Invoke-Native pnputil.exe /add-driver $inf /install
-if (-not (Get-Service $DriverName -ErrorAction SilentlyContinue)) { throw "driver service $DriverName was not created" }
-
-# サービス: exe を Program Files に置いて登録
+Install-ProcLogDriver (Join-Path $PSScriptRoot 'driver\proclog_driver.inf')
 New-Item -ItemType Directory -Force $InstallDir | Out-Null
 Copy-Item (Join-Path $PSScriptRoot 'proclog-svc.exe') $InstallDir -Force
-if ($DbPath) { Invoke-Native $SvcExe install --db $DbPath } else { Invoke-Native $SvcExe install }
-Invoke-Native sc.exe start $SvcName
+Register-ProcLogService $DbPath
 
 Start-Sleep -Seconds 2
 Show-ProcLogStatus

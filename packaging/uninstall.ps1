@@ -21,11 +21,7 @@ if ($RemoveData -and (Test-Path $DataDir)) {
     Write-Host "Removed $DataDir"
 }
 if ($RemoveCert) {
-    $cer = New-Object Security.Cryptography.X509Certificates.X509Certificate2 (Join-Path $PSScriptRoot 'ProcLogTestCert.cer')
-    foreach ($store in 'Root', 'TrustedPublisher') {
-        Remove-Item "Cert:\LocalMachine\$store\$($cer.Thumbprint)" -ErrorAction SilentlyContinue
-    }
-    Write-Host 'Removed test certificate'
+    Set-TestCertTrust (Join-Path $PSScriptRoot 'ProcLogTestCert.cer') -Remove
 }
 Show-ProcLogStatus
 Write-Host 'Uninstalled.'

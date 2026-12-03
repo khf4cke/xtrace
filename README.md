@@ -11,7 +11,7 @@ Windows のプロセス起動/終了をカーネルドライバで捕捉し、SQ
 | `crates/proclog-driver` | WDM カーネルドライバ (windows-drivers-rs) |
 | `crates/proclog-svc` | ユーザーモード側 (受信 → SQLite) |
 | `scripts/` | ビルド・署名、配布パッケージ作成、テスト VM の初期設定 |
-| `packaging/` | 配布パッケージに入れる `install.ps1` / `uninstall.ps1` |
+| `packaging/` | インストーラー定義 (`proclog.iss`) と、配布物に入れる PowerShell スクリプト |
 
 ## 進捗
 
@@ -22,18 +22,23 @@ Windows のプロセス起動/終了をカーネルドライバで捕捉し、SQ
 - [x] フェーズ 6: Windows サービス化 (`ProcLogSvc`, 自動開始・遅延, ドライバに依存, 異常終了時に再起動)
 - [x] フェーズ 7: デバイス/データフォルダの ACL、Program Files への配置、Driver Verifier・負荷テスト
 - [x] 配布形式: INF/CAT 付きの zip パッケージ、Driver Store 経由のインストール/アンインストール
+- [x] インストーラー: Inno Setup の `proclog-setup-<ver>.exe` (アプリと機能からアンインストール可)
 
 ## 配布パッケージを作る (ホスト)
 
 ```powershell
+winget install JRSoftware.InnoSetup    # 初回のみ (インストーラーを作る場合)
 .\scripts\package.ps1
 ```
 
-リリースビルド → `stampinf` (DriverVer) → `inf2cat` → カタログ署名 を行い、`dist\proclog-<ver>.zip` を作る。
+リリースビルド → `stampinf` (DriverVer) → `inf2cat` → カタログ署名 を行い、`dist\` に次の 2 つを作る。
+
+- `proclog-setup-<ver>.exe` — インストーラー (テスト証明書で署名)。Inno Setup がなければ作らない
+- `proclog-<ver>.zip` — スクリプトで入れる版 (中身は下記)
 
 ```
 proclog-0.1.0\
-  install.ps1 / uninstall.ps1 / common.ps1
+  install.ps1 / uninstall.ps1 / common.ps1 / setup-actions.ps1 (インストーラー用)
   proclog-svc.exe
   ProcLogTestCert.cer          テスト証明書 (初回に CN=ProcLog Test Cert を CurrentUser\My に作成)
   driver\proclog_driver.inf / .sys / .cat
@@ -42,7 +47,19 @@ proclog-0.1.0\
 
 ドライバだけビルドするなら `.\scripts\build-driver.ps1` (`-Release` でリリース)。出力は `target\<profile>\package\`。
 
-## インストール (対象マシン、管理者 PowerShell)
+## インストール (対象マシン)
+
+### インストーラー
+
+`proclog-setup-<ver>.exe` を実行する (管理者権限を要求する)。更新も同じ exe を実行するだけ。
+
+- テスト署名モードが無効なら、有効にするか確認される → 有効にしたら再起動してもう一度実行
+- 配置先は `C:\Program Files\proclog` 固定。ドライバ・サービス・証明書の登録は `setup\setup-actions.ps1` が行う
+- アンインストールは「アプリと機能」から。サービス・ドライバ・テスト証明書を外し、DB とログ (`C:\ProgramData\proclog`) は残す
+- サイレント: `proclog-setup-<ver>.exe /VERYSILENT /SUPPRESSMSGBOXES` (テスト署名モードが有効なマシンのみ)
+- 処理ログ: `%TEMP%\proclog-setup.log` (実行したユーザーの TEMP)
+
+### zip 版 (管理者 PowerShell)
 
 zip を展開して実行する。
 
