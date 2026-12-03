@@ -1,15 +1,5 @@
-//! proclog カーネルドライバ (フェーズ 3)
-//!
-//! - `PsSetCreateProcessNotifyRoutineEx` でプロセスの起動/終了を受け取る
-//! - 固定長 `ProcessEvent` をリングバッファ (ページプール, 上限 `QUEUE_CAPACITY`) に積む
-//!   - あふれたら最古のイベントを捨てて `dropped` を数える
-//! - `\Device\ProcLog` (`\\.\ProcLog`) の IOCTL でユーザーモードに渡す
-//!   - `IOCTL_PROCLOG_REGISTER_EVENT`: ユーザーの Event ハンドルを登録 → 新着時に KeSetEvent
-//!   - `IOCTL_PROCLOG_READ_EVENTS`: 溜まったイベントをまとめて取り出す
-//!
-//! ロックは KGUARDED_MUTEX (IRQL は PASSIVE のまま)。通知コールバックも IOCTL も
-//! PASSIVE_LEVEL で呼ばれ、ImageFileName などはページング可能なメモリにあり得るので
-//! スピンロック (DISPATCH_LEVEL) ではなくこちらを使う。
+//! proclog カーネルドライバ: プロセスの起動/終了をリングバッファに積み、IOCTL で渡す。
+//! 文字列がページング可能なメモリにあり得るので、ロックはスピンロックでなく KGUARDED_MUTEX。
 
 #![no_std]
 
@@ -32,7 +22,7 @@ use proclog_common::{
 };
 use wdk_sys::{
     _MODE, _TOKEN_INFORMATION_CLASS, BOOLEAN, DEVICE_OBJECT, DRIVER_OBJECT, EVENT_MODIFY_STATE,
-    ExEventObjectType, FILE_DEVICE_SECURE_OPEN, FILE_DEVICE_UNKNOWN, HANDLE, IO_NO_INCREMENT,
+    ExEventObjectType, FILE_DEVICE_SECURE_OPEN, FILE_DEVICE_UNKNOWN, GUID, HANDLE, IO_NO_INCREMENT,
     IO_STACK_LOCATION, IRP, IRP_MJ_CLEANUP, IRP_MJ_CLOSE, IRP_MJ_CREATE, IRP_MJ_DEVICE_CONTROL,
     KGUARDED_MUTEX, LARGE_INTEGER, NTSTATUS, OBJ_KERNEL_HANDLE, PCUNICODE_STRING, PDEVICE_OBJECT,
     PDRIVER_OBJECT, PEPROCESS, PFILE_OBJECT, POOL_FLAG_PAGED, PPS_CREATE_NOTIFY_INFO, PRKEVENT,
@@ -40,7 +30,7 @@ use wdk_sys::{
     STATUS_INVALID_PARAMETER, STATUS_SUCCESS, SeTokenObjectType, TOKEN_ELEVATION,
     TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, UNICODE_STRING,
     ntddk::{
-        DbgPrint, ExAllocatePool2, ExFreePoolWithTag, IoCreateDevice, IoCreateSymbolicLink,
+        DbgPrint, ExAllocatePool2, ExFreePoolWithTag, IoCreateSymbolicLink,
         IoDeleteDevice, IoDeleteSymbolicLink, IofCompleteRequest, KeAcquireGuardedMutex,
         KeInitializeGuardedMutex, KeQuerySystemTimePrecise, KeReleaseGuardedMutex, KeSetEvent,
         ObOpenObjectByPointer, ObReferenceObjectByHandle, ObfDereferenceObject,
@@ -57,6 +47,35 @@ const FALSE: BOOLEAN = 0;
 const QUEUE_CAPACITY: usize = 1024;
 /// プールタグ (poolmon / !pool で "PLog" と表示される)
 const POOL_TAG: u32 = u32::from_le_bytes(*b"PLog");
+
+/// デバイスの ACL: SYSTEM と (昇格済みの) Administrators だけがフルアクセス。
+/// 一般ユーザーや UAC で昇格していない管理者は `\\.\ProcLog` を開けない。
+const DEVICE_SDDL_STR: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
+static DEVICE_SDDL_W: [u16; DEVICE_SDDL_STR.len()] = proclog_common::ascii_to_utf16(DEVICE_SDDL_STR);
+
+/// このドライバ固有のデバイスクラス GUID {6b1f3c8e-4d2a-4f7b-9a51-2c7e8d0f1a37}
+static DEVICE_CLASS_GUID: GUID = GUID {
+    Data1: 0x6b1f_3c8e,
+    Data2: 0x4d2a,
+    Data3: 0x4f7b,
+    Data4: [0x9a, 0x51, 0x2c, 0x7e, 0x8d, 0x0f, 0x1a, 0x37],
+};
+
+unsafe extern "C" {
+    /// wdmsec.h の `IoCreateDeviceSecure` (マクロで WdmlibIoCreateDeviceSecure に置き換わる)
+    #[link_name = "WdmlibIoCreateDeviceSecure"]
+    fn IoCreateDeviceSecure(
+        driver_object: PDRIVER_OBJECT,
+        device_extension_size: u32,
+        device_name: *mut UNICODE_STRING,
+        device_type: u32,
+        device_characteristics: u32,
+        exclusive: BOOLEAN,
+        default_sddl: *const UNICODE_STRING,
+        device_class_guid: *const GUID,
+        device_object: *mut PDEVICE_OBJECT,
+    ) -> NTSTATUS;
+}
 
 const DEVICE_NAME_STR: &str = proclog_common::DEVICE_NAME;
 const SYMLINK_NAME_STR: &str = proclog_common::SYMLINK_NAME;
@@ -115,8 +134,7 @@ struct Locked {
 }
 
 impl Locked {
-    /// # Safety
-    /// IRQL <= APC_LEVEL で呼ぶこと。DriverEntry で mutex 初期化済みであること。
+    /// Safety: IRQL <= APC_LEVEL かつ mutex 初期化済みであること
     unsafe fn acquire() -> Self {
         let st = state();
         unsafe { KeAcquireGuardedMutex(&raw mut (*st).mutex) };
@@ -152,10 +170,7 @@ fn unicode_string(buf: &'static [u16]) -> UNICODE_STRING {
     }
 }
 
-/// UNICODE_STRING を固定長配列にコピーし、(文字数, 切り詰めたか) を返す
-///
-/// # Safety
-/// `src` は NULL か、有効な UNICODE_STRING を指すこと
+/// UNICODE_STRING (NULL 可) を固定長配列にコピーし、(文字数, 切り詰めたか) を返す
 unsafe fn copy_unicode(src: PCUNICODE_STRING, dst: &mut [u16]) -> (u16, bool) {
     let Some(s) = (unsafe { src.as_ref() }) else {
         return (0, false);
@@ -177,10 +192,7 @@ fn now_filetime() -> i64 {
     }
 }
 
-/// `IoGetCurrentIrpStackLocation` 相当 (C ではインライン関数なのでバインディングがない)
-///
-/// # Safety
-/// `irp` は有効な IRP であること
+/// `IoGetCurrentIrpStackLocation` 相当 (C のインライン関数なのでバインディングがない)
 #[inline]
 unsafe fn current_stack(irp: *mut IRP) -> *mut IO_STACK_LOCATION {
     unsafe {
@@ -193,10 +205,7 @@ unsafe fn current_stack(irp: *mut IRP) -> *mut IO_STACK_LOCATION {
     }
 }
 
-/// `IoCompleteRequest` 相当
-///
-/// # Safety
-/// `irp` は有効で、まだ完了していないこと
+/// `IoCompleteRequest` 相当 (未完了の IRP に対して呼ぶ)
 unsafe fn complete(irp: *mut IRP, status: NTSTATUS, information: usize) -> NTSTATUS {
     unsafe {
         (*irp).IoStatus.__bindgen_anon_1.Status = status;
@@ -217,10 +226,7 @@ struct TokenInfo {
     sid: [u8; MAX_SID],
 }
 
-/// `ZwQueryInformationToken` で固定長の値を 1 つ読む
-///
-/// # Safety
-/// `token` は有効なカーネルハンドル。`T` はその情報クラスの出力型と一致すること。
+/// `ZwQueryInformationToken` で固定長の値を 1 つ読む (`T` は情報クラスの出力型)
 unsafe fn query_token_fixed<T>(token: HANDLE, class: TOKEN_INFORMATION_CLASS) -> Option<T> {
     let mut value = core::mem::MaybeUninit::<T>::zeroed();
     let mut ret = 0u32;
@@ -236,11 +242,8 @@ unsafe fn query_token_fixed<T>(token: HANDLE, class: TOKEN_INFORMATION_CLASS) ->
     (status == STATUS_SUCCESS).then(|| unsafe { value.assume_init() })
 }
 
-/// プロセスのユーザー SID・整合性レベル・昇格の有無・セッション ID を取得する。
-/// 失敗した項目は 0 のまま (`flags` に `TOKEN_INFO_VALID` が立たない)。
-///
-/// # Safety
-/// PASSIVE_LEVEL で呼ぶこと。`process` は有効な EPROCESS。
+/// ユーザー SID・整合性レベル・昇格・セッション ID を取得する (PASSIVE_LEVEL)。
+/// 失敗した項目は 0 のまま。
 unsafe fn query_token_info(process: PEPROCESS) -> TokenInfo {
     let mut info = TokenInfo {
         flags: 0,
@@ -438,8 +441,7 @@ unsafe extern "C" fn dispatch_device_control(
     unsafe { complete(irp, status, info) }
 }
 
-/// 入力の u64 をユーザーの Event ハンドルとして参照し、通知先として登録する。
-/// METHOD_BUFFERED の IOCTL は呼び出し元プロセスのコンテキストで届くので、ここでハンドルを解決できる。
+/// 入力の u64 をユーザーの Event ハンドルとして解決し、通知先に登録する。
 unsafe fn ioctl_register_event(
     irp: *mut IRP,
     stack: &IO_STACK_LOCATION,
@@ -607,13 +609,16 @@ unsafe fn init(driver: &mut DRIVER_OBJECT) -> NTSTATUS {
         // デバイスとシンボリックリンク
         let mut name = unicode_string(&DEVICE_NAME_W);
         let mut device: PDEVICE_OBJECT = ptr::null_mut();
-        let status = IoCreateDevice(
+        let sddl = unicode_string(&DEVICE_SDDL_W);
+        let status = IoCreateDeviceSecure(
             driver,
             0,
             &mut name,
             FILE_DEVICE_UNKNOWN,
             FILE_DEVICE_SECURE_OPEN,
             FALSE,
+            &sddl,
+            &DEVICE_CLASS_GUID,
             &mut device,
         );
         if status != STATUS_SUCCESS {
@@ -634,8 +639,7 @@ unsafe fn init(driver: &mut DRIVER_OBJECT) -> NTSTATUS {
         driver.MajorFunction[IRP_MJ_DEVICE_CONTROL as usize] = Some(dispatch_device_control);
         driver.DriverUnload = Some(driver_unload);
 
-        // 最後にコールバック登録 (ここから先は通知が来る)
-        // STATUS_ACCESS_DENIED (0xC0000022) の場合は /INTEGRITYCHECK が付いていない
+        // 最後にコールバック登録。ACCESS_DENIED なら /INTEGRITYCHECK が付いていない
         let status = PsSetCreateProcessNotifyRoutineEx(Some(on_process_notify), FALSE);
         if status != STATUS_SUCCESS {
             return status;

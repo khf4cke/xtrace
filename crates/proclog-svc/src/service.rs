@@ -1,12 +1,10 @@
-//! Windows サービスとしての実行と、install / uninstall
-//!
-//! - サービス名 `ProcLogSvc`、LocalSystem、自動開始 (遅延)
-//! - ドライバのサービス `ProcLog` に依存させるので、SCM がドライバを先に開始してくれる
-//!   (ドライバ自体は手動開始のまま。起動直後の BSOD ループを避けるため)
-//! - 異常終了時は 5s / 10s / 30s 後に再起動
+//! Windows サービス ProcLogSvc の実行と install / uninstall。
+//! 遅延自動開始でドライバ ProcLog に依存させ、ドライバ自体は手動開始のままにする。
 
 use std::{
     ffi::OsString,
+    path::Path,
+    process::Command,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -93,6 +91,38 @@ fn run_service() -> windows_service::Result<()> {
     };
     log!("service stopping ({})", if result.is_ok() { "ok" } else { "error" });
     set(ServiceState::Stopped, exit_code, Duration::ZERO)?;
+    Ok(())
+}
+
+/// データフォルダを SYSTEM と Administrators だけがアクセスできるようにする。
+/// 全ユーザーのコマンドラインが入るため、一般ユーザーには読ませない。
+pub fn secure_data_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    // フォルダは継承を外し SYSTEM (S-1-5-18) と Administrators (S-1-5-32-544) だけにする
+    icacls(dir.as_os_str(), &[
+        "/inheritance:r",
+        "/grant:r",
+        "*S-1-5-18:(OI)(CI)F",
+        "*S-1-5-32-544:(OI)(CI)F",
+        "/C",
+        "/Q",
+    ])?;
+    // 既存のファイルはフォルダの ACL を継承し直す (/T で直接付与すると DACL が空になる)
+    if std::fs::read_dir(dir)?.next().is_some() {
+        icacls(dir.join("*").as_os_str(), &["/reset", "/T", "/C", "/Q"])?;
+    }
+    log!("restricted ACL of {} to SYSTEM and Administrators", dir.display());
+    Ok(())
+}
+
+fn icacls(target: &std::ffi::OsStr, args: &[&str]) -> std::io::Result<()> {
+    let out = Command::new("icacls").arg(target).args(args).output()?;
+    if !out.status.success() {
+        return Err(std::io::Error::other(format!(
+            "icacls failed: {}",
+            String::from_utf8_lossy(&out.stdout).trim()
+        )));
+    }
     Ok(())
 }
 

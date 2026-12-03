@@ -1,8 +1,5 @@
-//! SQLite への保存
-//!
-//! - WAL + synchronous=NORMAL
-//! - 受信スレッドとは別の書き込みスレッドで、100 件または 1 秒ごとに 1 トランザクションで INSERT
-//! - EXIT イベントは同じ PID の直近の CREATE 行に `start_id` で紐付ける (このプロセスが見た範囲のみ)
+//! SQLite への保存。別スレッドで 100 件または 1 秒ごとにまとめて INSERT する (WAL)。
+//! EXIT 行は同じ PID の直近の CREATE 行に `start_id` で紐付ける。
 
 use std::{
     collections::HashMap,

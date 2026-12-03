@@ -1,16 +1,7 @@
 ﻿<#
 .SYNOPSIS
-  [VM 内・管理者で 1 回だけ実行] テスト署名ドライバを動かすための初期設定。
-
-.DESCRIPTION
-  - テスト署名モードを有効化 (Secure Boot が無効になっている必要あり)
-  - DbgPrint を DebugView で見られるよう Debug Print Filter を設定
-  - クラッシュ時に完全メモリダンプを残す
-  - テスト証明書を Root / TrustedPublisher に登録 (-CertPath 指定時)
-  実行後に再起動が必要。
-
-.EXAMPLE
-  .\vm-setup.ps1 -CertPath ..\package\ProcLogTestCert.cer
+  [VM・管理者・初回のみ] テスト署名モード、DbgPrint 表示、ダンプ設定、証明書登録を行う。
+  例: .\vm-setup.ps1 -CertPath ..\package\ProcLogTestCert.cer (実行後に再起動)
 #>
 [CmdletBinding()]
 param(

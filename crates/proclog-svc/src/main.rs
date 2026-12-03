@@ -1,21 +1,5 @@
-//! proclog ユーザーモード側
-//!
-//! ドライバ (`\\.\ProcLog`) からプロセスの起動/終了イベントを受け取り、SQLite (WAL) に記録する。
-//!
-//! 使い方 (管理者で実行):
-//!   proclog-svc.exe [--db PATH] [--duration SECONDS] [--quiet]
-//!       コンソールで記録する (Ctrl+C か --duration 経過まで)。既定では受信イベントも表示。
-//!   proclog-svc.exe --show N [--db PATH]
-//!       DB の直近 N プロセスを表示する。
-//!   proclog-svc.exe install [--db PATH]
-//!       Windows サービス ProcLogSvc として登録する (自動開始・遅延、ドライバ ProcLog に依存)。
-//!   proclog-svc.exe uninstall
-//!       サービスを停止して削除する。
-//!   proclog-svc.exe --service [--db PATH]
-//!       SCM から起動されるときの形式 (手で実行しない)。
-//!
-//! 既定の DB:   C:\ProgramData\proclog\proclog.db
-//! サービスのログ: C:\ProgramData\proclog\proclog-svc.log
+//! proclog ユーザーモード側: ドライバからイベントを受け取り SQLite に記録する。
+//! 使い方は `proclog-svc --help` を参照。
 
 mod db;
 mod device;
@@ -68,6 +52,19 @@ fn main() {
             }
         },
         Command::Install => {
+            // DB とログの置き場所を先に作ってアクセス権を絞る
+            let mut dirs = vec![PathBuf::from(DATA_DIR)];
+            if let Some(parent) = db.parent()
+                && parent != std::path::Path::new(DATA_DIR)
+            {
+                dirs.push(parent.to_path_buf());
+            }
+            for dir in &dirs {
+                if let Err(e) = service::secure_data_dir(dir) {
+                    eprintln!("error: cannot secure {}: {e}", dir.display());
+                    std::process::exit(1);
+                }
+            }
             // --db を指定した場合だけ SCM の起動引数に入れる
             let launch: Vec<OsString> = args
                 .db

@@ -1,6 +1,4 @@
-//! ユーザーモードで付け足す情報 (SID → 文字列/アカウント名, 実行ファイルの SHA-256)
-//!
-//! どちらも書き込みスレッドから呼ばれ、結果をキャッシュする。
+//! ユーザーモードで付け足す情報 (SID の文字列化・アカウント名, 実行ファイルの SHA-256)。
 
 use std::{
     collections::HashMap,
@@ -109,8 +107,7 @@ pub struct HashCache {
 }
 
 impl HashCache {
-    /// NT パス (`\??\C:\...`, `\SystemRoot\...`, `\Device\HarddiskVolumeN\...`) のファイルを
-    /// ハッシュする。サイズと更新時刻が前回と同じならキャッシュを返す。
+    /// NT パスのファイルをハッシュする。サイズと更新時刻が同じならキャッシュを返す。
     pub fn sha256(&mut self, nt_path: &str) -> Option<String> {
         if nt_path.is_empty() {
             return None;

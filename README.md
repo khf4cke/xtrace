@@ -19,7 +19,7 @@ Windows のプロセス起動/終了をカーネルドライバで捕捉し、SQ
 - [x] フェーズ 4: SQLite (WAL, バッチ INSERT, `processes` ビュー, `--show`)
 - [x] フェーズ 5: ユーザー SID・アカウント名 / 整合性レベル / 昇格 / セッション ID / SHA-256 (プロトコル v2, スキーマ v2)
 - [x] フェーズ 6: Windows サービス化 (`ProcLogSvc`, 自動開始・遅延, ドライバに依存, 異常終了時に再起動)
-- [ ] フェーズ 7: Driver Verifier・負荷テスト
+- [x] フェーズ 7: デバイス/データフォルダの ACL、Program Files への配置、Driver Verifier・負荷テスト
 
 ## ビルド (ホスト)
 
@@ -77,11 +77,12 @@ cargo build -p proclog-svc
 .\scripts\vm-uninstall-service.ps1                       # 停止 + 削除 (-RemoveDriver でドライバ登録も削除)
 ```
 
-- ファイルは `C:\proclog` に置かれる。サービス `ProcLogSvc` (LocalSystem) は `proclog-svc.exe --service` で動く
+- ファイルは `C:\Program Files\proclog` に置かれる (一般ユーザーが書き換えられない場所)。サービス `ProcLogSvc` (LocalSystem) は `proclog-svc.exe --service` で動く
 - 自動開始 (遅延)。ドライバ `ProcLog` に依存しているので、SCM がドライバを先にロードする
   (ドライバ自体は手動開始のまま。ブート直後の BSOD ループを避けるため)
 - 異常終了時は 5s / 10s / 30s 後に再起動 (0 以外の終了コードでも再起動)
 - ログ: `C:\ProgramData\proclog\proclog-svc.log` (10MB を超えたら起動時に `.log.old` へ退避)
+- `C:\ProgramData\proclog` (DB・ログ) は install 時に SYSTEM と Administrators だけに絞る (全ユーザーのコマンドラインを含むため)
 - 万一ブートのたびに BSOD する場合は、セーフモードで起動して `sc config ProcLogSvc start= demand`
 
 ### DB スキーマ
@@ -106,13 +107,20 @@ cargo build -p proclog-svc
 DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だけが出る。
 
 > ドライバは手動開始 (`start= demand`)。VM を再起動したら `sc start ProcLog` か `vm-load.ps1` で開始し直す。
-> アプリが `\\.\ProcLog` を開いている間に `sc stop` すると `STOP_PENDING` になり、アプリが終了した時点でアンロードされる。
+> コンソールのアプリが `\\.\ProcLog` を開いている間に `sc stop` すると `STOP_PENDING` になり、終了時にアンロードされる。
+> ProcLogSvc の実行中は依存関係により `sc stop ProcLog` が拒否される (先にサービスを止める)。
 
 ### ドライバの仕様メモ
 
-- キューは 1024 件 (1 件 5184 バイト, ページプール ~5MB)。あふれたら最古を捨て、`dropped_total` に累計を返す
+- キューは 1024 件 (1 件 5272 バイト, ページプール ~5MB)。あふれたら最古を捨て、`dropped_total` に累計を返す
 - ロックは KGUARDED_MUTEX (PASSIVE_LEVEL のまま)。ImageFileName 等がページ可能メモリにあり得るため
-- TODO (フェーズ 7): デバイスの ACL を SYSTEM/Administrators のみに絞る (`IoCreateDeviceSecure`)。現状は既定 ACL
+- デバイスは `IoCreateDeviceSecure` で SDDL `D:P(A;;GA;;;SY)(A;;GA;;;BA)`。非管理者・非昇格の管理者は開けない
+
+### テスト結果 (フェーズ 7, Win10 22H2 VM)
+
+- Driver Verifier (`/standard`) 下でロード/アンロード 20 回、`cmd.exe` 3000 個を 8 並列で起動 (41 秒)
+  → BSOD なし、6049 イベントをすべて記録、ドロップ 0、プール割り当て失敗 0、サービスのメモリ ~8MB
+- `LOCAL SERVICE` から `\\.\ProcLog` を開くとアクセス拒否 (os error 5)。DB・ログも読めない
 
 ### トラブルシュート
 

@@ -1,15 +1,7 @@
 ﻿<#
 .SYNOPSIS
-  proclog ドライバをビルドし、テスト署名した .sys を target\<profile>\package に出力する。
-
-.DESCRIPTION
-  cargo-make のパッケージングフローの代わりに使う簡易版。
-  sc create で直接ロードする前提なので INF/CAT は作らない。
-  初回はテスト用コード署名証明書 (CN=ProcLog Test Cert) を CurrentUser\My に作成する。
-
-.EXAMPLE
-  .\scripts\build-driver.ps1            # debug
-  .\scripts\build-driver.ps1 -Release   # release
+  ドライバをビルドしてテスト署名し、target\<profile>\package に出力する。
+  例: .\scripts\build-driver.ps1 [-Release]
 #>
 [CmdletBinding()]
 param(

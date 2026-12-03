@@ -18,7 +18,7 @@ proclog-common = { path = "crates/proclog-common" }
 [profile.dev]
 panic = "abort"
 
-# wdk-sys は生成コードが巨大 (~7MB) で、デバッグ情報付きだと rustc がメモリ不足で落ちることがある
+# wdk-sys はデバッグ情報付きだと rustc がメモリ不足で落ちることがある
 [profile.dev.package.wdk-sys]
 debug = 0
 

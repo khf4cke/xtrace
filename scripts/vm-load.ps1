@@ -1,13 +1,7 @@
 ﻿<#
 .SYNOPSIS
-  [VM 内・管理者] proclog ドライバを (再) インストールして起動する。
-
-.DESCRIPTION
-  既に起動していれば停止し、.sys を C:\proclog にコピーしてから
-  サービス "ProcLog" (kernel driver, demand start) を作成/更新して開始する。
-
-.EXAMPLE
-  .\vm-load.ps1 -SysPath ..\package\proclog_driver.sys
+  [VM・管理者] ドライバだけを Program Files\proclog に配置して (再) 起動する。
+  ProcLogSvc が動いていれば先に止めること。
 #>
 [CmdletBinding()]
 param(
@@ -16,7 +10,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $serviceName = 'ProcLog'
-$installDir = 'C:\proclog'
+$installDir = Join-Path $env:ProgramFiles 'proclog'
 $target = Join-Path $installDir 'proclog_driver.sys'
 
 if (-not (Test-Path $SysPath)) { throw "not found: $SysPath" }

@@ -23,17 +23,9 @@ pub struct RunOptions {
     pub print: bool,
 }
 
-/// `stop` が立つか `duration` が経つまで記録する。
-/// デバイスや DB を開けない・読み取りに失敗した場合は Err (サービスなら異常終了扱い)。
+/// `stop` が立つか `duration` が経つまで記録する。失敗時は Err。
 pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
-    let device = Device::open().map_err(|e| {
-        format!(
-            "failed to open {}: {e} (ドライバがロードされているか、管理者/SYSTEM で実行しているか確認)",
-            proclog_common::USER_DEVICE_PATH
-        )
-    })?;
-    let writer = DbWriter::start(&opts.db)
-        .map_err(|e| format!("failed to open database {}: {e}", opts.db.display()))?;
+    let (device, writer) = open(opts).inspect_err(|e| log!("proclog-svc: {e}"))?;
     log!(
         "proclog-svc {}: connected to {} (protocol v{}), db={}{}",
         env!("CARGO_PKG_VERSION"),
@@ -118,6 +110,18 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
         log!("proclog-svc: {e}");
     }
     result
+}
+
+fn open(opts: &RunOptions) -> Result<(Device, DbWriter), String> {
+    let device = Device::open().map_err(|e| {
+        format!(
+            "failed to open {}: {e} (ドライバがロードされているか、管理者/SYSTEM で実行しているか確認)",
+            proclog_common::USER_DEVICE_PATH
+        )
+    })?;
+    let writer = DbWriter::start(&opts.db)
+        .map_err(|e| format!("failed to open database {}: {e}", opts.db.display()))?;
+    Ok((device, writer))
 }
 
 fn print_event(ev: &ProcessEvent) {

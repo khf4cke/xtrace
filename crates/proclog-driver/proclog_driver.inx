@@ -1,7 +1,6 @@
 ;
 ; proclog_driver.inf
-; Primitive (non-PnP) kernel driver. 開発中は sc create/start で直接ロードするため、
-; この INF はパッケージング (stampinf/inf2cat/署名) を通すためのもの。
+; Primitive (non-PnP) driver. 開発中は sc で直接ロードし、この INF はパッケージング用。
 ;
 
 [Version]
