@@ -29,8 +29,9 @@ $filterKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Debug Print
 New-Item $filterKey -Force | Out-Null
 New-ItemProperty $filterKey -Name DEFAULT -Value 0xf -PropertyType DWord -Force | Out-Null
 
-# 1 = 完全メモリダンプ (C:\Windows\MEMORY.DMP)
-Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl' -Name CrashDumpEnabled -Value 1
+# 7 = 自動メモリダンプ (カーネルメモリのみ, C:\Windows\MEMORY.DMP) + ミニダンプ。
+# 完全メモリダンプ (1) は 12GB 超を書くので再起動まで 30 分～1 時間かかった。原因調査はミニダンプでほぼ足りる
+Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl' -Name CrashDumpEnabled -Value 7
 
 if ($CertPath) {
     certutil -addstore -f Root $CertPath | Out-Null

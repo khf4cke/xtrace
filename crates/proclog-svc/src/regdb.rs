@@ -10,7 +10,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use proclog_common::{EventKind, ProcessEvent, REG_FLAG_HAS_OLD, RegOp};
+use proclog_common::{
+    EventKind, ProcessEvent, REG_FLAG_DATA_TRUNCATED, REG_FLAG_HAS_OLD, REG_FLAG_OLD_TRUNCATED,
+    REG_FLAG_UNREADABLE, RegOp,
+};
 use rusqlite::{Connection, params, types::Value};
 use windows_sys::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
@@ -95,6 +98,7 @@ CREATE TABLE IF NOT EXISTS reg_events (
     flags       INTEGER NOT NULL,   -- bit0 キー切り詰め / bit1 名前切り詰め / bit2 データ切り詰め / bit3 読めない
                                     -- bit4 キー名なし / bit5 変更前の値あり / bit6 変更前の値を切り詰め
                                     -- bit7 キー削除に伴う値の記録 / bit8 キー削除時の値の記録が上限で途中まで
+                                    -- bit9 前と同じ値の書き直し (old_* は空)
     new_key_id      INTEGER REFERENCES keys(id), -- rename_key のみ。変更後のキー
     old_value_type  INTEGER,        -- 上書き・削除される前の値 (flags bit5 のとき)
     old_data        BLOB,
@@ -141,6 +145,7 @@ SELECT
     r.old_value, r.old_data, r.old_data_size,
     (r.flags & 64) != 0 AS old_truncated,
     (r.flags & 128) != 0 AS with_key_delete,
+    (r.flags & 512) != 0 AS unchanged,
     r.flags
 FROM reg_events r
 JOIN processes p ON p.id = r.process_id
@@ -167,6 +172,9 @@ struct RegRow {
     old_size: Option<u32>,
 }
 
+/// アプリ側で付ける flags: set_value で前の値と型・データがまったく同じだった (old_* は保存しない)
+const FLAG_UNCHANGED: u32 = 1 << 9;
+
 impl RegRow {
     fn data_bytes(&self) -> usize {
         self.data.as_ref().map_or(0, Vec::len) + self.old_data.as_ref().map_or(0, Vec::len)
@@ -178,7 +186,20 @@ impl From<&RegRecord<'_>> for RegRow {
         let h = &r.header;
         let has_name = h.op == RegOp::SetValue as u32 || h.op == RegOp::DeleteValue as u32;
         let set = h.op == RegOp::SetValue as u32;
-        let has_old = h.flags & REG_FLAG_HAS_OLD != 0;
+        let mut flags = h.flags;
+        let mut has_old = h.flags & REG_FLAG_HAS_OLD != 0;
+        // 同じ値の書き直し (常駐サービスが多い) は前の値を重ねて保存しない。切り詰めた値は全体を比べられないので対象外
+        let partial = REG_FLAG_DATA_TRUNCATED | REG_FLAG_OLD_TRUNCATED | REG_FLAG_UNREADABLE;
+        if set
+            && has_old
+            && h.flags & partial == 0
+            && h.old_value_type == h.value_type
+            && h.old_data_original_len == h.data_original_len
+            && r.old_data == r.data
+        {
+            has_old = false;
+            flags = (flags & !REG_FLAG_HAS_OLD) | FLAG_UNCHANGED;
+        }
         let key = String::from_utf16_lossy(r.key);
         // キー名変更: value_name に新しい名前 (最後の要素だけ) が入っている
         let new_key = (h.op == RegOp::RenameKey as u32).then(|| {
@@ -192,7 +213,7 @@ impl From<&RegRecord<'_>> for RegRow {
             op: h.op,
             pid: h.pid,
             status: h.status,
-            flags: h.flags,
+            flags,
             timestamp: h.timestamp,
             key,
             value_name: has_name.then(|| String::from_utf16_lossy(r.value_name)),
@@ -676,7 +697,7 @@ pub fn show_recent(path: &Path, n: u32) -> rusqlite::Result<()> {
     let mut stmt = conn.prepare(
         "SELECT r.time_utc, r.op, r.pid, r.process, r.key, r.value_name, e.value_type, e.data,
                 r.data_size, r.data_truncated, r.new_key, e.old_value_type, e.old_data,
-                r.old_truncated, r.with_key_delete, r.status
+                r.old_truncated, r.with_key_delete, r.status, r.unchanged
          FROM reg_ops r JOIN reg_events e ON e.id = r.id ORDER BY r.id DESC LIMIT ?1",
     )?;
     struct Row {
@@ -696,6 +717,7 @@ pub fn show_recent(path: &Path, n: u32) -> rusqlite::Result<()> {
         old_truncated: bool,
         with_key: bool,
         status: i32,
+        unchanged: bool,
     }
     let rows = stmt.query_map([n], |r| {
         Ok(Row {
@@ -715,6 +737,7 @@ pub fn show_recent(path: &Path, n: u32) -> rusqlite::Result<()> {
             old_truncated: r.get(13)?,
             with_key: r.get(14)?,
             status: r.get(15)?,
+            unchanged: r.get(16)?,
         })
     })?;
     let mut list: Vec<Row> = rows.collect::<Result<_, _>>()?;
@@ -744,6 +767,9 @@ pub fn show_recent(path: &Path, n: u32) -> rusqlite::Result<()> {
                 regval::format_value(t, &d, 32),
                 if r.old_truncated { ", truncated" } else { "" }
             );
+        }
+        if r.unchanged {
+            detail += " (unchanged)";
         }
         if r.with_key {
             detail += " (with key)";
@@ -803,6 +829,14 @@ mod tests {
         let r = RegRow::from(&rec);
         assert_eq!((r.value_name.as_deref(), r.value_type, r.data_size), (Some("v"), Some(4), Some(4)));
         assert_eq!((r.old_type, r.old_data.as_deref(), r.old_size), (Some(4), Some(&[1u8, 0, 0, 0][..]), Some(4)));
+        assert_eq!(r.flags & FLAG_UNCHANGED, 0);
+        // 同じ値の書き直し: 前の値は持たず、印だけ付ける
+        let rec = RegRecord { header, key: &key, value_name: &name, data: &[7, 0, 0, 0], old_data: &[7, 0, 0, 0] };
+        let r = RegRow::from(&rec);
+        assert_eq!((r.old_type, r.old_data, r.flags & (FLAG_UNCHANGED | REG_FLAG_HAS_OLD)), (None, None, FLAG_UNCHANGED));
+        // 型が違えば変化あり
+        let rec = RegRecord { header: RegEventHeader { old_value_type: 3, ..header }, key: &key, value_name: &name, data: &[7, 0, 0, 0], old_data: &[7, 0, 0, 0] };
+        assert_eq!(RegRow::from(&rec).old_type, Some(3));
         // キー名変更: value_name の新しい名前を親キーにつなげる
         let new: Vec<u16> = "Y".encode_utf16().collect();
         let header = RegEventHeader { op: RegOp::RenameKey as u32, ..Default::default() };
