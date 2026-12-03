@@ -15,6 +15,7 @@ use proclog_common::{
 use crate::{
     db::DbWriter,
     device::{self, Device},
+    filedb::FileDbWriter,
     enrich, log,
 };
 
@@ -24,19 +25,33 @@ pub struct RunOptions {
     pub duration: Option<Duration>,
     /// 受信したイベントを stdout に表示する
     pub print: bool,
-    /// ファイル操作イベントも読んで表示する。値はパスの絞り込み (部分一致、大小無視。空なら全部)
+    /// ファイル操作イベントを表示する。値はパスの絞り込み (部分一致、大小無視。空なら全部)
     pub file_events: Option<String>,
+    /// ファイル操作の保存先 (None なら保存しない)
+    pub file_db: Option<PathBuf>,
+    /// fileops.db の保持日数 (0 なら消さない)
+    pub file_retention_days: u32,
+}
+
+impl RunOptions {
+    fn reads_files(&self) -> bool {
+        self.file_events.is_some() || self.file_db.is_some()
+    }
 }
 
 /// `stop` が立つか `duration` が経つまで記録する。失敗時は Err。
 pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
-    let (device, writer) = open(opts).inspect_err(|e| log!("proclog-svc: {e}"))?;
+    let (device, writer, mut file_db) = open(opts).inspect_err(|e| log!("proclog-svc: {e}"))?;
     log!(
-        "proclog-svc {}: connected to {} (protocol v{}), db={}{}",
+        "proclog-svc {}: connected to {} (protocol v{}), db={}{}{}",
         env!("CARGO_PKG_VERSION"),
         proclog_common::USER_DEVICE_PATH,
         proclog_common::PROTOCOL_VERSION,
         opts.db.display(),
+        opts.file_db
+            .as_ref()
+            .map(|p| format!(", file db={} (keep {} days)", p.display(), opts.file_retention_days))
+            .unwrap_or_default(),
         opts.duration
             .map(|d| format!(", exit after {}s", d.as_secs()))
             .unwrap_or_default()
@@ -87,6 +102,9 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
             }
             for ev in events {
                 writer.push(ev);
+                if let Some(f) = &mut file_db {
+                    f.push_process(ev);
+                }
                 if opts.print {
                     print_event(ev);
                 }
@@ -97,9 +115,10 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
             }
         }
 
-        if let Some(filter) = &opts.file_events {
-            let print = opts.print.then_some(filter.as_str());
-            match drain_file_events(&device, &mut file_buf, print, &mut file_stats) {
+        if opts.reads_files() {
+            let print = opts.file_events.as_deref().filter(|_| opts.print);
+            match drain_file_events(&device, &mut file_buf, print, file_db.as_mut(), &mut file_stats)
+            {
                 Ok(pending) => file_pending = pending,
                 Err(e) => {
                     result = Err(format!("read file events failed: {e}"));
@@ -108,7 +127,7 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
             }
         }
     }
-    if opts.file_events.is_some() {
+    if opts.reads_files() {
         log!(
             "file events: create={} write={} delete={} rename={} printed={} driver dropped_total={}",
             file_stats.by_op[1],
@@ -122,6 +141,19 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
 
     // デバイスを先に閉じてから DB を閉じる
     drop(device);
+    if let Some(f) = file_db {
+        match f.finish() {
+            Ok(s) => log!(
+                "fileops: inserted {} in {} batches (session {}), app dropped={}, retention removed={}",
+                s.inserted,
+                s.batches,
+                s.session_id,
+                s.app_dropped,
+                s.retention_deleted
+            ),
+            Err(e) => log!("fileops: failed to close session: {e}"),
+        }
+    }
     match writer.finish() {
         Ok(s) => log!(
             "proclog-svc: stopped after {}s; received {total} events, inserted {} in {} batches \
@@ -143,7 +175,7 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
     result
 }
 
-fn open(opts: &RunOptions) -> Result<(Device, DbWriter), String> {
+fn open(opts: &RunOptions) -> Result<(Device, DbWriter, Option<FileDbWriter>), String> {
     let device = Device::open().map_err(|e| {
         format!(
             "failed to open {}: {e} (ドライバがロードされているか、管理者/SYSTEM で実行しているか確認)",
@@ -152,7 +184,14 @@ fn open(opts: &RunOptions) -> Result<(Device, DbWriter), String> {
     })?;
     let writer = DbWriter::start(&opts.db)
         .map_err(|e| format!("failed to open database {}: {e}", opts.db.display()))?;
-    Ok((device, writer))
+    let file_db = match &opts.file_db {
+        Some(p) => Some(
+            FileDbWriter::start(p, opts.file_retention_days)
+                .map_err(|e| format!("failed to open database {}: {e}", p.display()))?,
+        ),
+        None => None,
+    };
+    Ok((device, writer, file_db))
 }
 
 #[derive(Default)]
@@ -172,6 +211,7 @@ fn drain_file_events(
     device: &Device,
     buf: &mut device::EventBuffer<FileEvent>,
     filter: Option<&str>,
+    mut db: Option<&mut FileDbWriter>,
     stats: &mut FileStats,
 ) -> std::io::Result<bool> {
     use std::io::Write;
@@ -186,8 +226,14 @@ fn drain_file_events(
                 header.dropped_total
             );
             stats.dropped = header.dropped_total;
+            if let Some(db) = db.as_deref_mut() {
+                db.dropped(header.dropped_total);
+            }
         }
         for ev in events {
+            if let Some(db) = db.as_deref_mut() {
+                db.push_file(ev);
+            }
             if let Some(n) = stats.by_op.get_mut(ev.op as usize) {
                 *n += 1;
             }

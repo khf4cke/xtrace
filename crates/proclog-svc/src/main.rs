@@ -3,6 +3,7 @@
 
 mod db;
 mod device;
+mod filedb;
 mod enrich;
 mod log;
 mod recorder;
@@ -19,6 +20,8 @@ use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
 
 const DATA_DIR: &str = r"C:\ProgramData\proclog";
 const DEFAULT_DB: &str = r"C:\ProgramData\proclog\proclog.db";
+const DEFAULT_FILE_DB: &str = r"C:\ProgramData\proclog\fileops.db";
+const DEFAULT_FILE_RETENTION_DAYS: u32 = 7;
 const SERVICE_LOG: &str = r"C:\ProgramData\proclog\proclog-svc.log";
 
 /// コンソール実行時の停止フラグ (Ctrl+C で立つ)
@@ -27,6 +30,7 @@ static CONSOLE_STOP: AtomicBool = AtomicBool::new(false);
 enum Command {
     Console,
     Show(u32),
+    ShowFiles(u32),
     Install,
     Uninstall,
     Service,
@@ -38,11 +42,17 @@ struct Args {
     duration: Option<Duration>,
     quiet: bool,
     file_events: Option<String>,
+    file_db: Option<PathBuf>,
+    no_file_db: bool,
+    file_retention_days: Option<u32>,
 }
 
 fn main() {
     let args = parse_args();
     let db = args.db.clone().unwrap_or_else(|| PathBuf::from(DEFAULT_DB));
+    let file_db = (!args.no_file_db)
+        .then(|| args.file_db.clone().unwrap_or_else(|| PathBuf::from(DEFAULT_FILE_DB)));
+    let file_retention_days = args.file_retention_days.unwrap_or(DEFAULT_FILE_RETENTION_DAYS);
 
     let code = match args.command {
         Command::Show(n) => match db::show_recent(&db, n) {
@@ -52,13 +62,27 @@ fn main() {
                 1
             }
         },
+        Command::ShowFiles(n) => {
+            let path = args.file_db.clone().unwrap_or_else(|| PathBuf::from(DEFAULT_FILE_DB));
+            match filedb::show_recent(&path, n) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("failed to read {}: {e}", path.display());
+                    1
+                }
+            }
+        }
         Command::Install => {
             // DB とログの置き場所を先に作ってアクセス権を絞る
             let mut dirs = vec![PathBuf::from(DATA_DIR)];
-            if let Some(parent) = db.parent()
-                && parent != std::path::Path::new(DATA_DIR)
+            for parent in [Some(db.as_path()), file_db.as_deref()]
+                .into_iter()
+                .flatten()
+                .filter_map(std::path::Path::parent)
             {
-                dirs.push(parent.to_path_buf());
+                if !dirs.iter().any(|d| d == parent) {
+                    dirs.push(parent.to_path_buf());
+                }
             }
             for dir in &dirs {
                 if let Err(e) = service::secure_data_dir(dir) {
@@ -71,6 +95,13 @@ fn main() {
                 .db
                 .iter()
                 .flat_map(|p| [OsString::from("--db"), p.clone().into_os_string()])
+                .chain(args.file_db.iter().flat_map(|p| {
+                    [OsString::from("--file-db"), p.clone().into_os_string()]
+                }))
+                .chain(args.no_file_db.then(|| OsString::from("--no-file-db")))
+                .chain(args.file_retention_days.iter().flat_map(|d| {
+                    [OsString::from("--file-retention-days"), OsString::from(d.to_string())]
+                }))
                 .collect();
             report(service::install(launch))
         }
@@ -84,6 +115,8 @@ fn main() {
                 duration: None,
                 print: false,
                 file_events: None,
+                file_db,
+                file_retention_days,
             };
             match service::run_dispatcher(opts) {
                 Ok(()) => 0,
@@ -101,6 +134,8 @@ fn main() {
                 duration: args.duration,
                 print: !args.quiet,
                 file_events: args.file_events.clone(),
+                file_db,
+                file_retention_days,
             };
             match recorder::run(&opts, &CONSOLE_STOP) {
                 Ok(()) => 0,
@@ -138,6 +173,9 @@ fn parse_args() -> Args {
         duration: None,
         quiet: false,
         file_events: None,
+        file_db: None,
+        no_file_db: false,
+        file_retention_days: None,
     };
     match it.peek().map(String::as_str) {
         Some("install") => {
@@ -181,6 +219,28 @@ fn parse_args() -> Args {
                     _ => String::new(),
                 })
             }
+            "--file-db" => {
+                args.file_db = Some(
+                    it.next()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| usage("--file-db needs a path")),
+                )
+            }
+            "--no-file-db" => args.no_file_db = true,
+            "--file-retention-days" => {
+                args.file_retention_days = Some(
+                    it.next()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or_else(|| usage("--file-retention-days needs a number")),
+                )
+            }
+            "--show-files" => {
+                args.command = Command::ShowFiles(
+                    it.next()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or_else(|| usage("--show-files needs a count")),
+                )
+            }
             "-h" | "--help" => usage(""),
             other => usage(&format!("unknown argument: {other}")),
         }
@@ -192,11 +252,16 @@ fn usage(msg: &str) -> ! {
     if !msg.is_empty() {
         eprintln!("{msg}");
     }
-    eprintln!("usage: proclog-svc [--db PATH] [--duration SECONDS] [--quiet]   record in console");
-    eprintln!("       proclog-svc --file-events [FILTER] [--quiet] [--duration S]  also print file events (F3 test)");
-    eprintln!("       proclog-svc --show N [--db PATH]                        show recent processes");
-    eprintln!("       proclog-svc install [--db PATH]                         register Windows service");
-    eprintln!("       proclog-svc uninstall                                   remove Windows service");
-    eprintln!("data dir: {DATA_DIR} (db: proclog.db, service log: proclog-svc.log)");
+    eprintln!("usage: proclog-svc [OPTIONS] [--duration SECONDS] [--quiet]  record in console");
+    eprintln!("       proclog-svc --show N [--db PATH]                     show recent processes");
+    eprintln!("       proclog-svc --show-files N [--file-db PATH]          show recent file operations");
+    eprintln!("       proclog-svc install [OPTIONS]                        register Windows service");
+    eprintln!("       proclog-svc uninstall                                remove Windows service");
+    eprintln!("options: --db PATH                 process DB");
+    eprintln!("         --file-db PATH            file operation DB");
+    eprintln!("         --no-file-db              do not record file operations");
+    eprintln!("         --file-retention-days N   delete file operations older than N days (default {DEFAULT_FILE_RETENTION_DAYS}, 0 = keep)");
+    eprintln!("         --file-events [FILTER]    also print file operations whose path contains FILTER");
+    eprintln!("data dir: {DATA_DIR} (proclog.db, fileops.db, proclog-svc.log)");
     std::process::exit(2);
 }

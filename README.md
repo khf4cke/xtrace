@@ -26,8 +26,9 @@ Windows のプロセス起動/終了をカーネルドライバで捕捉し、SQ
 - [x] F1: Filter Manager (fltKernel.h) のバインディングを build.rs の bindgen で生成
 - [x] F2: ミニフィルタとして登録 (FSFilter Activity Monitor, Altitude 385217)。ファイル操作の捕捉はまだ
 - [x] F3/F4: ファイル操作 (作成/オープン・書き込み・削除・名前変更) を捕捉し、専用リング + `IOCTL_PROCLOG_READ_FILE_EVENTS` (プロトコル v3) で受け渡し。
-  `proclog-svc --file-events [FILTER]` でコンソールに表示 (DB 保存はまだ)
-- [ ] F5〜F6: fileops.db への保存・保持期間、負荷検証
+  `proclog-svc --file-events [FILTER]` でコンソールに表示
+- [x] F5: `fileops.db` に保存 (プロセスへの紐付け、パスのドライブ文字変換、保持期間 7 日)、`--show-files`
+- [ ] F6: 長時間・実運用に近い負荷での検証、性能測定
 
 ## 配布パッケージを作る (ホスト)
 
@@ -86,10 +87,14 @@ zip を展開して実行する。
 ```powershell
 $exe = 'C:\Program Files\proclog\proclog-svc.exe'
 & $exe --show 20                  # DB の直近 20 プロセスを表示
+& $exe --show-files 50            # fileops.db の直近 50 件のファイル操作を表示
 & $exe --quiet --duration 10      # コンソールで 10 秒記録 (サービスを止めてから。Ctrl+C でも終了)
+& $exe --file-events work --duration 10   # パスに "work" を含むファイル操作も画面に出す
 ```
 
-既定の DB は `C:\ProgramData\proclog\proclog.db`。
+既定の DB は `C:\ProgramData\proclog\proclog.db` (プロセス) と `C:\ProgramData\proclog\fileops.db` (ファイル操作)。
+`--db` / `--file-db PATH` / `--no-file-db` / `--file-retention-days N` (既定 7、0 で消さない) で変更できる。
+`install` に付けるとサービスの起動引数に入る。
 
 ### サービス
 
@@ -119,6 +124,30 @@ $exe = 'C:\Program Files\proclog\proclog-svc.exe'
 - スキーマ v1 の DB は起動時に自動で列追加される (`PRAGMA user_version` で管理)
 - `start_id` はアプリが見た範囲でしか紐付かない (アプリ起動前に始まったプロセス、ドロップされた起動イベントは NULL)
 - 例: `SELECT * FROM processes WHERE image_path LIKE '%\powershell.exe' ORDER BY id DESC LIMIT 20;`
+
+### fileops.db スキーマ
+
+| テーブル / ビュー | 内容 |
+|---|---|
+| `sessions` | proclog.db と同じ。加えて `app_dropped` (書き込みが追いつかずアプリ側で捨てた数) |
+| `processes` | ファイルを操作したプロセス。`pid` + `start_time` で一意、`image_path`、`last_seen` |
+| `file_events` | 1 操作 = 1 行。`op` 1=create / 2=write / 3=delete / 4=rename、`process_id` → `processes.id` |
+| `drop_stats` | ドライバの累計ドロップ数 (ファイル側) |
+| `file_ops` (ビュー) | 操作名・プロセスのパスを結合した読みやすい形 |
+
+- パスは `C:\...` (UNC は `\\server\share\...`) に変換して保存。変換できなければ `\Device\...` のまま
+- write はハンドルを閉じた時に 1 行 (回数とバイト数の合計)。`del` などの削除は delete op ではなく
+  create 行の `flags & 8` (delete-on-close) で表れることがある (`file_ops.delete_on_close`)
+- `processes.source` 1 = ドライバの起動通知で知ったプロセス。この場合 `start_time` は proclog.db の起動行の `timestamp` と同じ値:
+  ```sql
+  ATTACH 'C:\ProgramData\proclog\proclog.db' AS p;
+  SELECT f.*, c.command_line FROM file_events f
+    JOIN processes pr ON pr.id = f.process_id
+    JOIN p.process_events c ON c.kind = 1 AND c.pid = pr.pid AND c.timestamp = pr.start_time;
+  ```
+  2 = サービス起動前からいたプロセス (OS に照会、`start_time` はプロセスの作成時刻)、0 = 照会できなかった
+- 保持期間 (既定 7 日) を過ぎた行は起動時と 1 時間ごとに少しずつ消す (`auto_vacuum=INCREMENTAL` で領域も返す)
+- 書き込みは別スレッドで 1000 件または 1 秒ごと。キューは 5 万件まで、あふれた分は `app_dropped` に数える
 
 DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だけが出る。
 
@@ -154,6 +183,11 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
   → BSOD なし、ファイルイベント 53709 件・プロセスイベント 669 件をドロップ 0 で受信、
   fltmc detach/attach と unload/load 5 回も問題なし、プール割り当て失敗 0、残りはリング 2 つ (ページ 14MB) のみ
 - `--file-events` で 1 行ずつ表示するとそれ自体が遅く、上記負荷ではドロップする。件数だけ見るなら `--quiet`
+
+### テスト結果 (F5, Win10 22H2 VM)
+
+- サービス稼働中に同じ負荷 (19 秒): fileops.db に 52135 行を 61 バッチで保存、ドライバ・アプリともドロップ 0、
+  サービスのメモリ 15MB。5.4 万行で fileops.db は約 9MB
 
 ### トラブルシュート
 
