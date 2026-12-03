@@ -32,7 +32,7 @@ const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(10);
 const DELETE_CHUNK: i64 = 20_000;
 /// 終了したプロセスの対応表を残しておく時間 (終了後に届くファイルイベント用)
 const EXITED_GRACE: i64 = 60 * 10_000_000;
-const FILETIME_DAY: i64 = 86_400 * 10_000_000;
+pub(crate) const FILETIME_DAY: i64 = 86_400 * 10_000_000;
 
 /// 1: 初版 (F5) / 2: パスを paths に分離、time_utc 列をビューへ / 3: パスを NT 形式のまま保存、volumes を追加
 /// (v1, v2 は検証環境でしか使っていないので作り直す)
@@ -195,7 +195,7 @@ pub struct FileDbStats {
 }
 
 /// チェックポイントスレッドの停止用 Sender と JoinHandle (合計 ms, 最大 ms)
-type Checkpointer = (Sender<()>, JoinHandle<(u64, u64)>);
+pub(crate) type Checkpointer = (Sender<()>, JoinHandle<(u64, u64)>);
 
 /// 書き込みスレッドへのハンドル
 pub struct FileDbWriter {
@@ -231,7 +231,7 @@ impl FileDbWriter {
         ckpt_conn.busy_timeout(Duration::from_secs(5))?;
         let ckpt = std::thread::Builder::new()
             .name("filedb-checkpoint".into())
-            .spawn(move || checkpoint_loop(ckpt_conn, stop_rx))
+            .spawn(move || checkpoint_loop(ckpt_conn, stop_rx, "fileops"))
             .expect("spawn filedb-checkpoint");
         Ok(Self {
             tx: Some(tx),
@@ -304,22 +304,7 @@ impl Drop for FileDbWriter {
 }
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let conn = Connection::open(path)?;
-    // 新規 DB の時だけ効く (テーブル作成前に設定する必要がある)
-    conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
-    conn.pragma_update(None, "journal_mode", "WAL")?;
-    conn.pragma_update(None, "synchronous", "NORMAL")?;
-    // インデックス更新のページを多めにキャッシュする (既定は 2MB)
-    conn.pragma_update(None, "cache_size", -32768)?;
-    // チェックポイントは別スレッド (checkpoint_loop) で行う。遅いディスクでも書き込みを止めないため
-    conn.pragma_update(None, "wal_autocheckpoint", 0)?;
-    // 全部書き戻した後の WAL ファイルは 64MB まで切り詰める
-    conn.pragma_update(None, "journal_size_limit", 64 * 1024 * 1024)?;
-    conn.pragma_update(None, "foreign_keys", "ON")?;
-    conn.busy_timeout(Duration::from_secs(5))?;
+    let conn = open_configured(path)?;
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if version > SCHEMA_VERSION {
         return Err(rusqlite::Error::InvalidParameterName(format!(
@@ -343,25 +328,46 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     Ok(conn)
 }
 
+/// DB を開いて共通の設定をする (registry.db と共用)
+pub(crate) fn open_configured(path: &Path) -> rusqlite::Result<Connection> {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let conn = Connection::open(path)?;
+    // 新規 DB の時だけ効く (テーブル作成前に設定する必要がある)
+    conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    // インデックス更新のページを多めにキャッシュする (既定は 2MB)
+    conn.pragma_update(None, "cache_size", -32768)?;
+    // チェックポイントは別スレッド (checkpoint_loop) で行う。遅いディスクでも書き込みを止めないため
+    conn.pragma_update(None, "wal_autocheckpoint", 0)?;
+    // 全部書き戻した後の WAL ファイルは 64MB まで切り詰める
+    conn.pragma_update(None, "journal_size_limit", 64 * 1024 * 1024)?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    Ok(conn)
+}
+
 // ---- プロセスの対応表 ------------------------------------------------------------
 
-struct ProcEntry {
-    start: i64,
+pub(crate) struct ProcEntry {
+    pub(crate) start: i64,
     end: Option<i64>,
-    image: Option<String>,
-    source: u8,
+    pub(crate) image: Option<String>,
+    pub(crate) source: u8,
     /// processes.id (まだ DB に入れていなければ None)
-    row: Option<i64>,
+    pub(crate) row: Option<i64>,
 }
 
 /// PID → そのPIDを使った (使っている) プロセスの一覧
 #[derive(Default)]
-struct ProcTable {
+pub(crate) struct ProcTable {
     map: HashMap<u32, Vec<ProcEntry>>,
 }
 
 impl ProcTable {
-    fn start(&mut self, pid: u32, time: i64, image: String) {
+    pub(crate) fn start(&mut self, pid: u32, time: i64, image: String) {
         let list = self.map.entry(pid).or_default();
         // 同じ PID の前のプロセスがまだ終了扱いでなければ、ここで終わったことにする
         if let Some(prev) = list.last_mut()
@@ -372,7 +378,7 @@ impl ProcTable {
         list.push(ProcEntry { start: time, end: None, image: Some(image), source: 1, row: None });
     }
 
-    fn exit(&mut self, pid: u32, time: i64) {
+    pub(crate) fn exit(&mut self, pid: u32, time: i64) {
         if let Some(e) = self.map.get_mut(&pid).and_then(|l| l.last_mut())
             && e.end.is_none()
         {
@@ -381,7 +387,7 @@ impl ProcTable {
     }
 
     /// `ts` の時点で `pid` だったプロセス。知らなければ OS に問い合わせて登録する。
-    fn lookup(&mut self, pid: u32, ts: i64) -> &mut ProcEntry {
+    pub(crate) fn lookup(&mut self, pid: u32, ts: i64) -> &mut ProcEntry {
         let list = self.map.entry(pid).or_default();
         let found = list.iter().rposition(|e| e.start <= ts);
         let idx = match found {
@@ -400,7 +406,7 @@ impl ProcTable {
     }
 
     /// 終了から一定時間たったものを捨てる
-    fn prune(&mut self, now: i64) {
+    pub(crate) fn prune(&mut self, now: i64) {
         self.map.retain(|_, list| {
             list.retain(|e| e.end.is_none_or(|end| now - end < EXITED_GRACE));
             !list.is_empty()
@@ -681,12 +687,12 @@ fn flush(
 
 /// WAL の内容を DB 本体へ書き戻す (PASSIVE なので書き込みスレッドを止めない)。
 /// `stop` が閉じられたら終了し、(合計 ms, 最大 ms) を返す。
-fn checkpoint_loop(conn: Connection, stop: Receiver<()>) -> (u64, u64) {
+pub(crate) fn checkpoint_loop(conn: Connection, stop: Receiver<()>, tag: &str) -> (u64, u64) {
     let (mut total, mut max) = (0u64, 0u64);
     while let Err(RecvTimeoutError::Timeout) = stop.recv_timeout(CHECKPOINT_INTERVAL) {
         let t = Instant::now();
         if let Err(e) = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE)") {
-            crate::log!("fileops: checkpoint failed: {e}");
+            crate::log!("{tag}: checkpoint failed: {e}");
         }
         let ms = t.elapsed().as_millis() as u64;
         total += ms;

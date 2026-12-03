@@ -56,6 +56,31 @@ pub fn format_value(t: u32, data: &[u8], max_hex: usize) -> String {
     }
 }
 
+/// DB の `value` 列に入れる値。文字列はそのまま (MULTI_SZ は改行区切り)、数値は 10 進。
+/// バイナリなど文字にできない型は None。
+pub fn decode_text(t: u32, data: &[u8]) -> Option<String> {
+    match t {
+        1 | 2 | 6 => {
+            let s = utf16(data);
+            let end = s.iter().position(|&c| c == 0).unwrap_or(s.len());
+            Some(String::from_utf16_lossy(&s[..end]))
+        }
+        7 => {
+            let s = utf16(data);
+            let parts: Vec<String> = s
+                .split(|&c| c == 0)
+                .filter(|p| !p.is_empty())
+                .map(String::from_utf16_lossy)
+                .collect();
+            Some(parts.join("\n"))
+        }
+        4 if data.len() == 4 => Some(u32::from_le_bytes(data.try_into().unwrap()).to_string()),
+        5 if data.len() == 4 => Some(u32::from_be_bytes(data.try_into().unwrap()).to_string()),
+        11 if data.len() == 8 => Some(u64::from_le_bytes(data.try_into().unwrap()).to_string()),
+        _ => None,
+    }
+}
+
 /// 先頭 `max` バイトを 16 進で
 pub fn hex(data: &[u8], max: usize) -> String {
     let mut s: String = data.iter().take(max).map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ");

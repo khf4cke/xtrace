@@ -18,6 +18,7 @@ use crate::{
     db::DbWriter,
     device::{self, Device},
     filedb::FileDbWriter,
+    regdb::RegDbWriter,
     enrich, log, regval,
 };
 
@@ -35,6 +36,10 @@ pub struct RunOptions {
     pub file_retention_days: u32,
     /// レジストリ操作を表示する。値はキーパス/値の名前の絞り込み (部分一致、大小無視。空なら全部)
     pub reg_events: Option<String>,
+    /// レジストリ操作の保存先 (None なら保存しない)
+    pub reg_db: Option<PathBuf>,
+    /// registry.db の保持日数 (0 なら消さない)
+    pub reg_retention_days: u32,
 }
 
 impl RunOptions {
@@ -43,7 +48,7 @@ impl RunOptions {
     }
 
     fn reads_registry(&self) -> bool {
-        self.reg_events.is_some()
+        self.reg_events.is_some() || self.reg_db.is_some()
     }
 }
 
@@ -51,9 +56,9 @@ impl RunOptions {
 pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
     // 負荷が高い時もドライバのリングを先に空けられるよう、受信スレッドは優先度を上げる
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
-    let (device, writer, mut file_db) = open(opts).inspect_err(|e| log!("proclog-svc: {e}"))?;
+    let (device, writer, mut file_db, mut reg_db) = open(opts).inspect_err(|e| log!("proclog-svc: {e}"))?;
     log!(
-        "proclog-svc {}: connected to {} (protocol v{}), db={}{}{}",
+        "proclog-svc {}: connected to {} (protocol v{}), db={}{}{}{}",
         env!("CARGO_PKG_VERSION"),
         proclog_common::USER_DEVICE_PATH,
         proclog_common::PROTOCOL_VERSION,
@@ -61,6 +66,10 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
         opts.file_db
             .as_ref()
             .map(|p| format!(", file db={} (keep {} days)", p.display(), opts.file_retention_days))
+            .unwrap_or_default(),
+        opts.reg_db
+            .as_ref()
+            .map(|p| format!(", registry db={} (keep {} days)", p.display(), opts.reg_retention_days))
             .unwrap_or_default(),
         opts.duration
             .map(|d| format!(", exit after {}s", d.as_secs()))
@@ -118,6 +127,9 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
                 if let Some(f) = &mut file_db {
                     f.push_process(ev);
                 }
+                if let Some(r) = &mut reg_db {
+                    r.push_process(ev);
+                }
                 if opts.print {
                     print_event(ev);
                 }
@@ -141,7 +153,7 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
         }
         if opts.reads_registry() {
             let print = opts.reg_events.as_deref().filter(|_| opts.print);
-            match drain_reg_events(&device, &mut reg_buf, print, &mut reg_stats) {
+            match drain_reg_events(&device, &mut reg_buf, print, reg_db.as_mut(), &mut reg_stats) {
                 Ok(pending) => reg_pending = pending,
                 Err(e) => {
                     result = Err(format!("read registry events failed: {e}"));
@@ -178,6 +190,23 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
 
     // デバイスを先に閉じてから DB を閉じる
     drop(device);
+    if let Some(r) = reg_db {
+        match r.finish() {
+            Ok(s) => log!(
+                "registry: inserted {} in {} batches (session {}), app dropped={}, retention removed={}, flush total={}ms max={}ms, checkpoint total={}ms max={}ms",
+                s.inserted,
+                s.batches,
+                s.session_id,
+                s.app_dropped,
+                s.retention_deleted,
+                s.flush_ms,
+                s.max_flush_ms,
+                s.checkpoint_ms,
+                s.max_checkpoint_ms
+            ),
+            Err(e) => log!("registry: failed to close session: {e}"),
+        }
+    }
     if let Some(f) = file_db {
         match f.finish() {
             Ok(s) => log!(
@@ -216,7 +245,9 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
     result
 }
 
-fn open(opts: &RunOptions) -> Result<(Device, DbWriter, Option<FileDbWriter>), String> {
+fn open(
+    opts: &RunOptions,
+) -> Result<(Device, DbWriter, Option<FileDbWriter>, Option<RegDbWriter>), String> {
     let device = Device::open().map_err(|e| {
         format!(
             "failed to open {}: {e} (ドライバがロードされているか、管理者/SYSTEM で実行しているか確認)",
@@ -232,7 +263,14 @@ fn open(opts: &RunOptions) -> Result<(Device, DbWriter, Option<FileDbWriter>), S
         ),
         None => None,
     };
-    Ok((device, writer, file_db))
+    let reg_db = match &opts.reg_db {
+        Some(p) => Some(
+            RegDbWriter::start(p, opts.reg_retention_days)
+                .map_err(|e| format!("failed to open database {}: {e}", p.display()))?,
+        ),
+        None => None,
+    };
+    Ok((device, writer, file_db, reg_db))
 }
 
 #[derive(Default)]
@@ -387,6 +425,7 @@ fn drain_reg_events(
     device: &Device,
     buf: &mut device::RegBuffer,
     filter: Option<&str>,
+    mut db: Option<&mut RegDbWriter>,
     stats: &mut RegStats,
 ) -> std::io::Result<bool> {
     use std::io::Write;
@@ -397,6 +436,9 @@ fn drain_reg_events(
         if stats.dropped_at_start.is_none() {
             stats.dropped_at_start = Some(header.dropped_total);
             stats.dropped = header.dropped_total;
+            if let Some(db) = db.as_deref_mut() {
+                db.dropped(header.dropped_total);
+            }
         }
         if header.dropped_total != stats.dropped {
             log!(
@@ -405,6 +447,9 @@ fn drain_reg_events(
                 header.dropped_total
             );
             stats.dropped = header.dropped_total;
+            if let Some(db) = db.as_deref_mut() {
+                db.dropped(header.dropped_total);
+            }
         }
         if header.count == 0 {
             out.flush()?;
@@ -412,6 +457,9 @@ fn drain_reg_events(
         }
         for rec in records {
             let rec = rec?;
+            if let Some(db) = db.as_deref_mut() {
+                db.push_reg(&rec);
+            }
             if let Some(n) = stats.by_op.get_mut(rec.header.op as usize) {
                 *n += 1;
             }

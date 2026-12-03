@@ -32,7 +32,8 @@ Windows のプロセス起動/終了をカーネルドライバで捕捉し、SQ
   DB サイズ、空き領域の返却) を修正
 - [x] R1/R2: レジストリ操作 (キー作成・値の書き込み・キー削除・値削除) を `CmRegisterCallbackEx` で捕捉し、
   可変長レコードのリング + `IOCTL_PROCLOG_READ_REG_EVENTS` (プロトコル v4, METHOD_OUT_DIRECT) で受け渡し。
-  `proclog-svc --reg-events [FILTER]` でコンソールに表示。registry.db への保存 (R3) はまだ
+  `proclog-svc --reg-events [FILTER]` でコンソールに表示。
+- [x] R3: `registry.db` に保存 (プロセスへの紐付け、キーは NT パスのまま、値のデータは BLOB + 読める形の `value` 列、保持期間 7 日)、`--show-reg`
 
 ## 配布パッケージを作る (ホスト)
 
@@ -92,13 +93,16 @@ zip を展開して実行する。
 $exe = 'C:\Program Files\proclog\proclog-svc.exe'
 & $exe --show 20                  # DB の直近 20 プロセスを表示
 & $exe --show-files 50            # fileops.db の直近 50 件のファイル操作を表示
+& $exe --show-reg 50              # registry.db の直近 50 件のレジストリ操作を表示
 & $exe --quiet --duration 10      # コンソールで 10 秒記録 (サービスを止めてから。Ctrl+C でも終了)
 & $exe --file-events work --duration 10   # パスに "work" を含むファイル操作も画面に出す
 & $exe --reg-events ProclogTest --duration 10   # キー/値の名前に "ProclogTest" を含むレジストリ操作も画面に出す
 ```
 
-既定の DB は `C:\ProgramData\proclog\proclog.db` (プロセス) と `C:\ProgramData\proclog\fileops.db` (ファイル操作)。
-`--db` / `--file-db PATH` / `--no-file-db` / `--file-retention-days N` (既定 7、0 で消さない) で変更できる。
+既定の DB は `C:\ProgramData\proclog\proclog.db` (プロセス)、`C:\ProgramData\proclog\fileops.db` (ファイル操作)、
+`C:\ProgramData\proclog\registry.db` (レジストリ操作)。
+`--db` / `--file-db PATH` / `--no-file-db` / `--file-retention-days N` (既定 7、0 で消さない) /
+`--reg-db PATH` / `--no-reg-db` / `--reg-retention-days N` (既定 7) で変更できる。
 `install` に付けるとサービスの起動引数に入る。
 
 ### サービス
@@ -168,6 +172,22 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 > ドライバは手動開始 (`start= demand`)。サービス ProcLogSvc の開始時に依存関係で一緒に開始される。
 > コンソールのアプリが `\\.\ProcLog` を開いている間に `sc stop` すると `STOP_PENDING` になり、終了時にアンロードされる。
 > ProcLogSvc の実行中は依存関係により `sc stop ProcLog` が拒否される (先にサービスを止める)。
+
+### registry.db スキーマ
+
+`C:\ProgramData\proclog\registry.db` (スキーマ v1)。fileops.db と同じく別ファイル・別スレッドで書く。
+
+| テーブル/ビュー | 内容 |
+|---|---|
+| `reg_events` | 1 操作 1 行。`op` (1 create_key / 2 set_value / 3 delete_key / 4 delete_value)、`key_id`、`value_name`、`value_type`、`data` (BLOB, 1MB で切り詰め)、`data_size` (元のサイズ)、`value` (文字列型はそのまま・MULTI_SZ は改行区切り、数値型は 10 進)、`status`、`flags` |
+| `keys` | キーの NT パス (`\REGISTRY\MACHINE\...`, `\REGISTRY\USER\<SID>\...`)。1 回だけ保存して id で参照 |
+| `processes` | 操作したプロセス (fileops.db と同じ。`pid` + `start_time` で proclog.db の `process_events` と結合できる) |
+| `sessions` / `drop_stats` | 実行ごとの記録とドロップ数 |
+| `reg_ops` (ビュー) | `time_utc`、`op` 名、`process`、`key`、`value_type` 名などを結合して読みやすくしたもの |
+
+- 記録するのは成功した操作だけ。キー作成は新規作成のみ (既存キーのオープンは含まない)。値の読み取りは記録しない
+- 保持期間 (既定 7 日)、バッチ書き込み、チェックポイントスレッド、領域の返却は fileops.db と同じ。
+  加えて、キューに溜めるデータは合計 64MB まで (大きい値が続いた時のメモリ上限)
 
 ### ドライバの仕様メモ
 

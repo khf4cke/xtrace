@@ -1,0 +1,716 @@
+//! レジストリ操作の保存先 (registry.db)。fileops.db と同じく別ファイル・別スレッド。
+//! キーパスは NT 形式 (`\REGISTRY\MACHINE\...`) のまま `keys` に 1 回だけ保存して id で参照する。
+//! 値のデータは生のバイト列 (BLOB) と、文字列・数値に直せる型は `value` 列にも入れる。
+
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, channel, sync_channel},
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
+
+use proclog_common::{EventKind, ProcessEvent, RegOp};
+use rusqlite::{Connection, params};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+};
+
+use crate::{
+    device::{RegRecord, filetime_now, format_filetime},
+    filedb::{Checkpointer, FILETIME_DAY, ProcTable, checkpoint_loop, open_configured},
+    regval,
+};
+
+const BATCH_MAX: usize = 1000;
+const BATCH_INTERVAL: Duration = Duration::from_secs(1);
+/// 書き込みが追いつかない時に溜めておく最大件数 (超えた分は捨てて数える)
+const QUEUE_MAX: usize = 50_000;
+/// 溜めておくデータの合計バイト数の上限 (大きい値が続いた時にメモリを使い過ぎないため)
+const QUEUE_DATA_MAX: usize = 64 << 20;
+const RETENTION_CHECK: Duration = Duration::from_secs(3600);
+const DELETE_CHUNK: i64 = 20_000;
+const KEY_CACHE_MAX: usize = 50_000;
+
+pub const SCHEMA_VERSION: i64 = 1;
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS sessions (
+    id                INTEGER PRIMARY KEY,
+    started_at        INTEGER NOT NULL,   -- FILETIME (UTC, 100ns)
+    started_at_utc    TEXT    NOT NULL,
+    ended_at          INTEGER,
+    ended_at_utc      TEXT,
+    host              TEXT,
+    app_version       TEXT,
+    protocol_version  INTEGER NOT NULL,
+    events_received   INTEGER NOT NULL DEFAULT 0,
+    dropped_total     INTEGER NOT NULL DEFAULT 0, -- ドライバ側で捨てた累計
+    app_dropped       INTEGER NOT NULL DEFAULT 0  -- 書き込みが追いつかずアプリ側で捨てた数
+);
+
+-- レジストリを操作したプロセス。pid + start_time で一意 (proclog.db の process_events と結合できる)
+CREATE TABLE IF NOT EXISTS processes (
+    id          INTEGER PRIMARY KEY,
+    pid         INTEGER NOT NULL,
+    start_time  INTEGER NOT NULL,   -- source=1: proclog.db の create.timestamp と同じ値
+    start_utc   TEXT    NOT NULL,
+    image_path  TEXT,               -- NT パス
+    source      INTEGER NOT NULL,   -- 1 = ドライバの起動通知, 2 = 起動済みプロセスを照会, 0 = 不明
+    last_seen   INTEGER NOT NULL,
+    UNIQUE (pid, start_time)
+);
+
+-- キーは 1 回だけ保存して id で参照する
+CREATE TABLE IF NOT EXISTS keys (
+    id    INTEGER PRIMARY KEY,
+    path  TEXT NOT NULL UNIQUE      -- NT パス (\REGISTRY\MACHINE\SOFTWARE\... / \REGISTRY\USER\<SID>\...)
+);
+
+CREATE TABLE IF NOT EXISTS reg_events (
+    id          INTEGER PRIMARY KEY,
+    session_id  INTEGER NOT NULL REFERENCES sessions(id),
+    timestamp   INTEGER NOT NULL,   -- FILETIME (UTC, 100ns)。文字列は reg_ops ビューの time_utc
+    op          INTEGER NOT NULL,   -- 1 create_key / 2 set_value / 3 delete_key / 4 delete_value
+    process_id  INTEGER NOT NULL REFERENCES processes(id),
+    key_id      INTEGER NOT NULL REFERENCES keys(id),
+    value_name  TEXT,               -- set_value / delete_value のみ ('' は既定値)
+    value_type  INTEGER,            -- set_value のみ (REG_SZ = 1 など)
+    data        BLOB,               -- set_value のみ。1MB を超えた分は切り詰め
+    data_size   INTEGER,            -- set_value のみ。元のサイズ
+    value       TEXT,               -- set_value のみ。文字列型はそのまま (MULTI_SZ は改行区切り)、数値型は 10 進
+    status      INTEGER NOT NULL,
+    flags       INTEGER NOT NULL    -- bit0 キー切り詰め / bit1 名前切り詰め / bit2 データ切り詰め / bit3 読めない / bit4 キー名なし
+);
+CREATE INDEX IF NOT EXISTS idx_re_time ON reg_events(timestamp);
+CREATE INDEX IF NOT EXISTS idx_re_key ON reg_events(key_id);
+CREATE INDEX IF NOT EXISTS idx_re_proc ON reg_events(process_id);
+
+CREATE TABLE IF NOT EXISTS drop_stats (
+    id             INTEGER PRIMARY KEY,
+    session_id     INTEGER NOT NULL REFERENCES sessions(id),
+    observed_at    INTEGER NOT NULL,
+    dropped_total  INTEGER NOT NULL
+);
+"#;
+
+const VIEWS: &str = r#"
+DROP VIEW IF EXISTS reg_ops;
+CREATE VIEW reg_ops AS
+SELECT
+    r.id, r.timestamp,
+    strftime('%Y-%m-%d %H:%M:%f', (r.timestamp - 116444736000000000) / 10000000.0, 'unixepoch')
+        || 'Z' AS time_utc,
+    CASE r.op WHEN 1 THEN 'create_key' WHEN 2 THEN 'set_value' WHEN 3 THEN 'delete_key'
+              WHEN 4 THEN 'delete_value' ELSE r.op END AS op,
+    p.pid, p.image_path AS process, p.start_utc AS process_start, r.process_id,
+    k.path AS key, r.value_name,
+    CASE r.value_type WHEN 0 THEN 'REG_NONE' WHEN 1 THEN 'REG_SZ' WHEN 2 THEN 'REG_EXPAND_SZ'
+        WHEN 3 THEN 'REG_BINARY' WHEN 4 THEN 'REG_DWORD' WHEN 5 THEN 'REG_DWORD_BIG_ENDIAN'
+        WHEN 6 THEN 'REG_LINK' WHEN 7 THEN 'REG_MULTI_SZ' WHEN 8 THEN 'REG_RESOURCE_LIST'
+        WHEN 9 THEN 'REG_FULL_RESOURCE_DESCRIPTOR' WHEN 10 THEN 'REG_RESOURCE_REQUIREMENTS_LIST'
+        WHEN 11 THEN 'REG_QWORD' ELSE r.value_type END AS value_type,
+    r.value, r.data, r.data_size,
+    (r.flags & 4) != 0 AS data_truncated,
+    r.flags
+FROM reg_events r
+JOIN processes p ON p.id = r.process_id
+JOIN keys k ON k.id = r.key_id;
+"#;
+
+/// DB に書く 1 レジストリ操作 (文字列化は受信スレッドで済ませる)
+struct RegRow {
+    op: u32,
+    pid: u32,
+    status: i32,
+    flags: u32,
+    timestamp: i64,
+    key: String,
+    value_name: Option<String>,
+    value_type: Option<u32>,
+    data: Option<Vec<u8>>,
+    data_size: Option<u32>,
+}
+
+impl From<&RegRecord<'_>> for RegRow {
+    fn from(r: &RegRecord) -> Self {
+        let h = &r.header;
+        let has_name = h.op == RegOp::SetValue as u32 || h.op == RegOp::DeleteValue as u32;
+        let set = h.op == RegOp::SetValue as u32;
+        Self {
+            op: h.op,
+            pid: h.pid,
+            status: h.status,
+            flags: h.flags,
+            timestamp: h.timestamp,
+            key: String::from_utf16_lossy(r.key),
+            value_name: has_name.then(|| String::from_utf16_lossy(r.value_name)),
+            value_type: set.then_some(h.value_type),
+            data: set.then(|| r.data.to_vec()),
+            data_size: set.then_some(h.data_original_len),
+        }
+    }
+}
+
+enum Msg {
+    Reg(RegRow),
+    ProcessStart { pid: u32, time: i64, image: String },
+    ProcessExit { pid: u32, time: i64 },
+    Dropped(u64),
+}
+
+#[derive(Debug, Default)]
+pub struct RegDbStats {
+    pub session_id: i64,
+    pub inserted: u64,
+    pub batches: u64,
+    pub app_dropped: u64,
+    pub retention_deleted: u64,
+    pub flush_ms: u64,
+    pub max_flush_ms: u64,
+    pub checkpoint_ms: u64,
+    pub max_checkpoint_ms: u64,
+}
+
+/// 書き込みスレッドへのハンドル
+pub struct RegDbWriter {
+    tx: Option<SyncSender<Msg>>,
+    thread: Option<JoinHandle<rusqlite::Result<RegDbStats>>>,
+    checkpointer: Option<Checkpointer>,
+    app_dropped: u64,
+    /// キューに入っているデータの合計バイト数 (書き込みスレッドが減らす)
+    queued_data: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl RegDbWriter {
+    pub fn start(path: &Path, retention_days: u32) -> rusqlite::Result<Self> {
+        let conn = open(path)?;
+        let now = filetime_now();
+        conn.execute(
+            "INSERT INTO sessions (started_at, started_at_utc, host, app_version, protocol_version)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                now,
+                format_filetime(now),
+                std::env::var("COMPUTERNAME").ok(),
+                env!("CARGO_PKG_VERSION"),
+                proclog_common::PROTOCOL_VERSION,
+            ],
+        )?;
+        let session_id = conn.last_insert_rowid();
+        let queued_data = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (tx, rx) = sync_channel(QUEUE_MAX);
+        let q = queued_data.clone();
+        let thread = std::thread::Builder::new()
+            .name("regdb-writer".into())
+            .spawn(move || writer_loop(conn, session_id, retention_days, rx, &q))
+            .expect("spawn regdb-writer");
+        let (stop_tx, stop_rx) = channel();
+        let ckpt_conn = Connection::open(path)?;
+        ckpt_conn.busy_timeout(Duration::from_secs(5))?;
+        let ckpt = std::thread::Builder::new()
+            .name("regdb-checkpoint".into())
+            .spawn(move || checkpoint_loop(ckpt_conn, stop_rx, "registry"))
+            .expect("spawn regdb-checkpoint");
+        Ok(Self {
+            tx: Some(tx),
+            thread: Some(thread),
+            checkpointer: Some((stop_tx, ckpt)),
+            app_dropped: 0,
+            queued_data,
+        })
+    }
+
+    fn send(&mut self, msg: Msg) {
+        use std::sync::atomic::Ordering;
+        let bytes = match &msg {
+            Msg::Reg(r) => r.data.as_ref().map_or(0, Vec::len),
+            _ => 0,
+        };
+        if bytes > 0 && self.queued_data.load(Ordering::Relaxed) + bytes > QUEUE_DATA_MAX {
+            self.app_dropped += 1;
+            return;
+        }
+        if let Some(tx) = &self.tx {
+            self.queued_data.fetch_add(bytes, Ordering::Relaxed);
+            if let Err(TrySendError::Full(_)) = tx.try_send(msg) {
+                self.queued_data.fetch_sub(bytes, Ordering::Relaxed);
+                self.app_dropped += 1;
+            }
+        }
+    }
+
+    pub fn push_reg(&mut self, rec: &RegRecord) {
+        self.send(Msg::Reg(RegRow::from(rec)));
+    }
+
+    /// プロセスの起動/終了も流して、操作を正しいプロセスに紐付ける
+    pub fn push_process(&mut self, ev: &ProcessEvent) {
+        let msg = if ev.kind == EventKind::Create as u32 {
+            Msg::ProcessStart {
+                pid: ev.pid,
+                time: ev.timestamp,
+                image: String::from_utf16_lossy(ev.image_path()),
+            }
+        } else {
+            Msg::ProcessExit { pid: ev.pid, time: ev.timestamp }
+        };
+        self.send(msg);
+    }
+
+    pub fn dropped(&mut self, total: u64) {
+        self.send(Msg::Dropped(total));
+    }
+
+    pub fn finish(mut self) -> rusqlite::Result<RegDbStats> {
+        let app_dropped = self.app_dropped;
+        self.tx.take();
+        let mut stats = self
+            .thread
+            .take()
+            .expect("thread")
+            .join()
+            .expect("regdb-writer panicked")?;
+        stats.app_dropped = app_dropped;
+        if let Some((stop, t)) = self.checkpointer.take() {
+            drop(stop);
+            (stats.checkpoint_ms, stats.max_checkpoint_ms) = t.join().unwrap_or_default();
+        }
+        Ok(stats)
+    }
+}
+
+impl Drop for RegDbWriter {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        if let Some((stop, t)) = self.checkpointer.take() {
+            drop(stop);
+            let _ = t.join();
+        }
+    }
+}
+
+pub fn open(path: &Path) -> rusqlite::Result<Connection> {
+    let conn = open_configured(path)?;
+    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version > SCHEMA_VERSION {
+        return Err(rusqlite::Error::InvalidParameterName(format!(
+            "registry schema v{version} is newer than this app (v{SCHEMA_VERSION})"
+        )));
+    }
+    conn.execute_batch(&format!(
+        "BEGIN; {SCHEMA} {VIEWS} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+    ))?;
+    Ok(conn)
+}
+
+/// キーパス → keys.id
+#[derive(Default)]
+struct KeyStore {
+    cache: HashMap<String, i64>,
+}
+
+impl KeyStore {
+    fn id(&mut self, stmt: &mut rusqlite::CachedStatement<'_>, key: &str) -> rusqlite::Result<i64> {
+        if let Some(&id) = self.cache.get(key) {
+            return Ok(id);
+        }
+        let id: i64 = stmt.query_row([key], |r| r.get(0))?;
+        if self.cache.len() >= KEY_CACHE_MAX {
+            self.cache.clear();
+        }
+        self.cache.insert(key.to_owned(), id);
+        Ok(id)
+    }
+}
+
+// ---- 書き込みスレッド --------------------------------------------------------------
+
+fn writer_loop(
+    mut conn: Connection,
+    session_id: i64,
+    retention_days: u32,
+    rx: Receiver<Msg>,
+    queued_data: &std::sync::atomic::AtomicUsize,
+) -> rusqlite::Result<RegDbStats> {
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+    let mut stats = RegDbStats { session_id, ..Default::default() };
+    let mut procs = ProcTable::default();
+    let mut keys = KeyStore::default();
+    let mut batch: Vec<Msg> = Vec::with_capacity(BATCH_MAX);
+    let mut deadline: Option<Instant> = None;
+    let mut last_dropped = 0u64;
+    let mut next_retention = Instant::now();
+
+    loop {
+        if Instant::now() >= next_retention {
+            match apply_retention(&conn, retention_days) {
+                Ok(n) => {
+                    stats.retention_deleted += n;
+                    if n > 0 {
+                        keys.cache.clear(); // 消えた keys.id を使わないように
+                    }
+                }
+                Err(e) => crate::log!("registry: retention failed: {e}"),
+            }
+            next_retention = Instant::now() + RETENTION_CHECK;
+        }
+
+        let msg = match deadline {
+            Some(d) => rx.recv_timeout(d.saturating_duration_since(Instant::now())),
+            None => rx.recv_timeout(RETENTION_CHECK),
+        };
+        let closed = match msg {
+            Ok(m) => {
+                if let Msg::Dropped(t) = m {
+                    last_dropped = t;
+                }
+                batch.push(m);
+                deadline.get_or_insert_with(|| Instant::now() + BATCH_INTERVAL);
+                false
+            }
+            Err(RecvTimeoutError::Timeout) => false,
+            Err(RecvTimeoutError::Disconnected) => true,
+        };
+
+        let due = deadline.is_some_and(|d| Instant::now() >= d);
+        if !batch.is_empty() && (batch.len() >= BATCH_MAX || due || closed) {
+            let t = Instant::now();
+            let r = flush(&mut conn, session_id, &mut procs, &mut keys, &batch);
+            let ms = t.elapsed().as_millis() as u64;
+            stats.flush_ms += ms;
+            stats.max_flush_ms = stats.max_flush_ms.max(ms);
+            match r {
+                Ok(n) => {
+                    stats.inserted += n;
+                    stats.batches += 1;
+                }
+                Err(e) => crate::log!("registry: batch of {} failed: {e}", batch.len()),
+            }
+            let bytes: usize = batch
+                .iter()
+                .map(|m| match m {
+                    Msg::Reg(r) => r.data.as_ref().map_or(0, Vec::len),
+                    _ => 0,
+                })
+                .sum();
+            queued_data.fetch_sub(bytes, std::sync::atomic::Ordering::Relaxed);
+            batch.clear();
+            deadline = None;
+            procs.prune(filetime_now());
+        }
+        if closed {
+            break;
+        }
+    }
+
+    let now = filetime_now();
+    conn.execute(
+        "UPDATE sessions SET ended_at = ?1, ended_at_utc = ?2, events_received = ?3,
+                dropped_total = ?4 WHERE id = ?5",
+        params![now, format_filetime(now), stats.inserted as i64, last_dropped as i64, session_id],
+    )?;
+    Ok(stats)
+}
+
+fn flush(
+    conn: &mut Connection,
+    session_id: i64,
+    procs: &mut ProcTable,
+    keys: &mut KeyStore,
+    batch: &[Msg],
+) -> rusqlite::Result<u64> {
+    let tx = conn.transaction()?;
+    let mut inserted = 0;
+    {
+        let mut insert = tx.prepare_cached(
+            "INSERT INTO reg_events
+               (session_id, timestamp, op, process_id, key_id, value_name, value_type, data,
+                data_size, value, status, flags)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        )?;
+        let mut key_stmt = tx.prepare_cached(
+            "INSERT INTO keys (path) VALUES (?1)
+             ON CONFLICT (path) DO UPDATE SET path = excluded.path RETURNING id",
+        )?;
+        let mut upsert_proc = tx.prepare_cached(
+            "INSERT INTO processes (pid, start_time, start_utc, image_path, source, last_seen)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (pid, start_time) DO UPDATE SET last_seen = max(last_seen, excluded.last_seen)
+             RETURNING id",
+        )?;
+        let mut touch_proc =
+            tx.prepare_cached("UPDATE processes SET last_seen = max(last_seen, ?1) WHERE id = ?2")?;
+        let mut drop_stmt = tx.prepare_cached(
+            "INSERT INTO drop_stats (session_id, observed_at, dropped_total) VALUES (?1, ?2, ?3)",
+        )?;
+        let mut touched: HashMap<i64, i64> = HashMap::new();
+
+        for msg in batch {
+            match msg {
+                Msg::ProcessStart { pid, time, image } => procs.start(*pid, *time, image.clone()),
+                Msg::ProcessExit { pid, time } => procs.exit(*pid, *time),
+                Msg::Dropped(total) => {
+                    drop_stmt.execute(params![session_id, filetime_now(), *total as i64])?;
+                }
+                Msg::Reg(r) => {
+                    let p = procs.lookup(r.pid, r.timestamp);
+                    let row = match p.row {
+                        Some(id) => {
+                            let seen = touched.entry(id).or_insert(i64::MIN);
+                            *seen = (*seen).max(r.timestamp);
+                            id
+                        }
+                        None => {
+                            let id: i64 = upsert_proc.query_row(
+                                params![
+                                    r.pid,
+                                    p.start,
+                                    format_filetime(p.start),
+                                    p.image,
+                                    p.source,
+                                    r.timestamp
+                                ],
+                                |row| row.get(0),
+                            )?;
+                            p.row = Some(id);
+                            id
+                        }
+                    };
+                    let key_id = keys.id(&mut key_stmt, &r.key)?;
+                    let value = match (r.value_type, &r.data) {
+                        (Some(t), Some(d)) => regval::decode_text(t, d),
+                        _ => None,
+                    };
+                    insert.execute(params![
+                        session_id,
+                        r.timestamp,
+                        r.op,
+                        row,
+                        key_id,
+                        r.value_name,
+                        r.value_type,
+                        r.data,
+                        r.data_size,
+                        value,
+                        r.status,
+                        r.flags,
+                    ])?;
+                    inserted += 1;
+                }
+            }
+        }
+        for (id, seen) in touched {
+            touch_proc.execute(params![seen, id])?;
+        }
+    }
+    tx.commit()?;
+    Ok(inserted)
+}
+
+/// 保持期間を過ぎた行を少しずつ消す。消した reg_events の行数を返す。
+fn apply_retention(conn: &Connection, days: u32) -> rusqlite::Result<u64> {
+    if days == 0 {
+        return Ok(0);
+    }
+    let cutoff = filetime_now() - days as i64 * FILETIME_DAY;
+    let mut total = 0u64;
+    loop {
+        let n = conn.execute(
+            "DELETE FROM reg_events WHERE id IN
+               (SELECT id FROM reg_events WHERE timestamp < ?1 ORDER BY timestamp LIMIT ?2)",
+            params![cutoff, DELETE_CHUNK],
+        )?;
+        total += n as u64;
+        if (n as i64) < DELETE_CHUNK {
+            break;
+        }
+    }
+    conn.execute(
+        "DELETE FROM processes WHERE last_seen < ?1
+           AND NOT EXISTS (SELECT 1 FROM reg_events r WHERE r.process_id = processes.id)",
+        [cutoff],
+    )?;
+    if total > 0 {
+        conn.execute(
+            "DELETE FROM keys WHERE NOT EXISTS (SELECT 1 FROM reg_events r WHERE r.key_id = keys.id)",
+            [],
+        )?;
+    }
+    conn.execute("DELETE FROM drop_stats WHERE observed_at < ?1", [cutoff])?;
+    conn.execute(
+        "DELETE FROM sessions WHERE ended_at < ?1
+           AND NOT EXISTS (SELECT 1 FROM reg_events r WHERE r.session_id = sessions.id)
+           AND NOT EXISTS (SELECT 1 FROM drop_stats d WHERE d.session_id = sessions.id)",
+        [cutoff],
+    )?;
+    if total > 0 {
+        let mut stmt = conn.prepare("PRAGMA incremental_vacuum")?;
+        let mut rows = stmt.query([])?;
+        while rows.next()?.is_some() {}
+        crate::log!("registry: retention removed {total} rows older than {days} days");
+    }
+    Ok(total)
+}
+
+/// `--show-reg N`: 直近 N 件を表示する
+pub fn show_recent(path: &Path, n: u32) -> rusqlite::Result<()> {
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let (events, procs): (i64, i64) = conn.query_row(
+        "SELECT (SELECT count(*) FROM reg_events), (SELECT count(*) FROM processes)",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    println!("{}: reg_events={events} processes={procs}", path.display());
+    let mut stmt = conn.prepare(
+        "SELECT r.time_utc, r.op, r.pid, r.process, r.key, r.value_name, e.value_type, e.data,
+                r.data_size, r.data_truncated
+         FROM reg_ops r JOIN reg_events e ON e.id = r.id ORDER BY r.id DESC LIMIT ?1",
+    )?;
+    type Row = (
+        String,
+        String,
+        i64,
+        Option<String>,
+        String,
+        Option<String>,
+        Option<u32>,
+        Option<Vec<u8>>,
+        Option<i64>,
+        bool,
+    );
+    let rows = stmt.query_map([n], |r| {
+        Ok((
+            r.get(0)?,
+            r.get(1)?,
+            r.get(2)?,
+            r.get(3)?,
+            r.get(4)?,
+            r.get(5)?,
+            r.get(6)?,
+            r.get(7)?,
+            r.get(8)?,
+            r.get(9)?,
+        ))
+    })?;
+    let mut list: Vec<Row> = rows.collect::<Result<_, _>>()?;
+    list.reverse();
+    for (time, op, pid, process, key, name, vtype, data, size, truncated) in list {
+        let exe = process.as_deref().and_then(|p| p.rsplit('\\').next()).unwrap_or("?");
+        let name = name.map(|n| if n.is_empty() { "(default)".to_owned() } else { n });
+        let detail = match (op.as_str(), name, vtype, data) {
+            ("set_value", Some(n), Some(t), Some(d)) => format!(
+                " : {n} = {} {}{}",
+                regval::type_name(t),
+                regval::format_value(t, &d, 32),
+                if truncated { format!(" (truncated, original {} bytes)", size.unwrap_or(0)) } else { String::new() }
+            ),
+            (_, Some(n), _, _) => format!(" : {n}"),
+            _ => String::new(),
+        };
+        println!("{time} {op:<12} pid={pid:<6} {exe:<20} {key}{detail}");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proclog_common::RegEventHeader;
+
+    fn row(op: RegOp, pid: u32, ts: i64, key: &str, name: Option<&str>, t: u32, data: &[u8]) -> Msg {
+        let set = op == RegOp::SetValue;
+        Msg::Reg(RegRow {
+            op: op as u32,
+            pid,
+            status: 0,
+            flags: 0,
+            timestamp: ts,
+            key: key.into(),
+            value_name: name.map(Into::into),
+            value_type: set.then_some(t),
+            data: set.then(|| data.to_vec()),
+            data_size: set.then_some(data.len() as u32),
+        })
+    }
+
+    #[test]
+    fn row_from_record_keeps_only_relevant_fields() {
+        let key: Vec<u16> = r"\REGISTRY\MACHINE\SOFTWARE\X".encode_utf16().collect();
+        let name: Vec<u16> = "v".encode_utf16().collect();
+        let mut header = RegEventHeader { op: RegOp::DeleteKey as u32, pid: 5, ..Default::default() };
+        let rec = RegRecord { header, key: &key, value_name: &[], data: &[] };
+        let r = RegRow::from(&rec);
+        assert_eq!((r.key.as_str(), r.value_name, r.data), (r"\REGISTRY\MACHINE\SOFTWARE\X", None, None));
+        header.op = RegOp::SetValue as u32;
+        header.value_type = 4;
+        header.data_original_len = 4;
+        let rec = RegRecord { header, key: &key, value_name: &name, data: &[7, 0, 0, 0] };
+        let r = RegRow::from(&rec);
+        assert_eq!((r.value_name.as_deref(), r.value_type, r.data_size), (Some("v"), Some(4), Some(4)));
+    }
+
+    #[test]
+    fn writes_values_and_applies_retention() {
+        let dir = std::env::temp_dir().join(format!("proclog-regdb-test-{}", std::process::id()));
+        let path = dir.join("registry.db");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut conn = open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, started_at, started_at_utc, protocol_version) VALUES (1, 0, '', 4)",
+            [],
+        )
+        .unwrap();
+        let mut procs = ProcTable::default();
+        let mut keys = KeyStore::default();
+        let k = r"\REGISTRY\USER\S-1-5-21-1\SOFTWARE\T";
+        let sz: Vec<u8> = "hi\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let batch = vec![
+            Msg::ProcessStart { pid: 9, time: 100, image: "reg.exe".into() },
+            row(RegOp::CreateKey, 9, 110, k, None, 0, &[]),
+            row(RegOp::SetValue, 9, 120, k, Some("s"), 1, &sz),
+            row(RegOp::SetValue, 9, 130, k, Some(""), 4, &42u32.to_le_bytes()),
+            row(RegOp::SetValue, 9, 140, k, Some("b"), 3, &[1, 2, 3]),
+            row(RegOp::DeleteValue, 9, 150, k, Some("s"), 0, &[]),
+            row(RegOp::DeleteKey, 9, 160, k, None, 0, &[]),
+        ];
+        assert_eq!(flush(&mut conn, 1, &mut procs, &mut keys, &batch).unwrap(), 6);
+        type Op = (String, String, Option<String>, Option<String>, Option<String>, Option<Vec<u8>>);
+        let ops: Vec<Op> = conn
+            .prepare("SELECT op, key, value_name, value_type, value, data FROM reg_ops ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(ops.len(), 6);
+        assert!(ops.iter().all(|o| o.1 == k));
+        assert_eq!(ops[0].0, "create_key");
+        assert_eq!(
+            (ops[1].3.as_deref(), ops[1].4.as_deref(), ops[1].5.as_deref()),
+            (Some("REG_SZ"), Some("hi"), Some(&sz[..]))
+        );
+        assert_eq!((ops[2].2.as_deref(), ops[2].4.as_deref()), (Some(""), Some("42")));
+        assert_eq!((ops[3].3.as_deref(), ops[3].4.as_deref()), (Some("REG_BINARY"), None));
+        assert_eq!((ops[4].0.as_str(), ops[4].2.as_deref(), ops[4].5.as_ref()), ("delete_value", Some("s"), None));
+        assert_eq!(ops[5].0, "delete_key");
+        let keys_n: i64 = conn.query_row("SELECT count(*) FROM keys", [], |r| r.get(0)).unwrap();
+        assert_eq!(keys_n, 1);
+
+        // timestamp は 1601 年なので保持期間 7 日で全部消える
+        assert_eq!(apply_retention(&conn, 7).unwrap(), 6);
+        let left: i64 = conn
+            .query_row(
+                "SELECT (SELECT count(*) FROM reg_events) + (SELECT count(*) FROM processes) + (SELECT count(*) FROM keys)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 0);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

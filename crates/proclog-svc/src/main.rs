@@ -7,6 +7,7 @@ mod filedb;
 mod enrich;
 mod log;
 mod recorder;
+mod regdb;
 mod regval;
 mod service;
 
@@ -23,6 +24,8 @@ const DATA_DIR: &str = r"C:\ProgramData\proclog";
 const DEFAULT_DB: &str = r"C:\ProgramData\proclog\proclog.db";
 const DEFAULT_FILE_DB: &str = r"C:\ProgramData\proclog\fileops.db";
 const DEFAULT_FILE_RETENTION_DAYS: u32 = 7;
+const DEFAULT_REG_DB: &str = r"C:\ProgramData\proclog\registry.db";
+const DEFAULT_REG_RETENTION_DAYS: u32 = 7;
 const SERVICE_LOG: &str = r"C:\ProgramData\proclog\proclog-svc.log";
 
 /// コンソール実行時の停止フラグ (Ctrl+C で立つ)
@@ -32,6 +35,7 @@ enum Command {
     Console,
     Show(u32),
     ShowFiles(u32),
+    ShowReg(u32),
     Install,
     Uninstall,
     Service,
@@ -47,6 +51,9 @@ struct Args {
     no_file_db: bool,
     file_retention_days: Option<u32>,
     reg_events: Option<String>,
+    reg_db: Option<PathBuf>,
+    no_reg_db: bool,
+    reg_retention_days: Option<u32>,
 }
 
 fn main() {
@@ -55,6 +62,9 @@ fn main() {
     let file_db = (!args.no_file_db)
         .then(|| args.file_db.clone().unwrap_or_else(|| PathBuf::from(DEFAULT_FILE_DB)));
     let file_retention_days = args.file_retention_days.unwrap_or(DEFAULT_FILE_RETENTION_DAYS);
+    let reg_db = (!args.no_reg_db)
+        .then(|| args.reg_db.clone().unwrap_or_else(|| PathBuf::from(DEFAULT_REG_DB)));
+    let reg_retention_days = args.reg_retention_days.unwrap_or(DEFAULT_REG_RETENTION_DAYS);
 
     let code = match args.command {
         Command::Show(n) => match db::show_recent(&db, n) {
@@ -74,10 +84,20 @@ fn main() {
                 }
             }
         }
+        Command::ShowReg(n) => {
+            let path = args.reg_db.clone().unwrap_or_else(|| PathBuf::from(DEFAULT_REG_DB));
+            match regdb::show_recent(&path, n) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("failed to read {}: {e}", path.display());
+                    1
+                }
+            }
+        }
         Command::Install => {
             // DB とログの置き場所を先に作ってアクセス権を絞る
             let mut dirs = vec![PathBuf::from(DATA_DIR)];
-            for parent in [Some(db.as_path()), file_db.as_deref()]
+            for parent in [Some(db.as_path()), file_db.as_deref(), reg_db.as_deref()]
                 .into_iter()
                 .flatten()
                 .filter_map(std::path::Path::parent)
@@ -104,6 +124,13 @@ fn main() {
                 .chain(args.file_retention_days.iter().flat_map(|d| {
                     [OsString::from("--file-retention-days"), OsString::from(d.to_string())]
                 }))
+                .chain(args.reg_db.iter().flat_map(|p| {
+                    [OsString::from("--reg-db"), p.clone().into_os_string()]
+                }))
+                .chain(args.no_reg_db.then(|| OsString::from("--no-reg-db")))
+                .chain(args.reg_retention_days.iter().flat_map(|d| {
+                    [OsString::from("--reg-retention-days"), OsString::from(d.to_string())]
+                }))
                 .collect();
             report(service::install(launch))
         }
@@ -120,6 +147,8 @@ fn main() {
                 file_db,
                 file_retention_days,
                 reg_events: None,
+                reg_db: reg_db.clone(),
+                reg_retention_days,
             };
             match service::run_dispatcher(opts) {
                 Ok(()) => 0,
@@ -140,6 +169,8 @@ fn main() {
                 file_db,
                 file_retention_days,
                 reg_events: args.reg_events.clone(),
+                reg_db,
+                reg_retention_days,
             };
             match recorder::run(&opts, &CONSOLE_STOP) {
                 Ok(()) => 0,
@@ -181,6 +212,9 @@ fn parse_args() -> Args {
         no_file_db: false,
         file_retention_days: None,
         reg_events: None,
+        reg_db: None,
+        no_reg_db: false,
+        reg_retention_days: None,
     };
     match it.peek().map(String::as_str) {
         Some("install") => {
@@ -230,6 +264,28 @@ fn parse_args() -> Args {
                     _ => String::new(),
                 })
             }
+            "--reg-db" => {
+                args.reg_db = Some(
+                    it.next()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| usage("--reg-db needs a path")),
+                )
+            }
+            "--no-reg-db" => args.no_reg_db = true,
+            "--reg-retention-days" => {
+                args.reg_retention_days = Some(
+                    it.next()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or_else(|| usage("--reg-retention-days needs a number")),
+                )
+            }
+            "--show-reg" => {
+                args.command = Command::ShowReg(
+                    it.next()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or_else(|| usage("--show-reg needs a count")),
+                )
+            }
             "--file-db" => {
                 args.file_db = Some(
                     it.next()
@@ -266,14 +322,18 @@ fn usage(msg: &str) -> ! {
     eprintln!("usage: proclog-svc [OPTIONS] [--duration SECONDS] [--quiet]  record in console");
     eprintln!("       proclog-svc --show N [--db PATH]                     show recent processes");
     eprintln!("       proclog-svc --show-files N [--file-db PATH]          show recent file operations");
+    eprintln!("       proclog-svc --show-reg N [--reg-db PATH]             show recent registry operations");
     eprintln!("       proclog-svc install [OPTIONS]                        register Windows service");
     eprintln!("       proclog-svc uninstall                                remove Windows service");
     eprintln!("options: --db PATH                 process DB");
     eprintln!("         --file-db PATH            file operation DB");
     eprintln!("         --no-file-db              do not record file operations");
     eprintln!("         --file-retention-days N   delete file operations older than N days (default {DEFAULT_FILE_RETENTION_DAYS}, 0 = keep)");
+    eprintln!("         --reg-db PATH             registry operation DB");
+    eprintln!("         --no-reg-db               do not record registry operations");
+    eprintln!("         --reg-retention-days N    delete registry operations older than N days (default {DEFAULT_REG_RETENTION_DAYS}, 0 = keep)");
     eprintln!("         --file-events [FILTER]    also print file operations whose path contains FILTER");
     eprintln!("         --reg-events [FILTER]     also print registry operations whose key/value name contains FILTER");
-    eprintln!("data dir: {DATA_DIR} (proclog.db, fileops.db, proclog-svc.log)");
+    eprintln!("data dir: {DATA_DIR} (proclog.db, fileops.db, registry.db, proclog-svc.log)");
     std::process::exit(2);
 }
