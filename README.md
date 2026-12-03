@@ -18,7 +18,7 @@ Windows のプロセス起動/終了をカーネルドライバで捕捉し、SQ
 - [x] フェーズ 3: デバイス + リングバッファ (1024 件) + IOCTL / 通知イベント、コンソール表示
 - [x] フェーズ 4: SQLite (WAL, バッチ INSERT, `processes` ビュー, `--show`)
 - [x] フェーズ 5: ユーザー SID・アカウント名 / 整合性レベル / 昇格 / セッション ID / SHA-256 (プロトコル v2, スキーマ v2)
-- [ ] フェーズ 6: Windows サービス化
+- [x] フェーズ 6: Windows サービス化 (`ProcLogSvc`, 自動開始・遅延, ドライバに依存, 異常終了時に再起動)
 - [ ] フェーズ 7: Driver Verifier・負荷テスト
 
 ## ビルド (ホスト)
@@ -69,6 +69,20 @@ cargo build -p proclog-svc
 ```
 
 既定の DB は `C:\ProgramData\proclog\proclog.db`。
+
+### サービスとして常駐させる
+
+```powershell
+.\scripts\vm-install-service.ps1 -PackageDir .\package   # 配置 + 登録 + 開始 (更新時も同じ)
+.\scripts\vm-uninstall-service.ps1                       # 停止 + 削除 (-RemoveDriver でドライバ登録も削除)
+```
+
+- ファイルは `C:\proclog` に置かれる。サービス `ProcLogSvc` (LocalSystem) は `proclog-svc.exe --service` で動く
+- 自動開始 (遅延)。ドライバ `ProcLog` に依存しているので、SCM がドライバを先にロードする
+  (ドライバ自体は手動開始のまま。ブート直後の BSOD ループを避けるため)
+- 異常終了時は 5s / 10s / 30s 後に再起動 (0 以外の終了コードでも再起動)
+- ログ: `C:\ProgramData\proclog\proclog-svc.log` (10MB を超えたら起動時に `.log.old` へ退避)
+- 万一ブートのたびに BSOD する場合は、セーフモードで起動して `sc config ProcLogSvc start= demand`
 
 ### DB スキーマ
 

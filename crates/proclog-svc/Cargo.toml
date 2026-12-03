@@ -9,5 +9,5 @@ description = "User-mode service that receives process events from the driver an
 proclog-common.workspace = true
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 sha2 = "0.11.3"
+windows-service = "0.8.1"
 windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Threading", "Win32_System_Time", "Win32_Security", "Win32_System_Console", "Win32_System_SystemInformation"] }
-# フェーズ 6 で追加予定: windows-service
