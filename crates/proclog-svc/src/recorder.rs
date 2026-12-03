@@ -12,6 +12,8 @@ use proclog_common::{
     TOKEN_ELEVATED,
 };
 
+use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+
 use crate::{
     db::DbWriter,
     device::{self, Device},
@@ -41,6 +43,8 @@ impl RunOptions {
 
 /// `stop` が立つか `duration` が経つまで記録する。失敗時は Err。
 pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
+    // 負荷が高い時もドライバのリングを先に空けられるよう、受信スレッドは優先度を上げる
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
     let (device, writer, mut file_db) = open(opts).inspect_err(|e| log!("proclog-svc: {e}"))?;
     log!(
         "proclog-svc {}: connected to {} (protocol v{}), db={}{}{}",
@@ -129,12 +133,13 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
     }
     if opts.reads_files() {
         log!(
-            "file events: create={} write={} delete={} rename={} printed={} driver dropped_total={}",
+            "file events: create={} write={} delete={} rename={} printed={} driver dropped={} (total {})",
             file_stats.by_op[1],
             file_stats.by_op[2],
             file_stats.by_op[3],
             file_stats.by_op[4],
             file_stats.printed,
+            file_stats.dropped - file_stats.dropped_at_start.unwrap_or(0),
             file_stats.dropped
         );
     }
@@ -144,12 +149,16 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
     if let Some(f) = file_db {
         match f.finish() {
             Ok(s) => log!(
-                "fileops: inserted {} in {} batches (session {}), app dropped={}, retention removed={}",
+                "fileops: inserted {} in {} batches (session {}), app dropped={}, retention removed={}, flush total={}ms max={}ms, checkpoint total={}ms max={}ms",
                 s.inserted,
                 s.batches,
                 s.session_id,
                 s.app_dropped,
-                s.retention_deleted
+                s.retention_deleted,
+                s.flush_ms,
+                s.max_flush_ms,
+                s.checkpoint_ms,
+                s.max_checkpoint_ms
             ),
             Err(e) => log!("fileops: failed to close session: {e}"),
         }
@@ -199,6 +208,8 @@ struct FileStats {
     /// FileOp の値ごとの件数
     by_op: [u64; 5],
     printed: u64,
+    /// ドライバの累計ドロップ数 (最初に読んだ値。前回セッション以前の分も含む)
+    dropped_at_start: Option<u64>,
     dropped: u64,
 }
 
@@ -219,6 +230,13 @@ fn drain_file_events(
     let mut out = std::io::BufWriter::new(std::io::stdout().lock());
     for _ in 0..FILE_READS_PER_PASS {
         let (header, events) = device.read_file_events(buf)?;
+        if stats.dropped_at_start.is_none() {
+            stats.dropped_at_start = Some(header.dropped_total);
+            stats.dropped = header.dropped_total;
+            if let Some(db) = db.as_deref_mut() {
+                db.dropped(header.dropped_total);
+            }
+        }
         if header.dropped_total != stats.dropped {
             log!(
                 "driver dropped {} file events (total {})",

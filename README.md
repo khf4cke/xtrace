@@ -28,7 +28,8 @@ Windows のプロセス起動/終了をカーネルドライバで捕捉し、SQ
 - [x] F3/F4: ファイル操作 (作成/オープン・書き込み・削除・名前変更) を捕捉し、専用リング + `IOCTL_PROCLOG_READ_FILE_EVENTS` (プロトコル v3) で受け渡し。
   `proclog-svc --file-events [FILTER]` でコンソールに表示
 - [x] F5: `fileops.db` に保存 (プロセスへの紐付け、パスのドライブ文字変換、保持期間 7 日)、`--show-files`
-- [ ] F6: 長時間・実運用に近い負荷での検証、性能測定
+- [x] F6: 性能測定・長時間テスト・保持期間の実データ検証。見つかった問題 (チェックポイント待ち、受信の優先度、
+  DB サイズ、空き領域の返却) を修正
 
 ## 配布パッケージを作る (ホスト)
 
@@ -131,11 +132,14 @@ $exe = 'C:\Program Files\proclog\proclog-svc.exe'
 |---|---|
 | `sessions` | proclog.db と同じ。加えて `app_dropped` (書き込みが追いつかずアプリ側で捨てた数) |
 | `processes` | ファイルを操作したプロセス。`pid` + `start_time` で一意、`image_path`、`last_seen` |
+| `paths` | パス文字列 (1 つにつき 1 行)。`file_events` は `path_id` / `new_path_id` で参照する |
 | `file_events` | 1 操作 = 1 行。`op` 1=create / 2=write / 3=delete / 4=rename、`process_id` → `processes.id` |
 | `drop_stats` | ドライバの累計ドロップ数 (ファイル側) |
-| `file_ops` (ビュー) | 操作名・プロセスのパスを結合した読みやすい形 |
+| `file_ops` (ビュー) | 時刻文字列・操作名・プロセス・パスを結合した読みやすい形。普段はこちらを使う |
 
+- 例: `SELECT * FROM file_ops WHERE path LIKE 'C:\Users\%' ORDER BY id DESC LIMIT 50;`
 - パスは `C:\...` (UNC は `\\server\share\...`) に変換して保存。変換できなければ `\Device\...` のまま
+- スキーマ v1 (F5 の最初の版) の fileops.db は起動時に作り直す (中身は捨てる)
 - write はハンドルを閉じた時に 1 行 (回数とバイト数の合計)。`del` などの削除は delete op ではなく
   create 行の `flags & 8` (delete-on-close) で表れることがある (`file_ops.delete_on_close`)
 - `processes.source` 1 = ドライバの起動通知で知ったプロセス。この場合 `start_time` は proclog.db の起動行の `timestamp` と同じ値:
@@ -148,6 +152,10 @@ $exe = 'C:\Program Files\proclog\proclog-svc.exe'
   2 = サービス起動前からいたプロセス (OS に照会、`start_time` はプロセスの作成時刻)、0 = 照会できなかった
 - 保持期間 (既定 7 日) を過ぎた行は起動時と 1 時間ごとに少しずつ消す (`auto_vacuum=INCREMENTAL` で領域も返す)
 - 書き込みは別スレッドで 1000 件または 1 秒ごと。キューは 5 万件まで、あふれた分は `app_dropped` に数える
+- WAL の書き戻し (チェックポイント) は 10 秒ごとに専用スレッドで行う。ディスクが混んでいると 1 回数十秒かかることがあり、
+  書き込みスレッドで行うとキューがあふれたため
+- 受信スレッドは優先度 HIGHEST、書き込みスレッドは ABOVE_NORMAL (CPU が埋まる負荷でもドライバのリングを先に空ける)
+- 停止時は残りを書き終えてから終了する。大量に溜まっていると数十秒かかる (WAL に書いた分は強制終了されても残る)
 
 DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だけが出る。
 
@@ -188,6 +196,35 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 
 - サービス稼働中に同じ負荷 (19 秒): fileops.db に 52135 行を 61 バッチで保存、ドライバ・アプリともドロップ 0、
   サービスのメモリ 15MB。5.4 万行で fileops.db は約 9MB
+
+### テスト結果 (F6, Win10 22H2 VM, 4 vCPU)
+
+計測用の開発ツール (配布物には入らない): `cargo build --release -p proclog-svc --examples`
+
+- `fsbench DIR [files] [threads] [procs]`: 作成・書き込み・追記・名前変更・読み込み・削除の組と `cmd.exe` 起動の速さ
+- `sql DB "SQL;SQL" [--write]`: sqlite3 の代わり (`;` 区切りなら最後の文の結果を表示。ATTACH 用)
+
+オーバーヘッド (ドライバ・サービス停止時との比較):
+
+| 負荷 | 停止時 | 記録中 |
+|---|---|---|
+| fsbench 4000 組 × 4 スレッド | 323〜361 組/秒 | 250〜277 組/秒 (約 2 割遅い) |
+| `cmd.exe` 起動 | 8.4〜8.8 ms | 8.8〜9.3 ms |
+| robocopy /MT:8 (WinSxS\Manifests, 22878 ファイル) | 40〜47 秒 | 43〜49 秒 |
+
+- fsbench 2 回 + robocopy 2 回 (39 万イベント、ピーク 5000 件/秒程度) でドライバ・アプリともドロップ 0
+- 修正前はこの負荷で 2〜4 割を取りこぼしていた。原因と対策:
+  - 受信スレッドが CPU を取れずリングがあふれた → 受信スレッドの優先度を HIGHEST に
+  - WAL チェックポイントが 1 回最大 60 秒かかり (ディスクが混んでいるため)、書き込みスレッドが止まってキューがあふれた
+    → チェックポイントを専用スレッドに分離 (挿入自体は合計 18 秒、チェックポイントは 140 秒以上かかっていた)
+  - 1 行 445 バイト → パスを `paths` に分けて約 110〜150 バイトに
+- 30 分の長時間テスト (200ms ごとの書き換え・追記・一時ファイル + 5 分ごとに fsbench): 26 万行を記録、
+  ドライバのプールはリング分 14.1MB と非ページ 8KB 前後で横ばい、ハンドル数も横ばい。
+  サービスのメモリは SQLite キャッシュ (32MB) とパスのキャッシュ (5 万件) が埋まるまで増える (30 分で 45MB)
+- 保持期間: 約 45 万行を 8 日前にずらして起動 → 起動時に削除され、使われなくなったパス・プロセスも消え、
+  ファイルは 159MB → 53MB に縮んだ (修正前は `incremental_vacuum` が 1 ページ分しか動いておらず縮まなかった)
+- proclog.db との結合: ドライバの起動通知で知ったプロセス 373 件すべてが `process_events` の起動行と一致
+- 停止時は溜まった分を書き終えるまで待つ (上記負荷の直後で 21 秒)
 
 ### トラブルシュート
 

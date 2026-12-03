@@ -4,7 +4,7 @@
 use std::{
     collections::HashMap,
     path::Path,
-    sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel},
+    sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError, channel, sync_channel},
     thread::JoinHandle,
     time::{Duration, Instant},
 };
@@ -15,7 +15,7 @@ use windows_sys::Win32::{
     Foundation::{CloseHandle, FILETIME},
     Storage::FileSystem::{GetLogicalDrives, QueryDosDeviceW},
     System::Threading::{
-        GetProcessTimes, OpenProcess, PROCESS_NAME_NATIVE, PROCESS_QUERY_LIMITED_INFORMATION,
+        GetCurrentThread, GetProcessTimes, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, OpenProcess, PROCESS_NAME_NATIVE, PROCESS_QUERY_LIMITED_INFORMATION,
         QueryFullProcessImageNameW,
     },
 };
@@ -27,13 +27,15 @@ const BATCH_INTERVAL: Duration = Duration::from_secs(1);
 /// 書き込みが追いつかない時に溜めておく最大件数 (超えた分は捨てて数える)
 const QUEUE_MAX: usize = 50_000;
 const RETENTION_CHECK: Duration = Duration::from_secs(3600);
+const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(10);
 /// 1 回の DELETE で消す最大行数 (ロックを長く握らないため)
 const DELETE_CHUNK: i64 = 20_000;
 /// 終了したプロセスの対応表を残しておく時間 (終了後に届くファイルイベント用)
 const EXITED_GRACE: i64 = 60 * 10_000_000;
 const FILETIME_DAY: i64 = 86_400 * 10_000_000;
 
-pub const SCHEMA_VERSION: i64 = 1;
+/// 1: 初版 (F5) / 2: パスを paths に分離、time_utc 列をビューへ (v1 は作り直す)
+pub const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
@@ -62,16 +64,20 @@ CREATE TABLE IF NOT EXISTS processes (
     UNIQUE (pid, start_time)
 );
 
+-- パスは 1 回だけ保存して id で参照する (同じファイルへの操作が多く、DB が小さくなる)
+CREATE TABLE IF NOT EXISTS paths (
+    id    INTEGER PRIMARY KEY,
+    path  TEXT NOT NULL UNIQUE      -- ドライブ文字に変換できなければ \Device\... のまま
+);
+
 CREATE TABLE IF NOT EXISTS file_events (
     id              INTEGER PRIMARY KEY,
     session_id      INTEGER NOT NULL REFERENCES sessions(id),
-    timestamp       INTEGER NOT NULL,   -- FILETIME (UTC, 100ns)
-    time_utc        TEXT    NOT NULL,
+    timestamp       INTEGER NOT NULL,   -- FILETIME (UTC, 100ns)。文字列は file_ops ビューの time_utc
     op              INTEGER NOT NULL,   -- 1 create / 2 write / 3 delete / 4 rename
-    process_id      INTEGER REFERENCES processes(id),
-    pid             INTEGER NOT NULL,
-    path            TEXT    NOT NULL,   -- ドライブ文字に変換できなければ \Device\... のまま
-    new_path        TEXT,               -- rename の変更後
+    process_id      INTEGER NOT NULL REFERENCES processes(id),
+    path_id         INTEGER NOT NULL REFERENCES paths(id),
+    new_path_id     INTEGER REFERENCES paths(id), -- rename の変更後
     status          INTEGER NOT NULL,
     flags           INTEGER NOT NULL,   -- bit0 dir / bit1,2 切り詰め / bit3 delete-on-close
     desired_access  INTEGER,            -- create のみ
@@ -81,7 +87,8 @@ CREATE TABLE IF NOT EXISTS file_events (
     write_bytes     INTEGER             -- write のみ
 );
 CREATE INDEX IF NOT EXISTS idx_fe_time ON file_events(timestamp);
-CREATE INDEX IF NOT EXISTS idx_fe_path ON file_events(path);
+CREATE INDEX IF NOT EXISTS idx_fe_path ON file_events(path_id);
+CREATE INDEX IF NOT EXISTS idx_fe_new_path ON file_events(new_path_id) WHERE new_path_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_fe_proc ON file_events(process_id);
 
 CREATE TABLE IF NOT EXISTS drop_stats (
@@ -96,11 +103,13 @@ const VIEWS: &str = r#"
 DROP VIEW IF EXISTS file_ops;
 CREATE VIEW file_ops AS
 SELECT
-    f.id, f.time_utc,
+    f.id, f.timestamp,
+    strftime('%Y-%m-%d %H:%M:%f', (f.timestamp - 116444736000000000) / 10000000.0, 'unixepoch')
+        || 'Z' AS time_utc,
     CASE f.op WHEN 1 THEN 'create' WHEN 2 THEN 'write' WHEN 3 THEN 'delete'
               WHEN 4 THEN 'rename' ELSE f.op END AS op,
-    f.pid, p.image_path AS process, p.start_utc AS process_start,
-    f.path, f.new_path,
+    p.pid, p.image_path AS process, p.start_utc AS process_start, f.process_id,
+    a.path, b.path AS new_path,
     CASE WHEN f.op = 1 THEN
         CASE f.create_result WHEN 0 THEN 'superseded' WHEN 1 THEN 'opened'
                              WHEN 2 THEN 'created' WHEN 3 THEN 'overwritten' END
@@ -109,7 +118,9 @@ SELECT
     (f.flags & 1) != 0 AS is_dir,
     (f.flags & 8) != 0 AS delete_on_close
 FROM file_events f
-LEFT JOIN processes p ON p.id = f.process_id;
+JOIN processes p ON p.id = f.process_id
+JOIN paths a ON a.id = f.path_id
+LEFT JOIN paths b ON b.id = f.new_path_id;
 "#;
 
 /// DB に書く 1 ファイルイベント (パスは受信スレッドで文字列にしておく)
@@ -161,12 +172,22 @@ pub struct FileDbStats {
     pub batches: u64,
     pub app_dropped: u64,
     pub retention_deleted: u64,
+    /// flush にかかった合計と最大 (ミリ秒)
+    pub flush_ms: u64,
+    pub max_flush_ms: u64,
+    /// WAL チェックポイントにかかった合計と最大 (ミリ秒)
+    pub checkpoint_ms: u64,
+    pub max_checkpoint_ms: u64,
 }
+
+/// チェックポイントスレッドの停止用 Sender と JoinHandle (合計 ms, 最大 ms)
+type Checkpointer = (Sender<()>, JoinHandle<(u64, u64)>);
 
 /// 書き込みスレッドへのハンドル
 pub struct FileDbWriter {
     tx: Option<SyncSender<Msg>>,
     thread: Option<JoinHandle<rusqlite::Result<FileDbStats>>>,
+    checkpointer: Option<Checkpointer>,
     app_dropped: u64,
 }
 
@@ -191,9 +212,17 @@ impl FileDbWriter {
             .name("filedb-writer".into())
             .spawn(move || writer_loop(conn, session_id, retention_days, rx))
             .expect("spawn filedb-writer");
+        let (stop_tx, stop_rx) = channel();
+        let ckpt_conn = Connection::open(path)?;
+        ckpt_conn.busy_timeout(Duration::from_secs(5))?;
+        let ckpt = std::thread::Builder::new()
+            .name("filedb-checkpoint".into())
+            .spawn(move || checkpoint_loop(ckpt_conn, stop_rx))
+            .expect("spawn filedb-checkpoint");
         Ok(Self {
             tx: Some(tx),
             thread: Some(thread),
+            checkpointer: Some((stop_tx, ckpt)),
             app_dropped: 0,
         })
     }
@@ -221,10 +250,8 @@ impl FileDbWriter {
         } else {
             Msg::ProcessExit { pid: ev.pid, time: ev.timestamp }
         };
-        // 対応表が狂わないよう、プロセス側は満杯でも待って入れる
-        if let Some(tx) = &self.tx {
-            let _ = tx.send(msg);
-        }
+        // 満杯で捨てた場合は、後でファイルイベントが来た時に OS へ照会して補う
+        self.send(msg);
     }
 
     pub fn dropped(&mut self, total: u64) {
@@ -241,6 +268,10 @@ impl FileDbWriter {
             .join()
             .expect("filedb-writer panicked")?;
         stats.app_dropped = app_dropped;
+        if let Some((stop, t)) = self.checkpointer.take() {
+            drop(stop);
+            (stats.checkpoint_ms, stats.max_checkpoint_ms) = t.join().unwrap_or_default();
+        }
         Ok(stats)
     }
 }
@@ -249,6 +280,10 @@ impl Drop for FileDbWriter {
     fn drop(&mut self) {
         self.tx.take();
         if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        if let Some((stop, t)) = self.checkpointer.take() {
+            drop(stop);
             let _ = t.join();
         }
     }
@@ -263,6 +298,12 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
+    // インデックス更新のページを多めにキャッシュする (既定は 2MB)
+    conn.pragma_update(None, "cache_size", -32768)?;
+    // チェックポイントは別スレッド (checkpoint_loop) で行う。遅いディスクでも書き込みを止めないため
+    conn.pragma_update(None, "wal_autocheckpoint", 0)?;
+    // 全部書き戻した後の WAL ファイルは 64MB まで切り詰める
+    conn.pragma_update(None, "journal_size_limit", 64 * 1024 * 1024)?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.busy_timeout(Duration::from_secs(5))?;
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
@@ -271,9 +312,20 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
             "fileops schema v{version} is newer than this app (v{SCHEMA_VERSION})"
         )));
     }
+    // v1 は検証環境でしか使っていないので、移行せず作り直す
+    let reset = if version == 1 {
+        crate::log!("fileops: schema v1 is replaced by v{SCHEMA_VERSION} (old file events are discarded)");
+        "DROP VIEW IF EXISTS file_ops; DROP TABLE IF EXISTS file_events;
+         DROP TABLE IF EXISTS drop_stats; DROP TABLE IF EXISTS processes; DROP TABLE IF EXISTS sessions;"
+    } else {
+        ""
+    };
     conn.execute_batch(&format!(
-        "BEGIN; {SCHEMA} {VIEWS} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+        "BEGIN; {reset} {SCHEMA} {VIEWS} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
     ))?;
+    if version == 1 {
+        conn.execute_batch("VACUUM")?;
+    }
     Ok(conn)
 }
 
@@ -423,6 +475,31 @@ impl DosPaths {
     }
 }
 
+/// パス文字列 → paths.id。ドライブ文字への変換もここで行う
+#[derive(Default)]
+struct PathStore {
+    dos: DosPaths,
+    /// ドライバが渡した生のパス → paths.id
+    cache: HashMap<String, i64>,
+}
+
+const PATH_CACHE_MAX: usize = 50_000;
+
+impl PathStore {
+    fn id(&mut self, stmt: &mut rusqlite::CachedStatement<'_>, raw: &str) -> rusqlite::Result<i64> {
+        if let Some(&id) = self.cache.get(raw) {
+            return Ok(id);
+        }
+        let path = self.dos.convert(raw.to_owned());
+        let id: i64 = stmt.query_row([&path], |r| r.get(0))?;
+        if self.cache.len() >= PATH_CACHE_MAX {
+            self.cache.clear();
+        }
+        self.cache.insert(raw.to_owned(), id);
+        Ok(id)
+    }
+}
+
 // ---- 書き込みスレッド --------------------------------------------------------------
 
 fn writer_loop(
@@ -431,9 +508,10 @@ fn writer_loop(
     retention_days: u32,
     rx: Receiver<Msg>,
 ) -> rusqlite::Result<FileDbStats> {
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
     let mut stats = FileDbStats { session_id, ..Default::default() };
     let mut procs = ProcTable::default();
-    let mut dos = DosPaths::default();
+    let mut paths = PathStore::default();
     let mut batch: Vec<Msg> = Vec::with_capacity(BATCH_MAX);
     let mut deadline: Option<Instant> = None;
     let mut last_dropped = 0u64;
@@ -442,7 +520,12 @@ fn writer_loop(
     loop {
         if Instant::now() >= next_retention {
             match apply_retention(&conn, retention_days) {
-                Ok(n) => stats.retention_deleted += n,
+                Ok(n) => {
+                    stats.retention_deleted += n;
+                    if n > 0 {
+                        paths.cache.clear(); // 消えた paths.id を使わないように
+                    }
+                }
                 Err(e) => crate::log!("fileops: retention failed: {e}"),
             }
             next_retention = Instant::now() + RETENTION_CHECK;
@@ -467,7 +550,12 @@ fn writer_loop(
 
         let due = deadline.is_some_and(|d| Instant::now() >= d);
         if !batch.is_empty() && (batch.len() >= BATCH_MAX || due || closed) {
-            match flush(&mut conn, session_id, &mut procs, &mut dos, &batch) {
+            let t = Instant::now();
+            let r = flush(&mut conn, session_id, &mut procs, &mut paths, &batch);
+            let ms = t.elapsed().as_millis() as u64;
+            stats.flush_ms += ms;
+            stats.max_flush_ms = stats.max_flush_ms.max(ms);
+            match r {
                 Ok(n) => {
                     stats.inserted += n;
                     stats.batches += 1;
@@ -496,7 +584,7 @@ fn flush(
     conn: &mut Connection,
     session_id: i64,
     procs: &mut ProcTable,
-    dos: &mut DosPaths,
+    paths: &mut PathStore,
     batch: &[Msg],
 ) -> rusqlite::Result<u64> {
     let tx = conn.transaction()?;
@@ -504,9 +592,13 @@ fn flush(
     {
         let mut insert = tx.prepare_cached(
             "INSERT INTO file_events
-               (session_id, timestamp, time_utc, op, process_id, pid, path, new_path, status, flags,
+               (session_id, timestamp, op, process_id, path_id, new_path_id, status, flags,
                 desired_access, create_options, create_result, write_count, write_bytes)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        )?;
+        let mut path_stmt = tx.prepare_cached(
+            "INSERT INTO paths (path) VALUES (?1)
+             ON CONFLICT (path) DO UPDATE SET path = excluded.path RETURNING id",
         )?;
         let mut upsert_proc = tx.prepare_cached(
             "INSERT INTO processes (pid, start_time, start_utc, image_path, source, last_seen)
@@ -553,16 +645,19 @@ fn flush(
                             id
                         }
                     };
+                    let path_id = paths.id(&mut path_stmt, &r.path)?;
+                    let new_path_id = match &r.new_path {
+                        Some(p) => Some(paths.id(&mut path_stmt, p)?),
+                        None => None,
+                    };
                     let is = |op: u32| r.op == op;
                     insert.execute(params![
                         session_id,
                         r.timestamp,
-                        format_filetime(r.timestamp),
                         r.op,
                         row,
-                        r.pid,
-                        dos.convert(r.path.clone()),
-                        r.new_path.clone().map(|p| dos.convert(p)),
+                        path_id,
+                        new_path_id,
                         r.status,
                         r.flags,
                         is(1).then_some(r.desired_access),
@@ -581,6 +676,22 @@ fn flush(
     }
     tx.commit()?;
     Ok(inserted)
+}
+
+/// WAL の内容を DB 本体へ書き戻す (PASSIVE なので書き込みスレッドを止めない)。
+/// `stop` が閉じられたら終了し、(合計 ms, 最大 ms) を返す。
+fn checkpoint_loop(conn: Connection, stop: Receiver<()>) -> (u64, u64) {
+    let (mut total, mut max) = (0u64, 0u64);
+    while let Err(RecvTimeoutError::Timeout) = stop.recv_timeout(CHECKPOINT_INTERVAL) {
+        let t = Instant::now();
+        if let Err(e) = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE)") {
+            crate::log!("fileops: checkpoint failed: {e}");
+        }
+        let ms = t.elapsed().as_millis() as u64;
+        total += ms;
+        max = max.max(ms);
+    }
+    (total, max)
 }
 
 /// 保持期間を過ぎた行を少しずつ消す。消した file_events の行数を返す。
@@ -606,6 +717,13 @@ fn apply_retention(conn: &Connection, days: u32) -> rusqlite::Result<u64> {
            AND NOT EXISTS (SELECT 1 FROM file_events f WHERE f.process_id = processes.id)",
         [cutoff],
     )?;
+    if total > 0 {
+        conn.execute(
+            "DELETE FROM paths WHERE NOT EXISTS (SELECT 1 FROM file_events f WHERE f.path_id = paths.id)
+               AND NOT EXISTS (SELECT 1 FROM file_events f WHERE f.new_path_id = paths.id)",
+            [],
+        )?;
+    }
     conn.execute("DELETE FROM drop_stats WHERE observed_at < ?1", [cutoff])?;
     conn.execute(
         "DELETE FROM sessions WHERE ended_at < ?1
@@ -614,7 +732,10 @@ fn apply_retention(conn: &Connection, days: u32) -> rusqlite::Result<u64> {
         [cutoff],
     )?;
     if total > 0 {
-        conn.execute_batch("PRAGMA incremental_vacuum")?;
+        // 1 回の step で 1 ページずつ返すので、行がなくなるまで回す (execute_batch だと途中で止まる)
+        let mut stmt = conn.prepare("PRAGMA incremental_vacuum")?;
+        let mut rows = stmt.query([])?;
+        while rows.next()?.is_some() {}
         crate::log!("fileops: retention removed {total} rows older than {days} days");
     }
     Ok(total)
@@ -694,6 +815,63 @@ mod tests {
         assert_eq!(t.lookup(100, 40).image.as_deref(), Some("b.exe"));
     }
 
+    /// 書き込み速度の計測 (cargo test --release -- --ignored --nocapture bench_flush)
+    #[test]
+    #[ignore]
+    fn bench_flush() {
+        let dir = std::env::temp_dir().join(format!("proclog-filedb-bench-{}", std::process::id()));
+        let path = dir.join("fileops.db");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut conn = open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, started_at, started_at_utc, protocol_version) VALUES (1, 0, '', 3)",
+            [],
+        )
+        .unwrap();
+        let mut procs = ProcTable::default();
+        let mut paths = PathStore::default();
+        let base = filetime_now();
+        let total = 200_000u32;
+        let t = Instant::now();
+        let mut batch = Vec::with_capacity(BATCH_MAX);
+        for i in 0..total {
+            // robocopy 風: ファイルごとに create ×4 + write ×1、パスはファイルごとに違う
+            let file = i / 5;
+            batch.push(Msg::File(FileRecord {
+                op: if i % 5 == 4 { 2 } else { 1 },
+                pid: 1000 + (i % 8),
+                status: 0,
+                flags: 0,
+                timestamp: base + i as i64,
+                desired_access: 0x0012_019F,
+                create_options: 0x0100_0060,
+                create_result: 1,
+                write_count: 1,
+                write_bytes: 4096,
+                path: format!(
+                    r"\Device\HarddiskVolume2\Windows\WinSxS\Manifests\amd64_microsoft-windows-component-{file:06}_31bf3856ad364e35_10.0.19041.1_none_{file:016x}.manifest"
+                ),
+                new_path: None,
+            }));
+            if batch.len() == BATCH_MAX {
+                flush(&mut conn, 1, &mut procs, &mut paths, &batch).unwrap();
+                batch.clear();
+            }
+        }
+        let secs = t.elapsed().as_secs_f64();
+        drop(conn);
+        let size: u64 = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().metadata().unwrap().len())
+            .sum();
+        println!(
+            "{total} rows in {secs:.2}s = {:.0} rows/s, {:.0} bytes/row",
+            total as f64 / secs,
+            size as f64 / total as f64
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn writes_and_links_processes() {
         let dir = std::env::temp_dir().join(format!("proclog-filedb-test-{}", std::process::id()));
@@ -706,7 +884,7 @@ mod tests {
         )
         .unwrap();
         let mut procs = ProcTable::default();
-        let mut dos = DosPaths::default();
+        let mut paths = PathStore::default();
         let rec = |op, pid, ts, path: &str| {
             Msg::File(FileRecord {
                 op,
@@ -728,7 +906,7 @@ mod tests {
             rec(1, 7, 110, r"\Device\Nowhere\a.txt"),
             rec(2, 7, 120, r"\Device\Mup\srv\share\b.txt"),
         ];
-        assert_eq!(flush(&mut conn, 1, &mut procs, &mut dos, &batch).unwrap(), 2);
+        assert_eq!(flush(&mut conn, 1, &mut procs, &mut paths, &batch).unwrap(), 2);
         let (n, img, last): (i64, String, i64) = conn
             .query_row(
                 "SELECT count(*), max(p.image_path), max(p.last_seen)
@@ -739,16 +917,18 @@ mod tests {
             .unwrap();
         assert_eq!((n, img.as_str(), last), (2, "x.exe", 120));
         let unc: String = conn
-            .query_row("SELECT path FROM file_events WHERE op = 2", [], |r| r.get(0))
+            .query_row("SELECT path FROM file_ops WHERE op = 'write'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(unc, r"\\srv\share\b.txt");
 
         // timestamp 110/120 は 1601 年なので保持期間 7 日で全部消え、参照のなくなったプロセスも消える
         assert_eq!(apply_retention(&conn, 7).unwrap(), 2);
         let left: i64 = conn
-            .query_row("SELECT (SELECT count(*) FROM file_events) + (SELECT count(*) FROM processes)", [], |r| r.get(0))
+            .query_row("SELECT (SELECT count(*) FROM file_events) + (SELECT count(*) FROM processes) + (SELECT count(*) FROM paths)", [], |r| r.get(0))
             .unwrap();
         assert_eq!(left, 0);
+        let free: i64 = conn.pragma_query_value(None, "freelist_count", |r| r.get(0)).unwrap();
+        assert_eq!(free, 0, "incremental_vacuum should return all free pages");
         drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
     }
