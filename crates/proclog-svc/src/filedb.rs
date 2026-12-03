@@ -34,8 +34,9 @@ const DELETE_CHUNK: i64 = 20_000;
 const EXITED_GRACE: i64 = 60 * 10_000_000;
 const FILETIME_DAY: i64 = 86_400 * 10_000_000;
 
-/// 1: 初版 (F5) / 2: パスを paths に分離、time_utc 列をビューへ (v1 は作り直す)
-pub const SCHEMA_VERSION: i64 = 2;
+/// 1: 初版 (F5) / 2: パスを paths に分離、time_utc 列をビューへ / 3: パスを NT 形式のまま保存、volumes を追加
+/// (v1, v2 は検証環境でしか使っていないので作り直す)
+pub const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
@@ -67,7 +68,14 @@ CREATE TABLE IF NOT EXISTS processes (
 -- パスは 1 回だけ保存して id で参照する (同じファイルへの操作が多く、DB が小さくなる)
 CREATE TABLE IF NOT EXISTS paths (
     id    INTEGER PRIMARY KEY,
-    path  TEXT NOT NULL UNIQUE      -- ドライブ文字に変換できなければ \Device\... のまま
+    path  TEXT NOT NULL UNIQUE      -- NT パス (\Device\HarddiskVolume2\... / \Device\Mup\srv\share\...)
+);
+
+-- ボリュームのデバイス名とドライブ文字の対応 (起動時と 1 時間ごとに記録)。file_ops.dos_path に使う
+CREATE TABLE IF NOT EXISTS volumes (
+    device      TEXT PRIMARY KEY,   -- \Device\HarddiskVolume2
+    dos         TEXT NOT NULL,      -- C:  (\Device\Mup は '\' にして UNC パスにする)
+    updated_at  INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS file_events (
@@ -110,6 +118,12 @@ SELECT
               WHEN 4 THEN 'rename' ELSE f.op END AS op,
     p.pid, p.image_path AS process, p.start_utc AS process_start, f.process_id,
     a.path, b.path AS new_path,
+    (SELECT v.dos || substr(a.path, length(v.device) + 1) FROM volumes v
+      WHERE substr(a.path, 1, length(v.device) + 1) = v.device || '\'
+      ORDER BY length(v.device) DESC LIMIT 1) AS dos_path,
+    (SELECT v.dos || substr(b.path, length(v.device) + 1) FROM volumes v
+      WHERE substr(b.path, 1, length(v.device) + 1) = v.device || '\'
+      ORDER BY length(v.device) DESC LIMIT 1) AS dos_new_path,
     CASE WHEN f.op = 1 THEN
         CASE f.create_result WHEN 0 THEN 'superseded' WHEN 1 THEN 'opened'
                              WHEN 2 THEN 'created' WHEN 3 THEN 'overwritten' END
@@ -312,18 +326,18 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
             "fileops schema v{version} is newer than this app (v{SCHEMA_VERSION})"
         )));
     }
-    // v1 は検証環境でしか使っていないので、移行せず作り直す
-    let reset = if version == 1 {
-        crate::log!("fileops: schema v1 is replaced by v{SCHEMA_VERSION} (old file events are discarded)");
-        "DROP VIEW IF EXISTS file_ops; DROP TABLE IF EXISTS file_events;
-         DROP TABLE IF EXISTS drop_stats; DROP TABLE IF EXISTS processes; DROP TABLE IF EXISTS sessions;"
+    let old = (1..SCHEMA_VERSION).contains(&version);
+    let reset = if old {
+        crate::log!("fileops: schema v{version} is replaced by v{SCHEMA_VERSION} (old file events are discarded)");
+        "DROP VIEW IF EXISTS file_ops; DROP TABLE IF EXISTS file_events; DROP TABLE IF EXISTS paths;
+         DROP TABLE IF EXISTS volumes; DROP TABLE IF EXISTS drop_stats; DROP TABLE IF EXISTS processes; DROP TABLE IF EXISTS sessions;"
     } else {
         ""
     };
     conn.execute_batch(&format!(
         "BEGIN; {reset} {SCHEMA} {VIEWS} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
     ))?;
-    if version == 1 {
+    if old {
         conn.execute_batch("VACUUM")?;
     }
     Ok(conn)
@@ -421,64 +435,49 @@ fn query_process(pid: u32) -> Option<(i64, Option<String>)> {
     }
 }
 
-// ---- \Device\HarddiskVolumeN → C: -------------------------------------------------
+// ---- ボリュームとドライブ文字の対応 --------------------------------------------------
 
-#[derive(Default)]
-struct DosPaths {
-    /// (デバイス名 + '\', "C:")
-    map: Vec<(String, String)>,
-    refreshed: Option<Instant>,
+/// 今のドライブ文字ごとのデバイス名 ("\Device\HarddiskVolume2", "C:")。UNC 用に \Device\Mup も入れる
+fn current_volumes() -> Vec<(String, String)> {
+    let mut list = vec![(r"\Device\Mup".to_owned(), r"\".to_owned())];
+    let drives = unsafe { GetLogicalDrives() };
+    for i in 0..26u8 {
+        if drives & (1 << i) == 0 {
+            continue;
+        }
+        let letter = format!("{}:", (b'A' + i) as char);
+        let name: Vec<u16> = letter.encode_utf16().chain([0]).collect();
+        let mut buf = [0u16; 512];
+        let n = unsafe { QueryDosDeviceW(name.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+        if n == 0 {
+            continue;
+        }
+        // 複数返ることがあるが先頭だけ使う
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(0);
+        let device = String::from_utf16_lossy(&buf[..end]);
+        if !device.is_empty() {
+            list.push((device, letter));
+        }
+    }
+    list
 }
 
-impl DosPaths {
-    fn refresh(&mut self) {
-        self.map.clear();
-        let drives = unsafe { GetLogicalDrives() };
-        for i in 0..26u8 {
-            if drives & (1 << i) == 0 {
-                continue;
-            }
-            let letter = format!("{}:", (b'A' + i) as char);
-            let name: Vec<u16> = letter.encode_utf16().chain([0]).collect();
-            let mut buf = [0u16; 512];
-            let n = unsafe { QueryDosDeviceW(name.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
-            if n == 0 {
-                continue;
-            }
-            // 複数返ることがあるが先頭だけ使う
-            let end = buf.iter().position(|&c| c == 0).unwrap_or(0);
-            let device = String::from_utf16_lossy(&buf[..end]);
-            if !device.is_empty() {
-                self.map.push((format!("{device}\\"), letter));
-            }
-        }
-        self.refreshed = Some(Instant::now());
+/// volumes 表を今の対応で更新する (無くなったドライブの行は残す)
+fn record_volumes(conn: &Connection) -> rusqlite::Result<()> {
+    let now = filetime_now();
+    let mut stmt = conn.prepare_cached(
+        "INSERT INTO volumes (device, dos, updated_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT (device) DO UPDATE SET dos = excluded.dos, updated_at = excluded.updated_at",
+    )?;
+    for (device, dos) in current_volumes() {
+        stmt.execute(params![device, dos, now])?;
     }
-
-    fn convert(&mut self, path: String) -> String {
-        if let Some(rest) = path.strip_prefix(r"\Device\Mup\") {
-            return format!(r"\\{rest}");
-        }
-        for attempt in 0..2 {
-            if let Some((dev, letter)) = self.map.iter().find(|(d, _)| path.starts_with(d.as_str())) {
-                return format!("{letter}{}", &path[dev.len() - 1..]);
-            }
-            // 見つからなければ (ドライブが増えたかもしれないので) 30 秒に 1 回まで作り直す
-            let stale = self.refreshed.is_none_or(|t| t.elapsed() > Duration::from_secs(30));
-            if attempt == 0 && stale {
-                self.refresh();
-            } else {
-                break;
-            }
-        }
-        path
-    }
+    Ok(())
 }
 
-/// パス文字列 → paths.id。ドライブ文字への変換もここで行う
+/// パス文字列 → paths.id
 #[derive(Default)]
 struct PathStore {
-    dos: DosPaths,
     /// ドライバが渡した生のパス → paths.id
     cache: HashMap<String, i64>,
 }
@@ -490,8 +489,7 @@ impl PathStore {
         if let Some(&id) = self.cache.get(raw) {
             return Ok(id);
         }
-        let path = self.dos.convert(raw.to_owned());
-        let id: i64 = stmt.query_row([&path], |r| r.get(0))?;
+        let id: i64 = stmt.query_row([raw], |r| r.get(0))?;
         if self.cache.len() >= PATH_CACHE_MAX {
             self.cache.clear();
         }
@@ -519,6 +517,9 @@ fn writer_loop(
 
     loop {
         if Instant::now() >= next_retention {
+            if let Err(e) = record_volumes(&conn) {
+                crate::log!("fileops: recording volumes failed: {e}");
+            }
             match apply_retention(&conn, retention_days) {
                 Ok(n) => {
                     stats.retention_deleted += n;
@@ -916,10 +917,32 @@ mod tests {
             )
             .unwrap();
         assert_eq!((n, img.as_str(), last), (2, "x.exe", 120));
-        let unc: String = conn
-            .query_row("SELECT path FROM file_ops WHERE op = 'write'", [], |r| r.get(0))
+        // パスは NT 形式のまま保存し、DOS 形式はビューで volumes から作る
+        record_volumes(&conn).unwrap();
+        conn.execute(
+            r"INSERT INTO volumes (device, dos, updated_at) VALUES ('\Device\TestVol1', 'T:', 0)",
+            [],
+        )
+        .unwrap();
+        let row = |op: &str| -> (String, Option<String>) {
+            conn.query_row("SELECT path, dos_path FROM file_ops WHERE op = ?1", [op], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            row("write"),
+            (r"\Device\Mup\srv\share\b.txt".into(), Some(r"\\srv\share\b.txt".into()))
+        );
+        // 対応が無いボリュームは dos_path が NULL
+        assert_eq!(row("create"), (r"\Device\Nowhere\a.txt".into(), None));
+        conn.execute(r"UPDATE paths SET path = '\Device\TestVol1\x\a.txt' WHERE path LIKE '%Nowhere%'", [])
             .unwrap();
-        assert_eq!(unc, r"\\srv\share\b.txt");
+        assert_eq!(row("create").1.as_deref(), Some(r"T:\x\a.txt"));
+        // 名前が前方一致するだけの別ボリューム (TestVol10) は対応させない
+        conn.execute(r"UPDATE paths SET path = '\Device\TestVol10\a.txt' WHERE path LIKE '%TestVol1\x%'", [])
+            .unwrap();
+        assert_eq!(row("create").1, None);
 
         // timestamp 110/120 は 1601 年なので保持期間 7 日で全部消え、参照のなくなったプロセスも消える
         assert_eq!(apply_retention(&conn, 7).unwrap(), 2);

@@ -27,7 +27,7 @@ Windows のプロセス起動/終了をカーネルドライバで捕捉し、SQ
 - [x] F2: ミニフィルタとして登録 (FSFilter Activity Monitor, Altitude 385217)。ファイル操作の捕捉はまだ
 - [x] F3/F4: ファイル操作 (作成/オープン・書き込み・削除・名前変更) を捕捉し、専用リング + `IOCTL_PROCLOG_READ_FILE_EVENTS` (プロトコル v3) で受け渡し。
   `proclog-svc --file-events [FILTER]` でコンソールに表示
-- [x] F5: `fileops.db` に保存 (プロセスへの紐付け、パスのドライブ文字変換、保持期間 7 日)、`--show-files`
+- [x] F5: `fileops.db` に保存 (プロセスへの紐付け、パスは NT 形式で保存、保持期間 7 日)、`--show-files`
 - [x] F6: 性能測定・長時間テスト・保持期間の実データ検証。見つかった問題 (チェックポイント待ち、受信の優先度、
   DB サイズ、空き領域の返却) を修正
 
@@ -133,13 +133,15 @@ $exe = 'C:\Program Files\proclog\proclog-svc.exe'
 | `sessions` | proclog.db と同じ。加えて `app_dropped` (書き込みが追いつかずアプリ側で捨てた数) |
 | `processes` | ファイルを操作したプロセス。`pid` + `start_time` で一意、`image_path`、`last_seen` |
 | `paths` | パス文字列 (1 つにつき 1 行)。`file_events` は `path_id` / `new_path_id` で参照する |
+| `volumes` | ボリュームのデバイス名とドライブ文字の対応 (`\Device\HarddiskVolume2` → `C:`)。起動時と 1 時間ごとに更新 |
 | `file_events` | 1 操作 = 1 行。`op` 1=create / 2=write / 3=delete / 4=rename、`process_id` → `processes.id` |
 | `drop_stats` | ドライバの累計ドロップ数 (ファイル側) |
-| `file_ops` (ビュー) | 時刻文字列・操作名・プロセス・パスを結合した読みやすい形。普段はこちらを使う |
+| `file_ops` (ビュー) | 時刻文字列・操作名・プロセス・パスを結合した読みやすい形。`dos_path` / `dos_new_path` で `C:\...` 形式も見られる |
 
-- 例: `SELECT * FROM file_ops WHERE path LIKE 'C:\Users\%' ORDER BY id DESC LIMIT 50;`
-- パスは `C:\...` (UNC は `\\server\share\...`) に変換して保存。変換できなければ `\Device\...` のまま
-- スキーマ v1 (F5 の最初の版) の fileops.db は起動時に作り直す (中身は捨てる)
+- 例: `SELECT time_utc, op, process, dos_path FROM file_ops WHERE dos_path LIKE 'C:\Users\%' ORDER BY id DESC LIMIT 50;`
+- パスはドライバから受け取った NT 形式 (`\Device\HarddiskVolume2\...`、UNC は `\Device\Mup\server\share\...`) のまま保存する。
+  `dos_path` は今の `volumes` から作るので、対応の無いボリューム (シャドウコピーなど) は NULL
+- スキーマ v1, v2 (検証中の版) の fileops.db は起動時に作り直す (中身は捨てる)
 - write はハンドルを閉じた時に 1 行 (回数とバイト数の合計)。`del` などの削除は delete op ではなく
   create 行の `flags & 8` (delete-on-close) で表れることがある (`file_ops.delete_on_close`)
 - `processes.source` 1 = ドライバの起動通知で知ったプロセス。この場合 `start_time` は proclog.db の起動行の `timestamp` と同じ値:
