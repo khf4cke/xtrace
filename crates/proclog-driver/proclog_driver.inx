@@ -1,6 +1,6 @@
 ;
 ; proclog_driver.inf
-; Primitive (non-PnP) driver. 開発中は sc で直接ロードし、この INF はパッケージング用。
+; Primitive (non-PnP) driver. scriptspackage.ps1 が stampinf で DriverVer を埋めて .inf にする。
 ;
 
 [Version]

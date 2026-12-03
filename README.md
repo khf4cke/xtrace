@@ -10,7 +10,8 @@ Windows のプロセス起動/終了をカーネルドライバで捕捉し、SQ
 | `crates/proclog-common` | ドライバとサービスで共有する `#[repr(C)]` 構造体・IOCTL 定義 (`no_std`) |
 | `crates/proclog-driver` | WDM カーネルドライバ (windows-drivers-rs) |
 | `crates/proclog-svc` | ユーザーモード側 (受信 → SQLite) |
-| `scripts/` | ビルド・署名、VM へのロード/アンロード |
+| `scripts/` | ビルド・署名、配布パッケージ作成、テスト VM の初期設定 |
+| `packaging/` | 配布パッケージに入れる `install.ps1` / `uninstall.ps1` |
 
 ## 進捗
 
@@ -20,64 +21,57 @@ Windows のプロセス起動/終了をカーネルドライバで捕捉し、SQ
 - [x] フェーズ 5: ユーザー SID・アカウント名 / 整合性レベル / 昇格 / セッション ID / SHA-256 (プロトコル v2, スキーマ v2)
 - [x] フェーズ 6: Windows サービス化 (`ProcLogSvc`, 自動開始・遅延, ドライバに依存, 異常終了時に再起動)
 - [x] フェーズ 7: デバイス/データフォルダの ACL、Program Files への配置、Driver Verifier・負荷テスト
+- [x] 配布形式: INF/CAT 付きの zip パッケージ、Driver Store 経由のインストール/アンインストール
 
-## ビルド (ホスト)
+## 配布パッケージを作る (ホスト)
 
 ```powershell
-.\scripts\build-driver.ps1          # -Release でリリースビルド
+.\scripts\package.ps1
 ```
 
-`target\debug\package\` に以下が出力される。
+リリースビルド → `stampinf` (DriverVer) → `inf2cat` → カタログ署名 を行い、`dist\proclog-<ver>.zip` を作る。
 
-- `proclog_driver.sys` — テスト署名済みドライバ
-- `proclog_driver.pdb` — シンボル (WinDbg 用)
-- `ProcLogTestCert.cer` — テスト証明書 (初回に `CN=ProcLog Test Cert` を CurrentUser\My に作成)
-
-> `cargo make` (windows-drivers-rs 標準のパッケージングフロー) も `crates/proclog-driver` で使えるが、
-> sc で直接ロードするだけなら INF/CAT は不要なので上のスクリプトで十分。
-
-ユーザーモード側:
-
-```powershell
-cargo build -p proclog-svc
+```
+proclog-0.1.0\
+  install.ps1 / uninstall.ps1 / common.ps1
+  proclog-svc.exe
+  ProcLogTestCert.cer          テスト証明書 (初回に CN=ProcLog Test Cert を CurrentUser\My に作成)
+  driver\proclog_driver.inf / .sys / .cat
+  symbols\proclog_driver.pdb   WinDbg 用
 ```
 
-## VM での実行
+ドライバだけビルドするなら `.\scripts\build-driver.ps1` (`-Release` でリリース)。出力は `target\<profile>\package\`。
 
-`target\debug\package\` と `scripts\` を VM の同じ親フォルダにコピーする (例: `C:\work\package`, `C:\work\scripts`)。
+## インストール (対象マシン、管理者 PowerShell)
 
-初回のみ (管理者 PowerShell、実行後に再起動):
+zip を展開して実行する。
 
 ```powershell
-.\scripts\vm-setup.ps1 -CertPath .\package\ProcLogTestCert.cer
+.\install.ps1 -EnableTestSigning      # 初回のみ: テスト署名モードを有効にする → 再起動
+.\install.ps1                          # インストール / 更新 (-DbPath で DB の場所を変更)
+.\uninstall.ps1                        # 削除 (-RemoveData で DB・ログも, -RemoveCert で証明書も)
 ```
 
-ロード / アンロード:
+- テスト証明書を LocalMachine の Root と TrustedPublisher に登録する
+- ドライバは `pnputil /add-driver /install` で Driver Store に入る (primitive driver)。
+  実体は `C:\Windows\System32\DriverStore\FileRepository\proclog_driver.inf_amd64_*\`
+- 既存のインストール (旧版・`sc create` で作った開発版) は先に外してから入れ直す
+
+開発用 VM の追加設定 (DbgPrint 表示、完全メモリダンプ) は `.\scripts\vm-setup.ps1`。
+
+## 使い方 (管理者で実行)
 
 ```powershell
-.\scripts\vm-load.ps1
-.\scripts\vm-unload.ps1            # -Delete でサービス登録も削除
-```
-
-記録 (管理者で実行):
-
-```powershell
-.\package\proclog-svc.exe                            # Ctrl+C まで記録 (受信イベントも表示)
-.\package\proclog-svc.exe --quiet --duration 10      # 表示なしで 10 秒記録
-.\package\proclog-svc.exe --db C:\work\test.db       # DB の場所を変える
-.\package\proclog-svc.exe --show 20                  # DB の直近 20 プロセスを表示
+$exe = 'C:\Program Files\proclog\proclog-svc.exe'
+& $exe --show 20                  # DB の直近 20 プロセスを表示
+& $exe --quiet --duration 10      # コンソールで 10 秒記録 (サービスを止めてから。Ctrl+C でも終了)
 ```
 
 既定の DB は `C:\ProgramData\proclog\proclog.db`。
 
-### サービスとして常駐させる
+### サービス
 
-```powershell
-.\scripts\vm-install-service.ps1 -PackageDir .\package   # 配置 + 登録 + 開始 (更新時も同じ)
-.\scripts\vm-uninstall-service.ps1                       # 停止 + 削除 (-RemoveDriver でドライバ登録も削除)
-```
-
-- ファイルは `C:\Program Files\proclog` に置かれる (一般ユーザーが書き換えられない場所)。サービス `ProcLogSvc` (LocalSystem) は `proclog-svc.exe --service` で動く
+- `proclog-svc.exe` は `C:\Program Files\proclog` に置かれる (一般ユーザーが書き換えられない場所)。サービス `ProcLogSvc` (LocalSystem) は `proclog-svc.exe --service` で動く
 - 自動開始 (遅延)。ドライバ `ProcLog` に依存しているので、SCM がドライバを先にロードする
   (ドライバ自体は手動開始のまま。ブート直後の BSOD ループを避けるため)
 - 異常終了時は 5s / 10s / 30s 後に再起動 (0 以外の終了コードでも再起動)
@@ -106,7 +100,7 @@ cargo build -p proclog-svc
 
 DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だけが出る。
 
-> ドライバは手動開始 (`start= demand`)。VM を再起動したら `sc start ProcLog` か `vm-load.ps1` で開始し直す。
+> ドライバは手動開始 (`start= demand`)。サービス ProcLogSvc の開始時に依存関係で一緒に開始される。
 > コンソールのアプリが `\\.\ProcLog` を開いている間に `sc stop` すると `STOP_PENDING` になり、終了時にアンロードされる。
 > ProcLogSvc の実行中は依存関係により `sc stop ProcLog` が拒否される (先にサービスを止める)。
 
