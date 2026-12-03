@@ -513,6 +513,7 @@ version = "0.1.0"
 name = "proclog-driver"
 version = "0.1.0"
 dependencies = [
+ "bindgen",
  "proclog-common",
  "wdk",
  "wdk-alloc",

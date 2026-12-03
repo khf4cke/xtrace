@@ -3,6 +3,8 @@
 
 #![no_std]
 
+mod flt;
+
 #[cfg(not(test))]
 extern crate wdk_panic;
 

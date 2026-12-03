@@ -22,3 +22,4 @@ wdk-sys = "0.5.2"
 
 [build-dependencies]
 wdk-build = "0.6.0"
+bindgen = "0.73.2"
