@@ -1,6 +1,7 @@
 //! proclog ユーザーモード側: ドライバからイベントを受け取り SQLite に記録する。
 //! 使い方は `proclog-svc --help` を参照。
 
+mod chain;
 mod db;
 mod device;
 mod filedb;
@@ -36,6 +37,7 @@ enum Command {
     Show(u32),
     ShowFiles(u32),
     ShowReg(u32),
+    Verify,
     Install,
     Uninstall,
     Service,
@@ -94,6 +96,19 @@ fn main() {
                 }
             }
         }
+        Command::Verify => verify_all(&[
+            (db.clone(), "process_events", db::VERIFY_SELECT),
+            (
+                args.file_db.clone().unwrap_or_else(|| PathBuf::from(DEFAULT_FILE_DB)),
+                "file_events",
+                filedb::VERIFY_SELECT,
+            ),
+            (
+                args.reg_db.clone().unwrap_or_else(|| PathBuf::from(DEFAULT_REG_DB)),
+                "reg_events",
+                regdb::VERIFY_SELECT,
+            ),
+        ]),
         Command::Install => {
             // DB とログの置き場所を先に作ってアクセス権を絞る
             let mut dirs = vec![PathBuf::from(DATA_DIR)];
@@ -179,6 +194,40 @@ fn main() {
         }
     };
     std::process::exit(code);
+}
+
+/// `--verify`: 3 つの DB のハッシュチェーンを確かめる。どれかが壊れていれば 1、読めなければ 2 を返す。
+fn verify_all(targets: &[(PathBuf, &str, &str)]) -> i32 {
+    let mut code = 0;
+    for (path, table, select) in targets {
+        let name = path.display();
+        let result = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .and_then(|c| chain::verify(&c, table, select));
+        match result {
+            Ok(r) => {
+                let head = format!("head id={} hash={}", r.head_id, chain::hex(&r.head));
+                match r.broken {
+                    None => println!(
+                        "OK      {name} ({table}): {} rows checked after id {}, {head}",
+                        r.checked, r.anchor_id
+                    ),
+                    Some((id, why)) => {
+                        println!("BROKEN  {name} ({table}): at id {id}: {why}; {} rows read, {head}", r.checked);
+                        code = code.max(1);
+                    }
+                }
+            }
+            Err(e) => {
+                println!("ERROR   {name} ({table}): {e}");
+                code = 2;
+            }
+        }
+    }
+    println!("compare the head with the last \"chain head\" line in {SERVICE_LOG} to detect removed tail rows");
+    code
 }
 
 fn report(result: windows_service::Result<()>) -> i32 {
@@ -279,6 +328,7 @@ fn parse_args() -> Args {
                         .unwrap_or_else(|| usage("--reg-retention-days needs a number")),
                 )
             }
+            "--verify" => args.command = Command::Verify,
             "--show-reg" => {
                 args.command = Command::ShowReg(
                     it.next()
@@ -323,6 +373,7 @@ fn usage(msg: &str) -> ! {
     eprintln!("       proclog-svc --show N [--db PATH]                     show recent processes");
     eprintln!("       proclog-svc --show-files N [--file-db PATH]          show recent file operations");
     eprintln!("       proclog-svc --show-reg N [--reg-db PATH]             show recent registry operations");
+    eprintln!("       proclog-svc --verify [--db P] [--file-db P] [--reg-db P] check hash chains of all DBs");
     eprintln!("       proclog-svc install [OPTIONS]                        register Windows service");
     eprintln!("       proclog-svc uninstall                                remove Windows service");
     eprintln!("options: --db PATH                 process DB");

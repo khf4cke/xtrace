@@ -8,13 +8,16 @@ use core::{
 };
 
 use proclog_common::{
-    FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_DIRECTORY, FILE_FLAG_NEW_PATH_TRUNCATED,
-    FILE_FLAG_PATH_TRUNCATED, FileEvent, FileOp, PROTOCOL_VERSION, ReadEventsHeader,
+    FILE_FLAG_DELETE_CLEARED, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_DIRECTORY, FILE_FLAG_HAS_FILE_ID,
+    FILE_FLAG_MAPPED_WRITE, FILE_FLAG_NEW_PATH_TRUNCATED, FILE_FLAG_PATH_TRUNCATED,
+    FILE_FLAG_RAW_NAME, FileEvent, FileOp, PROTOCOL_VERSION, ReadEventsHeader,
 };
 use wdk_sys::{
-    _FILE_INFORMATION_CLASS, _POOL_TYPE, BOOLEAN, FILE_DISPOSITION_INFORMATION,
-    FILE_DISPOSITION_INFORMATION_EX, IRP_MJ_CLEANUP, IRP_MJ_CREATE, IRP_MJ_SET_INFORMATION,
-    IRP_MJ_WRITE, KGUARDED_MUTEX, NTSTATUS, POOL_FLAG_PAGED, PVOID, STATUS_BUFFER_TOO_SMALL,
+    _FILE_INFORMATION_CLASS, _FS_FILTER_SECTION_SYNC_TYPE, _POOL_TYPE, BOOLEAN,
+    FILE_BASIC_INFORMATION, FILE_DISPOSITION_INFORMATION, FILE_DISPOSITION_INFORMATION_EX,
+    FILE_END_OF_FILE_INFORMATION, FILE_ID_INFORMATION, IRP_MJ_CLEANUP, IRP_MJ_CREATE,
+    IRP_MJ_SET_INFORMATION, IRP_MJ_SET_SECURITY, IRP_MJ_WRITE, PAGE_EXECUTE_READWRITE,
+    PAGE_READWRITE, KGUARDED_MUTEX, NTSTATUS, POOL_FLAG_PAGED, PVOID, STATUS_BUFFER_TOO_SMALL,
     STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_DEVICE_REQUEST, STATUS_SUCCESS, UNICODE_STRING,
     ntddk::{
         ExAllocatePool2, ExFreePoolWithTag, KeAcquireGuardedMutex, KeInitializeGuardedMutex,
@@ -29,6 +32,9 @@ const FILE_QUEUE_CAPACITY: usize = 4096;
 
 // wdk-sys / 生成バインディングに無い定数
 const IRP_MJ_OPERATION_END: u8 = 0x80;
+/// IRP_MJ_ACQUIRE_FOR_SECTION_SYNCHRONIZATION ((UCHAR)-1)
+const IRP_MJ_ACQUIRE_FOR_SECTION_SYNCHRONIZATION: u8 = 0xFF;
+const STATUS_ACCESS_DENIED: NTSTATUS = 0xC000_0022_u32 as NTSTATUS;
 const FILE_OPENED: usize = 1;
 const FILE_CREATED: usize = 2;
 /// FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE (中身に触れないアクセス)
@@ -125,6 +131,10 @@ struct Record<'a> {
     write_bytes: u64,
     path: Option<&'a UNICODE_STRING>,
     new_path: Option<&'a UNICODE_STRING>,
+    /// (ボリュームシリアル, ファイル ID)
+    file_id: Option<FileId>,
+    info: u64,
+    times: [i64; 4],
 }
 
 impl Record<'_> {
@@ -141,6 +151,9 @@ impl Record<'_> {
             write_bytes: 0,
             path: None,
             new_path: None,
+            file_id: None,
+            info: 0,
+            times: [0; 4],
         }
     }
 }
@@ -178,6 +191,13 @@ unsafe fn push(rec: &Record) {
         ev.write_count = rec.write_count;
         ev.write_bytes = rec.write_bytes;
         let mut flags = rec.flags;
+        ev.info = rec.info;
+        ev.times = rec.times;
+        if let Some((serial, id)) = rec.file_id {
+            ev.volume_serial = serial;
+            ev.file_id = id;
+            flags |= FILE_FLAG_HAS_FILE_ID;
+        }
         if let Some(p) = rec.path {
             let (n, t) = copy_unicode(p, &mut ev.path);
             ev.path_len = n;
@@ -262,9 +282,92 @@ impl Drop for Name {
     }
 }
 
+
+// ---- ファイル ID ---------------------------------------------------------------
+
+/// (ボリュームシリアル番号, 128 ビットのファイル ID)
+type FileId = (u64, [u8; 16]);
+
+/// FileIdInformation を照会する (PASSIVE_LEVEL)。名前変更・移動をまたいで同じファイルを追うため。
+unsafe fn query_file_id(objs: flt::PCFLT_RELATED_OBJECTS) -> Option<FileId> {
+    unsafe {
+        let (inst, fo) = ((*objs).Instance, (*objs).FileObject);
+        if inst.is_null() || fo.is_null() {
+            return None;
+        }
+        let mut info: FILE_ID_INFORMATION = core::mem::zeroed();
+        let mut ret = 0u32;
+        let status = flt::FltQueryInformationFile(
+            inst,
+            fo,
+            (&raw mut info).cast(),
+            size_of::<FILE_ID_INFORMATION>() as u32,
+            _FILE_INFORMATION_CLASS::FileIdInformation,
+            &mut ret,
+        );
+        (status == STATUS_SUCCESS).then_some((info.VolumeSerialNumber, info.FileId.Identifier))
+    }
+}
+
+/// プールに確保した UNICODE_STRING (drop で解放)
+struct OwnedName {
+    us: UNICODE_STRING,
+}
+
+impl Drop for OwnedName {
+    fn drop(&mut self) {
+        if !self.us.Buffer.is_null() {
+            unsafe { ExFreePoolWithTag(self.us.Buffer.cast(), POOL_TAG) };
+        }
+    }
+}
+
+/// `\Device\HarddiskVolumeN` + `name` (name は `\` で始まるボリューム内のパス)。PASSIVE_LEVEL で呼ぶ。
+unsafe fn volume_prefixed(volume: flt::PFLT_VOLUME, name: &UNICODE_STRING) -> Option<OwnedName> {
+    unsafe {
+        if volume.is_null()
+            || name.Buffer.is_null()
+            || name.Length < 2
+            || *name.Buffer != u16::from(b'\\')
+        {
+            return None;
+        }
+        let mut need = 0u32;
+        let mut probe: UNICODE_STRING = core::mem::zeroed();
+        if flt::FltGetVolumeName(volume, &mut probe, &mut need) != STATUS_BUFFER_TOO_SMALL || need == 0 {
+            return None;
+        }
+        let total = need as usize + name.Length as usize;
+        if total > u16::MAX as usize {
+            return None;
+        }
+        let buf = ExAllocatePool2(POOL_FLAG_PAGED, total as _, POOL_TAG).cast::<u16>();
+        if buf.is_null() {
+            return None;
+        }
+        let mut owned = OwnedName {
+            us: UNICODE_STRING { Length: 0, MaximumLength: total as u16, Buffer: buf },
+        };
+        if flt::FltGetVolumeName(volume, &mut owned.us, &mut need) != STATUS_SUCCESS {
+            return None;
+        }
+        let used = owned.us.Length as usize;
+        if used + name.Length as usize > total {
+            return None;
+        }
+        ptr::copy_nonoverlapping(
+            name.Buffer.cast::<u8>(),
+            buf.cast::<u8>().add(used),
+            name.Length as usize,
+        );
+        owned.us.Length += name.Length;
+        Some(owned)
+    }
+}
+
 // ---- 作成/オープン ------------------------------------------------------------
 
-/// post-create (PASSIVE_LEVEL が保証される)。成功したオープンだけ記録する。
+/// post-create (PASSIVE_LEVEL が保証される)。成功したオープンと、アクセス拒否された作成/オープンを記録する。
 unsafe extern "C" fn post_create(
     data: flt::PFLT_CALLBACK_DATA,
     objs: flt::PCFLT_RELATED_OBJECTS,
@@ -273,7 +376,10 @@ unsafe extern "C" fn post_create(
 ) -> PostStatus {
     unsafe {
         let status = (*data).IoStatus.__bindgen_anon_1.Status;
-        if flags & flt::FLTFL_POST_OPERATION_DRAINING != 0 || status < 0 || status == STATUS_REPARSE {
+        if flags & flt::FLTFL_POST_OPERATION_DRAINING != 0 || status == STATUS_REPARSE {
+            return POST_FINISHED;
+        }
+        if status < 0 && status != STATUS_ACCESS_DENIED {
             return POST_FINISHED;
         }
         let Some(pid) = requestor_pid(data) else {
@@ -284,6 +390,32 @@ unsafe extern "C" fn post_create(
         if fo.is_null() || ((*fo).FileName.Length == 0 && (*fo).RelatedFileObject.is_null()) {
             return POST_FINISHED;
         }
+        let create = (*(*data).Iopb).Parameters.Create.as_ref();
+        let access = if create.SecurityContext.is_null() {
+            0
+        } else {
+            (*create.SecurityContext).DesiredAccess
+        };
+
+        if status == STATUS_ACCESS_DENIED {
+            // 開けなかったので正規化した名前は取れない。呼び出し元が渡した名前を残す。
+            // ボリュームのルートからの名前なら、前にボリュームのデバイス名を付けて NT パスにする
+            let raw = &(*fo).FileName;
+            let full = if (*fo).RelatedFileObject.is_null() {
+                volume_prefixed((*objs).Volume, raw)
+            } else {
+                None
+            };
+            let mut rec = Record::new(FileOp::Create, pid);
+            rec.status = status;
+            rec.create_options = create.Options;
+            rec.desired_access = access;
+            rec.flags |= FILE_FLAG_RAW_NAME;
+            rec.path = Some(full.as_ref().map_or(raw, |f| &f.us));
+            push(&rec);
+            return POST_FINISHED;
+        }
+
         let result = (*data).IoStatus.Information as usize;
         let mut is_dir: BOOLEAN = 0;
         let _ = flt::FltIsDirectory(fo, (*objs).Instance, &mut is_dir);
@@ -291,12 +423,6 @@ unsafe extern "C" fn post_create(
         if is_dir != 0 && result != FILE_CREATED {
             return POST_FINISHED;
         }
-        let create = (*(*data).Iopb).Parameters.Create.as_ref();
-        let access = if create.SecurityContext.is_null() {
-            0
-        } else {
-            (*create.SecurityContext).DesiredAccess
-        };
         // 属性を見るだけの既存オープン (エクスプローラ等で大量に出る) は記録しない
         if result == FILE_OPENED
             && access & !METADATA_ACCESS == 0
@@ -313,6 +439,7 @@ unsafe extern "C" fn post_create(
         rec.create_options = create.Options;
         rec.create_result = result as u32;
         rec.desired_access = access;
+        rec.file_id = query_file_id(objs);
         if is_dir != 0 {
             rec.flags |= FILE_FLAG_DIRECTORY;
         }
@@ -332,6 +459,10 @@ unsafe extern "C" fn post_create(
 struct WriteCtx {
     count: AtomicU32,
     bytes: AtomicU64,
+    /// 書き込み可能なセクションを作った (メモリマップトファイル経由で書ける)
+    mapped: AtomicU32,
+    /// 書き込みを記録したプロセス (cleanup はシステムスレッドから来ることがあるため)
+    pid: AtomicU32,
 }
 
 /// このハンドルの WriteCtx を取得 (無ければ作る)。返した参照は FltReleaseContext すること。
@@ -358,7 +489,12 @@ unsafe fn write_ctx(objs: flt::PCFLT_RELATED_OBJECTS, create: bool) -> *mut Writ
         }
         ptr::write(
             ctx.cast::<WriteCtx>(),
-            WriteCtx { count: AtomicU32::new(0), bytes: AtomicU64::new(0) },
+            WriteCtx {
+                count: AtomicU32::new(0),
+                bytes: AtomicU64::new(0),
+                mapped: AtomicU32::new(0),
+                pid: AtomicU32::new(0),
+            },
         );
         let mut old: flt::PFLT_CONTEXT = ptr::null_mut();
         let status = flt::FltSetStreamHandleContext(
@@ -385,13 +521,17 @@ unsafe extern "C" fn pre_write(
     completion: *mut PVOID,
 ) -> PreStatus {
     unsafe {
-        if requestor_pid(data).is_none() || (*(*data).Iopb).Parameters.Write.as_ref().Length == 0 {
+        let Some(pid) = requestor_pid(data) else {
+            return PRE_NO_CALLBACK;
+        };
+        if (*(*data).Iopb).Parameters.Write.as_ref().Length == 0 {
             return PRE_NO_CALLBACK;
         }
         let ctx = write_ctx(objs, true);
         if ctx.is_null() {
             return PRE_NO_CALLBACK;
         }
+        (*ctx).pid.store(pid, Ordering::Relaxed);
         *completion = ctx.cast(); // 参照は post で解放する
     }
     PRE_WITH_CALLBACK
@@ -417,7 +557,34 @@ unsafe extern "C" fn post_write(
     POST_FINISHED
 }
 
-/// pre-cleanup (ハンドルが閉じられた): 書き込みがあれば集計を 1 件出す
+/// pre-acquire-for-section-sync: 書き込み可能なセクション (メモリマップト書き込み) を作る時に印を付ける。
+/// 実際の書き込みは後でページング I/O (システム) から来て誰のものか分からないため、ここで記録する。
+unsafe extern "C" fn pre_acquire_section(
+    data: flt::PFLT_CALLBACK_DATA,
+    objs: flt::PCFLT_RELATED_OBJECTS,
+    _completion: *mut PVOID,
+) -> PreStatus {
+    unsafe {
+        let p = (*(*data).Iopb).Parameters.AcquireForSectionSynchronization.as_ref();
+        if p.SyncType != _FS_FILTER_SECTION_SYNC_TYPE::SyncTypeCreateSection
+            || p.PageProtection & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE) == 0
+        {
+            return PRE_NO_CALLBACK;
+        }
+        let Some(pid) = requestor_pid(data) else {
+            return PRE_NO_CALLBACK;
+        };
+        let ctx = write_ctx(objs, true);
+        if !ctx.is_null() {
+            (*ctx).mapped.store(1, Ordering::Relaxed);
+            (*ctx).pid.store(pid, Ordering::Relaxed);
+            flt::FltReleaseContext(ctx.cast());
+        }
+    }
+    PRE_NO_CALLBACK
+}
+
+/// pre-cleanup (ハンドルが閉じられた): 書き込み・書き込み可能なマップがあれば集計を 1 件出す
 unsafe extern "C" fn pre_cleanup(
     data: flt::PFLT_CALLBACK_DATA,
     objs: flt::PCFLT_RELATED_OBJECTS,
@@ -430,96 +597,182 @@ unsafe extern "C" fn pre_cleanup(
         }
         let count = (*ctx).count.swap(0, Ordering::Relaxed);
         let bytes = (*ctx).bytes.swap(0, Ordering::Relaxed);
+        let mapped = (*ctx).mapped.swap(0, Ordering::Relaxed);
+        let ctx_pid = (*ctx).pid.load(Ordering::Relaxed);
         flt::FltReleaseContext(ctx.cast());
-        if count == 0 {
+        if count == 0 && mapped == 0 {
             return PRE_NO_CALLBACK;
         }
-        let pid = flt::FltGetRequestorProcessId(data);
+        let pid = if ctx_pid != 0 { ctx_pid } else { flt::FltGetRequestorProcessId(data) };
         let name = Name::query(data);
         let mut rec = Record::new(FileOp::Write, pid);
         rec.write_count = count;
         rec.write_bytes = bytes;
+        if mapped != 0 {
+            rec.flags |= FILE_FLAG_MAPPED_WRITE;
+        }
+        rec.file_id = query_file_id(objs);
         rec.path = name.as_ref().map(Name::get);
         push(&rec);
     }
     PRE_NO_CALLBACK
 }
 
-// ---- 削除 / 名前変更 ----------------------------------------------------------
+// ---- 削除 / 名前変更 / ハードリンク / 属性・サイズ・セキュリティの変更 --------------
 
-/// pre-set-info から post-set-info へ渡す情報 (ページプール)
+/// pre から post (同期・PASSIVE) へ渡す情報 (ページプール)
 struct SetInfoCtx {
     op: FileOp,
     pid: u32,
+    flags: u32,
+    info: u64,
+    times: [i64; 4],
+    file_id: Option<FileId>,
     name: flt::PFLT_FILE_NAME_INFORMATION,
     dest: flt::PFLT_FILE_NAME_INFORMATION,
 }
 
-/// pre-set-info: 削除指定と名前変更だけ、名前を取って post (同期・PASSIVE) に回す
+/// 名前・ファイル ID を取って SetInfoCtx を作り、post に回す
+unsafe fn defer_to_post(
+    data: flt::PFLT_CALLBACK_DATA,
+    objs: flt::PCFLT_RELATED_OBJECTS,
+    completion: *mut PVOID,
+    mut c: SetInfoCtx,
+    dest_info: *mut flt::FILE_RENAME_INFORMATION,
+) -> PreStatus {
+    unsafe {
+        let Some(name) = Name::query(data) else {
+            return PRE_NO_CALLBACK;
+        };
+        // 名前変更・ハードリンクの行き先 (FILE_LINK_INFORMATION も同じ並び)
+        if !dest_info.is_null() {
+            let _ = flt::FltGetDestinationFileNameInformation(
+                (*objs).Instance,
+                (*objs).FileObject,
+                (*dest_info).RootDirectory,
+                (&raw mut (*dest_info).FileName).cast(),
+                (*dest_info).FileNameLength,
+                NAME_OPTIONS,
+                &mut c.dest,
+            );
+        }
+        c.file_id = query_file_id(objs);
+        let p = ExAllocatePool2(POOL_FLAG_PAGED, size_of::<SetInfoCtx>() as _, POOL_TAG)
+            .cast::<SetInfoCtx>();
+        if p.is_null() {
+            if !c.dest.is_null() {
+                flt::FltReleaseFileNameInformation(c.dest);
+            }
+            return PRE_NO_CALLBACK;
+        }
+        c.name = name.take();
+        ptr::write(p, c);
+        *completion = p.cast();
+    }
+    PRE_SYNCHRONIZE
+}
+
+/// pre-set-info: 記録する情報クラスだけ、名前を取って post (同期・PASSIVE) に回す
 unsafe extern "C" fn pre_set_info(
     data: flt::PFLT_CALLBACK_DATA,
     objs: flt::PCFLT_RELATED_OBJECTS,
     completion: *mut PVOID,
 ) -> PreStatus {
     unsafe {
-        let p = (*(*data).Iopb).Parameters.SetFileInformation.as_ref();
-        let op = match p.FileInformationClass {
-            _FILE_INFORMATION_CLASS::FileDispositionInformation => {
-                let info = p.InfoBuffer.cast::<FILE_DISPOSITION_INFORMATION>();
-                if info.is_null() || (*info).DeleteFile == 0 {
-                    return PRE_NO_CALLBACK;
-                }
-                FileOp::Delete
-            }
-            _FILE_INFORMATION_CLASS::FileDispositionInformationEx => {
-                let info = p.InfoBuffer.cast::<FILE_DISPOSITION_INFORMATION_EX>();
-                if info.is_null() || (*info).Flags & FILE_DISPOSITION_DELETE == 0 {
-                    return PRE_NO_CALLBACK;
-                }
-                FileOp::Delete
-            }
-            _FILE_INFORMATION_CLASS::FileRenameInformation
-            | _FILE_INFORMATION_CLASS::FileRenameInformationEx => FileOp::Rename,
-            _ => return PRE_NO_CALLBACK,
-        };
         let Some(pid) = requestor_pid(data) else {
             return PRE_NO_CALLBACK;
         };
-        let Some(name) = Name::query(data) else {
+        let p = (*(*data).Iopb).Parameters.SetFileInformation.as_ref();
+        if p.InfoBuffer.is_null() {
             return PRE_NO_CALLBACK;
+        }
+        let mut c = SetInfoCtx {
+            op: FileOp::Delete,
+            pid,
+            flags: 0,
+            info: 0,
+            times: [0; 4],
+            file_id: None,
+            name: ptr::null_mut(),
+            dest: ptr::null_mut(),
         };
-
-        let mut dest: flt::PFLT_FILE_NAME_INFORMATION = ptr::null_mut();
-        if op == FileOp::Rename {
-            let info = p.InfoBuffer.cast::<flt::FILE_RENAME_INFORMATION>();
-            if !info.is_null() {
-                let _ = flt::FltGetDestinationFileNameInformation(
-                    (*objs).Instance,
-                    (*objs).FileObject,
-                    (*info).RootDirectory,
-                    (&raw mut (*info).FileName).cast(),
-                    (*info).FileNameLength,
-                    NAME_OPTIONS,
-                    &mut dest,
-                );
+        let mut dest_info: *mut flt::FILE_RENAME_INFORMATION = ptr::null_mut();
+        match p.FileInformationClass {
+            _FILE_INFORMATION_CLASS::FileDispositionInformation => {
+                let info = p.InfoBuffer.cast::<FILE_DISPOSITION_INFORMATION>();
+                if (*info).DeleteFile == 0 {
+                    c.flags |= FILE_FLAG_DELETE_CLEARED;
+                }
             }
-        }
-
-        let c = ExAllocatePool2(POOL_FLAG_PAGED, size_of::<SetInfoCtx>() as _, POOL_TAG)
-            .cast::<SetInfoCtx>();
-        if c.is_null() {
-            if !dest.is_null() {
-                flt::FltReleaseFileNameInformation(dest);
+            _FILE_INFORMATION_CLASS::FileDispositionInformationEx => {
+                let info = p.InfoBuffer.cast::<FILE_DISPOSITION_INFORMATION_EX>();
+                if (*info).Flags & FILE_DISPOSITION_DELETE == 0 {
+                    c.flags |= FILE_FLAG_DELETE_CLEARED;
+                }
             }
-            return PRE_NO_CALLBACK;
+            _FILE_INFORMATION_CLASS::FileRenameInformation
+            | _FILE_INFORMATION_CLASS::FileRenameInformationEx => {
+                c.op = FileOp::Rename;
+                dest_info = p.InfoBuffer.cast();
+            }
+            _FILE_INFORMATION_CLASS::FileLinkInformation
+            | _FILE_INFORMATION_CLASS::FileLinkInformationEx => {
+                c.op = FileOp::HardLink;
+                dest_info = p.InfoBuffer.cast();
+            }
+            _FILE_INFORMATION_CLASS::FileBasicInformation => {
+                let info = &*p.InfoBuffer.cast::<FILE_BASIC_INFORMATION>();
+                c.op = FileOp::SetBasic;
+                c.times = [
+                    info.CreationTime.QuadPart,
+                    info.LastAccessTime.QuadPart,
+                    info.LastWriteTime.QuadPart,
+                    info.ChangeTime.QuadPart,
+                ];
+                c.info = info.FileAttributes as u64;
+                // 何も変えない呼び出し (全部 0) は記録しない
+                if c.times == [0; 4] && c.info == 0 {
+                    return PRE_NO_CALLBACK;
+                }
+            }
+            _FILE_INFORMATION_CLASS::FileEndOfFileInformation => {
+                let info = &*p.InfoBuffer.cast::<FILE_END_OF_FILE_INFORMATION>();
+                c.op = FileOp::SetSize;
+                c.info = info.EndOfFile.QuadPart as u64;
+            }
+            _ => return PRE_NO_CALLBACK,
         }
-        ptr::write(c, SetInfoCtx { op, pid, name: name.take(), dest });
-        *completion = c.cast();
+        defer_to_post(data, objs, completion, c, dest_info)
     }
-    PRE_SYNCHRONIZE
 }
 
-/// post-set-info (SYNCHRONIZE なので同じスレッド・IRQL <= APC_LEVEL)。成功したら記録する。
+/// pre-set-security: セキュリティ記述子 (所有者・ACL など) の変更
+unsafe extern "C" fn pre_set_security(
+    data: flt::PFLT_CALLBACK_DATA,
+    objs: flt::PCFLT_RELATED_OBJECTS,
+    completion: *mut PVOID,
+) -> PreStatus {
+    unsafe {
+        let Some(pid) = requestor_pid(data) else {
+            return PRE_NO_CALLBACK;
+        };
+        let p = (*(*data).Iopb).Parameters.SetSecurity.as_ref();
+        let c = SetInfoCtx {
+            op: FileOp::SetSecurity,
+            pid,
+            flags: 0,
+            info: p.SecurityInformation as u64,
+            times: [0; 4],
+            file_id: None,
+            name: ptr::null_mut(),
+            dest: ptr::null_mut(),
+        };
+        defer_to_post(data, objs, completion, c, ptr::null_mut())
+    }
+}
+
+/// post-set-info / post-set-security (SYNCHRONIZE なので同じスレッド・IRQL <= APC_LEVEL)。
+/// 成功したものと、アクセス拒否されたものを記録する。
 unsafe extern "C" fn post_set_info(
     data: flt::PFLT_CALLBACK_DATA,
     _objs: flt::PCFLT_RELATED_OBJECTS,
@@ -532,9 +785,15 @@ unsafe extern "C" fn post_set_info(
             return POST_FINISHED;
         }
         let status = (*data).IoStatus.__bindgen_anon_1.Status;
-        if flags & flt::FLTFL_POST_OPERATION_DRAINING == 0 && status >= 0 {
+        if flags & flt::FLTFL_POST_OPERATION_DRAINING == 0
+            && (status >= 0 || status == STATUS_ACCESS_DENIED)
+        {
             let mut rec = Record::new((*c).op, (*c).pid);
             rec.status = status;
+            rec.flags = (*c).flags;
+            rec.info = (*c).info;
+            rec.times = (*c).times;
+            rec.file_id = (*c).file_id;
             rec.path = Some(&(*(*c).name).Name);
             if !(*c).dest.is_null() {
                 rec.new_path = Some(&(*(*c).dest).Name);
@@ -568,7 +827,7 @@ const fn op_reg(
 }
 
 /// Filter Manager に渡す操作の一覧 (登録中は参照され続けるので static)
-pub(crate) static mut OPERATIONS: [flt::FLT_OPERATION_REGISTRATION; 5] = [
+pub(crate) static mut OPERATIONS: [flt::FLT_OPERATION_REGISTRATION; 7] = [
     op_reg(IRP_MJ_CREATE, 0, None, Some(post_create)),
     op_reg(
         IRP_MJ_WRITE,
@@ -583,6 +842,8 @@ pub(crate) static mut OPERATIONS: [flt::FLT_OPERATION_REGISTRATION; 5] = [
         Some(pre_set_info),
         Some(post_set_info),
     ),
+    op_reg(IRP_MJ_SET_SECURITY, 0, Some(pre_set_security), Some(post_set_info)),
+    op_reg(IRP_MJ_ACQUIRE_FOR_SECTION_SYNCHRONIZATION as u32, 0, Some(pre_acquire_section), None),
     op_reg(IRP_MJ_OPERATION_END as u32, 0, None, None),
 ];
 

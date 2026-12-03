@@ -34,6 +34,12 @@ Windows のプロセス起動/終了をカーネルドライバで捕捉し、SQ
   可変長レコードのリング + `IOCTL_PROCLOG_READ_REG_EVENTS` (プロトコル v4, METHOD_OUT_DIRECT) で受け渡し。
   `proclog-svc --reg-events [FILTER]` でコンソールに表示。
 - [x] R3: `registry.db` に保存 (プロセスへの紐付け、キーは NT パスのまま、値のデータは BLOB + 読める形の `value` 列、保持期間 7 日)、`--show-reg`
+- [x] 補強 (プロトコル v5, fileops.db v4, registry.db v2, proclog.db v3):
+  - ファイル: ファイル ID (名前変更・移動・ハードリンクをまたいで同じファイルを追える)、属性/タイムスタンプ変更、
+    サイズ変更 (切り詰め)、ハードリンク作成、セキュリティ (ACL) 変更、メモリマップ経由の書き込み、削除の取り消し、
+    アクセス拒否された作成/オープン
+  - レジストリ: キー名変更、上書き・削除で消える前の値、キー削除時にそのキーにあった値、アクセス拒否された操作
+  - 3 つの DB すべてにハッシュチェーン (改ざん検出) と `--verify`
 
 ## 配布パッケージを作る (ホスト)
 
@@ -94,6 +100,7 @@ $exe = 'C:\Program Files\proclog\proclog-svc.exe'
 & $exe --show 20                  # DB の直近 20 プロセスを表示
 & $exe --show-files 50            # fileops.db の直近 50 件のファイル操作を表示
 & $exe --show-reg 50              # registry.db の直近 50 件のレジストリ操作を表示
+& $exe --verify                   # 3 つの DB のハッシュチェーンを検証 (改ざんがあれば BROKEN と終了コード 1)
 & $exe --quiet --duration 10      # コンソールで 10 秒記録 (サービスを止めてから。Ctrl+C でも終了)
 & $exe --file-events work --duration 10   # パスに "work" を含むファイル操作も画面に出す
 & $exe --reg-events ProclogTest --duration 10   # キー/値の名前に "ProclogTest" を含むレジストリ操作も画面に出す
@@ -142,14 +149,25 @@ $exe = 'C:\Program Files\proclog\proclog-svc.exe'
 | `processes` | ファイルを操作したプロセス。`pid` + `start_time` で一意、`image_path`、`last_seen` |
 | `paths` | パス文字列 (1 つにつき 1 行)。`file_events` は `path_id` / `new_path_id` で参照する |
 | `volumes` | ボリュームのデバイス名とドライブ文字の対応 (`\Device\HarddiskVolume2` → `C:`)。起動時と 1 時間ごとに更新 |
-| `file_events` | 1 操作 = 1 行。`op` 1=create / 2=write / 3=delete / 4=rename、`process_id` → `processes.id` |
+| `file_events` | 1 操作 = 1 行。`op` 1=create / 2=write / 3=delete (flags bit5 なら削除の取り消し) / 4=rename / 5=set_basic (属性・タイムスタンプ) / 6=set_size / 7=hardlink / 8=set_security、`process_id` → `processes.id`、`file_ref` → `files.id`、`status` (負ならアクセス拒否などの失敗)、`chain_hash` |
+| `files` | ファイル ID (`volume_serial` + 128 bit の `file_id`)。名前変更・移動・ハードリンクをしても同じ行を指す |
 | `drop_stats` | ドライバの累計ドロップ数 (ファイル側) |
-| `file_ops` (ビュー) | 時刻文字列・操作名・プロセス・パスを結合した読みやすい形。`dos_path` / `dos_new_path` で `C:\...` 形式も見られる |
+| `file_ops` (ビュー) | 時刻文字列・操作名・プロセス・パスを結合した読みやすい形。`dos_path` / `dos_new_path` で `C:\...` 形式も見られる。`file_key` (ボリュームシリアル:ファイル ID)、`mapped_write`、`set_created` などのタイムスタンプ列もある |
+
+- 例 (同じファイルの全履歴を名前が変わっても追う):
+  `SELECT time_utc, op, process, path, new_path FROM file_ops WHERE file_ref = (SELECT file_ref FROM file_ops WHERE path LIKE '%\report.docx' LIMIT 1) ORDER BY id;`
+- set_basic の `info` は新しい属性 (0 は変更なし)、`set_*` 列は設定されたタイムスタンプ (FILETIME, 0 は変更なし)。
+  set_size の `info` は新しいサイズ、set_security の `info` は SECURITY_INFORMATION (4 = DACL など)
+- write の `mapped_write` は、そのハンドルで書き込み可能なメモリマップ (セクション) を作ったこと。マップ経由の書き込みは
+  WriteFile を通らないので、回数・バイト数は 0 のことがある
+- アクセス拒否された create の `path` は呼び出し元が渡した名前 (ボリュームのデバイス名を前に付けたもの、相対名ならそのまま)。
+  正規化されていないので短い名前 (8.3) などが残ることがある (`flags & 128`)
+- 別ボリュームへの移動は名前変更にならず、create + write + delete の組で表れる
 
 - 例: `SELECT time_utc, op, process, dos_path FROM file_ops WHERE dos_path LIKE 'C:\Users\%' ORDER BY id DESC LIMIT 50;`
 - パスはドライバから受け取った NT 形式 (`\Device\HarddiskVolume2\...`、UNC は `\Device\Mup\server\share\...`) のまま保存する。
   `dos_path` は今の `volumes` から作るので、対応の無いボリューム (シャドウコピーなど) は NULL
-- スキーマ v1, v2 (検証中の版) の fileops.db は起動時に作り直す (中身は捨てる)
+- スキーマ v1, v2 (検証中の版) の fileops.db は起動時に作り直す (中身は捨てる)。v3 は列を足して v4 にする (中身は残る)
 - write はハンドルを閉じた時に 1 行 (回数とバイト数の合計)。`del` などの削除は delete op ではなく
   create 行の `flags & 8` (delete-on-close) で表れることがある (`file_ops.delete_on_close`)
 - `processes.source` 1 = ドライバの起動通知で知ったプロセス。この場合 `start_time` は proclog.db の起動行の `timestamp` と同じ値:
@@ -175,19 +193,36 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 
 ### registry.db スキーマ
 
-`C:\ProgramData\proclog\registry.db` (スキーマ v1)。fileops.db と同じく別ファイル・別スレッドで書く。
+`C:\ProgramData\proclog\registry.db` (スキーマ v2。v1 は起動時に列を足して移行)。fileops.db と同じく別ファイル・別スレッドで書く。
 
 | テーブル/ビュー | 内容 |
 |---|---|
-| `reg_events` | 1 操作 1 行。`op` (1 create_key / 2 set_value / 3 delete_key / 4 delete_value)、`key_id`、`value_name`、`value_type`、`data` (BLOB, 1MB で切り詰め)、`data_size` (元のサイズ)、`value` (文字列型はそのまま・MULTI_SZ は改行区切り、数値型は 10 進)、`status`、`flags` |
+| `reg_events` | 1 操作 1 行。`op` (1 create_key / 2 set_value / 3 delete_key / 4 delete_value / 5 rename_key)、`key_id`、`new_key_id` (rename_key の変更後のキー)、`value_name`、`value_type`、`data` (BLOB, 1MB で切り詰め)、`data_size` (元のサイズ)、`value` (文字列型はそのまま・MULTI_SZ は改行区切り、数値型は 10 進)、`old_value_type` / `old_data` / `old_data_size` / `old_value` (上書き・削除で消えた前の値)、`status`、`flags`、`chain_hash` |
 | `keys` | キーの NT パス (`\REGISTRY\MACHINE\...`, `\REGISTRY\USER\<SID>\...`)。1 回だけ保存して id で参照 |
 | `processes` | 操作したプロセス (fileops.db と同じ。`pid` + `start_time` で proclog.db の `process_events` と結合できる) |
 | `sessions` / `drop_stats` | 実行ごとの記録とドロップ数 |
 | `reg_ops` (ビュー) | `time_utc`、`op` 名、`process`、`key`、`value_type` 名などを結合して読みやすくしたもの |
 
-- 記録するのは成功した操作だけ。キー作成は新規作成のみ (既存キーのオープンは含まない)。値の読み取りは記録しない
+- 記録するのは成功した操作と、アクセス拒否された操作 (`status` が負、`reg_ops.failed`)。
+  キー作成は新規作成のみ (既存キーのオープンは含まない)。値の読み取りは記録しない
+- キーを削除すると、その直前にキーにあった値を 1 つずつ delete_value 行 (`with_key_delete` = 1、`old_*` に値) として残し、
+  続けて delete_key 行を書く。1 キーあたり 1024 個・合計 4MB まで (超えたら `flags & 256`)
+- 例 (ある値の変更履歴を前後の値つきで):
+  `SELECT time_utc, op, process, old_value, value FROM reg_ops WHERE key LIKE '%\Run' AND value_name = 'X' ORDER BY id;`
 - 保持期間 (既定 7 日)、バッチ書き込み、チェックポイントスレッド、領域の返却は fileops.db と同じ。
   加えて、キューに溜めるデータは合計 64MB まで (大きい値が続いた時のメモリ上限)
+
+### 改ざん検出 (ハッシュチェーン)
+
+- `process_events` / `file_events` / `reg_events` の各行に `chain_hash = SHA-256(前の行の chain_hash || 行の内容)` を持たせる。
+  行の内容は id ではなく解決済みの値 (パス文字列、プロセスの pid・開始時刻・イメージパスなど) なので、
+  `paths` / `keys` / `processes` 側を書き換えても検出できる
+- `proclog-svc --verify` で 3 つの DB を検証する。値の書き換え・途中の行の削除・参照先の書き換えは `BROKEN` (終了コード 1)
+- 保持期間で消すときは id の小さい順に消し、最後に消した行のハッシュを `chain_state` に残してそこから検証する
+- 末尾の行をまとめて消されるとチェーンだけでは分からないので、各チェーンの先頭 (最新の id とハッシュ) を
+  1 時間ごとと停止時にログ (`chain head id=... hash=...`) に出す。`--verify` の `head` と照合する
+- 導入前からある行 (移行した DB の既存行) は検証の対象外 (`after id N` の N より前)
+- DB を書き換えられる管理者がハッシュを計算し直せば通ってしまう (鍵を使わない)。ログを別の場所に送るなどで補う
 
 ### ドライバの仕様メモ
 
@@ -208,8 +243,16 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
   値の書き込み・値削除・キー削除は pre でレコードを組み立てて CallContext に置き、post で成功したものだけ積む
 - 値の名前・データは呼び出し元 (ユーザーモード可) のメモリなので `MmCopyMemory` でコピーする。
   コピー先は非ページプール必須 (ページプールにしたら IRQL_NOT_LESS_OR_EQUAL で落ちた)。データは 1MB で切り詰め、元のサイズを残す
-- レジストリのリングは可変長レコード (ヘッダ 48 バイト + キー + 値の名前 + データ, 8 バイト境界) で 8MB (ページプール)。
+- レジストリのリングは可変長レコード (ヘッダ 64 バイト + キー + 値の名前 + データ + 前の値, 8 バイト境界) で 8MB (ページプール)。
   出力バッファが大きいので IOCTL は METHOD_OUT_DIRECT
+- ファイル ID は post-create で `FltQueryInformationFile(FileIdInformation)`。属性/時刻・サイズ・ハードリンクは SetInformation
+  (Basic / EndOfFile / Link・LinkEx)、ACL は IRP_MJ_SET_SECURITY。メモリマップは IRP_MJ_ACQUIRE_FOR_SECTION_SYNCHRONIZATION で
+  書き込み可能なページ保護 (PAGE_READWRITE 等) のセクション作成を見て、そのハンドルの write 行に印を付ける
+- 前の値は pre で `ObOpenObjectByPointer` (カーネルハンドル, KEY_QUERY_VALUE) → `ZwQueryValueKey` / `ZwEnumerateValueKey` で読む。
+  16MB を超える値は読まない
+- `bool::then_some(x)` は条件が偽でも `x` を作ってから捨てる。Drop で解放する型 (プール・ハンドル) に使うと、
+  空のまま作られた値が解放されて落ちる (値削除の post で 0x135 REGISTRY_FILTER_DRIVER_EXCEPTION になった)。
+  そういう型には `then(|| ...)` を使い、Drop でも NULL を確かめる
 
 ### テスト結果 (フェーズ 7, Win10 22H2 VM)
 
@@ -258,6 +301,18 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
   ファイルは 159MB → 53MB に縮んだ (修正前は `incremental_vacuum` が 1 ページ分しか動いておらず縮まなかった)
 - proclog.db との結合: ドライバの起動通知で知ったプロセス 373 件すべてが `process_events` の起動行と一致
 - 停止時は溜まった分を書き終えるまで待つ (上記負荷の直後で 21 秒)
+
+### テスト結果 (補強, Win10 22H2 VM)
+
+- 名前変更 → 別フォルダへの移動 → ハードリンク → attrib +r/-r → 更新日時の変更 → 切り詰め → icacls が、
+  すべて同じ `file_ref` (同じファイル ID) で記録された。メモリマップだけで書いたファイルは write 行に `mapped_write`、
+  読み取り専用のマップは記録されない。削除の取り消しは delete と undelete の 2 行。拒否された書き込みは
+  `\Device\HarddiskVolume2\...` のパスと status 0xC0000022 で残った
+- レジストリ: 上書きで前の値 (DWORD 1 → 2)、値削除で消えた値 ("before")、`RegRenameKey` で Old → New、
+  キー削除で中の 2 つの値 (with key)、SetValue を拒否したキーへの `reg add` が 0xC0000022 で記録された
+- v3 の fileops.db、v1 の registry.db は起動時に移行され、既存の行は残った
+- `--verify`: 3 つとも OK。reg_events の値の書き換え、fileops の `paths` (参照先) の書き換え、
+  reg_events の途中 1 行の削除がそれぞれ BROKEN として該当 id で報告され、元に戻すと OK に戻った
 
 ### トラブルシュート
 

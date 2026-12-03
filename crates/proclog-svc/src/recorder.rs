@@ -8,8 +8,10 @@ use std::{
 };
 
 use proclog_common::{
-    EventKind, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_DIRECTORY, FileEvent, FileOp, ProcessEvent,
-    REG_FLAG_DATA_TRUNCATED, REG_FLAG_UNREADABLE, RegOp, TOKEN_ELEVATED,
+    EventKind, FILE_FLAG_DELETE_CLEARED, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_DIRECTORY,
+    FILE_FLAG_HAS_FILE_ID, FILE_FLAG_MAPPED_WRITE, FileEvent, FileOp, ProcessEvent,
+    REG_FLAG_DATA_TRUNCATED, REG_FLAG_HAS_OLD, REG_FLAG_UNREADABLE, REG_FLAG_WITH_KEY, RegOp,
+    TOKEN_ELEVATED,
 };
 
 use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
@@ -164,11 +166,15 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
     }
     if opts.reads_files() {
         log!(
-            "file events: create={} write={} delete={} rename={} printed={} driver dropped={} (total {})",
+            "file events: create={} write={} delete={} rename={} basic={} size={} link={} security={} printed={} driver dropped={} (total {})",
             file_stats.by_op[1],
             file_stats.by_op[2],
             file_stats.by_op[3],
             file_stats.by_op[4],
+            file_stats.by_op[5],
+            file_stats.by_op[6],
+            file_stats.by_op[7],
+            file_stats.by_op[8],
             file_stats.printed,
             file_stats.dropped - file_stats.dropped_at_start.unwrap_or(0),
             file_stats.dropped
@@ -177,11 +183,12 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
 
     if opts.reads_registry() {
         log!(
-            "registry events: create-key={} set-value={} delete-key={} delete-value={} printed={} driver dropped={} (total {})",
+            "registry events: create-key={} set-value={} delete-key={} delete-value={} rename-key={} printed={} driver dropped={} (total {})",
             reg_stats.by_op[1],
             reg_stats.by_op[2],
             reg_stats.by_op[3],
             reg_stats.by_op[4],
+            reg_stats.by_op[5],
             reg_stats.printed,
             reg_stats.dropped - reg_stats.dropped_at_start.unwrap_or(0),
             reg_stats.dropped
@@ -276,7 +283,7 @@ fn open(
 #[derive(Default)]
 struct FileStats {
     /// FileOp の値ごとの件数
-    by_op: [u64; 5],
+    by_op: [u64; 9],
     printed: u64,
     /// ドライバの累計ドロップ数 (最初に読んだ値。前回セッション以前の分も含む)
     dropped_at_start: Option<u64>,
@@ -366,13 +373,45 @@ fn print_file_event(
             format!("CREATE  {result} access=0x{:08X}{doc}", ev.desired_access)
         }
         x if x == FileOp::Write as u32 => {
-            format!("WRITE   {} times, {} bytes", ev.write_count, ev.write_bytes)
+            let mapped = ev.flags & FILE_FLAG_MAPPED_WRITE != 0;
+            if ev.write_count == 0 && mapped {
+                "WRITE   via memory map".to_owned()
+            } else {
+                let m = if mapped { " +memory map" } else { "" };
+                format!("WRITE   {} times, {} bytes{m}", ev.write_count, ev.write_bytes)
+            }
         }
-        x if x == FileOp::Delete as u32 => "DELETE ".into(),
+        x if x == FileOp::Delete as u32 => {
+            if ev.flags & FILE_FLAG_DELETE_CLEARED != 0 { "UNDELETE".into() } else { "DELETE ".into() }
+        }
         x if x == FileOp::Rename as u32 => format!("RENAME  -> {new_path}"),
+        x if x == FileOp::HardLink as u32 => format!("LINK    -> {new_path}"),
+        x if x == FileOp::SetSize as u32 => format!("SETSIZE {} bytes", ev.info),
+        x if x == FileOp::SetSecurity as u32 => format!("SETSEC  info=0x{:X}", ev.info),
+        x if x == FileOp::SetBasic as u32 => {
+            let t = |v: i64| match v {
+                0 => "-".to_owned(),
+                -1 => "freeze".to_owned(),
+                v => device::format_filetime(v),
+            };
+            format!(
+                "SETBASIC attr=0x{:X} created={} accessed={} written={} changed={}",
+                ev.info,
+                t(ev.times[0]),
+                t(ev.times[1]),
+                t(ev.times[2]),
+                t(ev.times[3])
+            )
+        }
         other => format!("op={other}"),
     };
-    writeln!(out, "{time} pid={:<6} {detail} {path}{dir}", ev.pid)
+    let status = if ev.status < 0 { format!(" [status 0x{:08X}]", ev.status as u32) } else { String::new() };
+    let id = if ev.flags & FILE_FLAG_HAS_FILE_ID != 0 {
+        format!(" id={:016X}:{}", ev.volume_serial, ev.file_id.iter().rev().map(|b| format!("{b:02X}")).collect::<String>())
+    } else {
+        String::new()
+    };
+    writeln!(out, "{time} pid={:<6} {detail} {path}{dir}{status}{id}", ev.pid)
 }
 
 fn print_event(ev: &ProcessEvent) {
@@ -410,7 +449,7 @@ fn print_event(ev: &ProcessEvent) {
 #[derive(Default)]
 struct RegStats {
     /// RegOp の値ごとの件数
-    by_op: [u64; 5],
+    by_op: [u64; 6],
     printed: u64,
     dropped_at_start: Option<u64>,
     dropped: u64,
@@ -489,10 +528,24 @@ fn print_reg_event(
     let time = device::format_filetime(h.timestamp);
     let name = if name.is_empty() { "(default)" } else { name };
     let unreadable = if h.flags & REG_FLAG_UNREADABLE != 0 { " (unreadable)" } else { "" };
+    let old = if h.flags & REG_FLAG_HAS_OLD != 0 {
+        format!(
+            " (was {} {})",
+            regval::type_name(h.old_value_type),
+            regval::format_value(h.old_value_type, rec.old_data, 32)
+        )
+    } else {
+        String::new()
+    };
+    let status = if h.status < 0 { format!(" [status 0x{:08X}]", h.status as u32) } else { String::new() };
     let detail = match h.op {
         x if x == RegOp::CreateKey as u32 => format!("CREATEKEY {key}"),
         x if x == RegOp::DeleteKey as u32 => format!("DELETEKEY {key}"),
-        x if x == RegOp::DeleteValue as u32 => format!("DELVALUE  {key} : {name}{unreadable}"),
+        x if x == RegOp::DeleteValue as u32 => {
+            let with_key = if h.flags & REG_FLAG_WITH_KEY != 0 { " (with key)" } else { "" };
+            format!("DELVALUE  {key} : {name}{old}{with_key}{unreadable}")
+        }
+        x if x == RegOp::RenameKey as u32 => format!("RENAMEKEY {key} -> {name}{unreadable}"),
         x if x == RegOp::SetValue as u32 => {
             let trunc = if h.flags & REG_FLAG_DATA_TRUNCATED != 0 {
                 format!(" (truncated, original {} bytes)", h.data_original_len)
@@ -500,7 +553,7 @@ fn print_reg_event(
                 String::new()
             };
             format!(
-                "SETVALUE  {key} : {name} = {} {} [{} bytes]{trunc}{unreadable}",
+                "SETVALUE  {key} : {name} = {} {} [{} bytes]{trunc}{old}{unreadable}",
                 regval::type_name(h.value_type),
                 regval::format_value(h.value_type, rec.data, 32),
                 rec.data.len()
@@ -508,5 +561,5 @@ fn print_reg_event(
         }
         other => format!("op={other} {key}"),
     };
-    writeln!(out, "{time} pid={:<6} {detail}", h.pid)
+    writeln!(out, "{time} pid={:<6} {detail}{status}", h.pid)
 }

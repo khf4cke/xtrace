@@ -9,8 +9,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use proclog_common::{EventKind, FileEvent, ProcessEvent};
-use rusqlite::{Connection, params};
+use proclog_common::{EventKind, FILE_FLAG_HAS_FILE_ID, FileEvent, ProcessEvent};
+use rusqlite::{Connection, params, types::Value};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, FILETIME},
     Storage::FileSystem::{GetLogicalDrives, QueryDosDeviceW},
@@ -35,8 +35,20 @@ const EXITED_GRACE: i64 = 60 * 10_000_000;
 pub(crate) const FILETIME_DAY: i64 = 86_400 * 10_000_000;
 
 /// 1: 初版 (F5) / 2: パスを paths に分離、time_utc 列をビューへ / 3: パスを NT 形式のまま保存、volumes を追加
-/// (v1, v2 は検証環境でしか使っていないので作り直す)
-pub const SCHEMA_VERSION: i64 = 3;
+/// / 4: ファイル ID (files)、属性・サイズ・リンク・セキュリティの変更、chain_hash を追加
+/// (v1, v2 は検証環境でしか使っていないので作り直す。v3 は列を足す)
+pub const SCHEMA_VERSION: i64 = 4;
+
+/// v3 → v4 で file_events に足す列
+const V4_COLUMNS: &[&str] = &[
+    "file_ref INTEGER REFERENCES files(id)",
+    "info INTEGER",
+    "set_created INTEGER",
+    "set_accessed INTEGER",
+    "set_written INTEGER",
+    "set_changed INTEGER",
+    "chain_hash BLOB",
+];
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
@@ -71,6 +83,14 @@ CREATE TABLE IF NOT EXISTS paths (
     path  TEXT NOT NULL UNIQUE      -- NT パス (\Device\HarddiskVolume2\... / \Device\Mup\srv\share\...)
 );
 
+-- ファイル ID (ボリュームシリアル + 128 ビット ID)。名前変更・移動をまたいで同じファイルを追うのに使う
+CREATE TABLE IF NOT EXISTS files (
+    id             INTEGER PRIMARY KEY,
+    volume_serial  INTEGER NOT NULL,
+    file_id        BLOB    NOT NULL,   -- 16 バイト (FILE_ID_128)
+    UNIQUE (volume_serial, file_id)
+);
+
 -- ボリュームのデバイス名とドライブ文字の対応 (起動時と 1 時間ごとに記録)。file_ops.dos_path に使う
 CREATE TABLE IF NOT EXISTS volumes (
     device      TEXT PRIMARY KEY,   -- \Device\HarddiskVolume2
@@ -82,22 +102,32 @@ CREATE TABLE IF NOT EXISTS file_events (
     id              INTEGER PRIMARY KEY,
     session_id      INTEGER NOT NULL REFERENCES sessions(id),
     timestamp       INTEGER NOT NULL,   -- FILETIME (UTC, 100ns)。文字列は file_ops ビューの time_utc
-    op              INTEGER NOT NULL,   -- 1 create / 2 write / 3 delete / 4 rename
+    op              INTEGER NOT NULL,   -- 1 create / 2 write / 3 delete / 4 rename / 5 set_basic / 6 set_size / 7 hardlink / 8 set_security
     process_id      INTEGER NOT NULL REFERENCES processes(id),
     path_id         INTEGER NOT NULL REFERENCES paths(id),
-    new_path_id     INTEGER REFERENCES paths(id), -- rename の変更後
+    new_path_id     INTEGER REFERENCES paths(id), -- rename の変更後 / hardlink で作ったリンク
     status          INTEGER NOT NULL,
-    flags           INTEGER NOT NULL,   -- bit0 dir / bit1,2 切り詰め / bit3 delete-on-close
+    flags           INTEGER NOT NULL,   -- bit0 dir / bit1,2 切り詰め / bit3 delete-on-close / bit4 マップ書き込み
+                                        -- bit5 削除の取り消し / bit6 file_id あり / bit7 名前は呼び出し元のまま
     desired_access  INTEGER,            -- create のみ
     create_options  INTEGER,            -- create のみ (上位 8 ビットが disposition)
     create_result   INTEGER,            -- create のみ (0 置換 / 1 オープン / 2 作成 / 3 上書き)
     write_count     INTEGER,            -- write のみ
-    write_bytes     INTEGER             -- write のみ
+    write_bytes     INTEGER,            -- write のみ
+    -- v4
+    file_ref        INTEGER REFERENCES files(id),
+    info            INTEGER,            -- set_basic: 属性 / set_size: 新しいサイズ / set_security: SECURITY_INFORMATION
+    set_created     INTEGER,            -- set_basic: 設定した作成時刻 (FILETIME, 0 = 変更なし, -1 = 自動更新停止)
+    set_accessed    INTEGER,            -- set_basic: 最終アクセス時刻
+    set_written     INTEGER,            -- set_basic: 最終書き込み時刻
+    set_changed     INTEGER,            -- set_basic: 変更時刻
+    chain_hash      BLOB                -- 改ざん検出用 (chain.rs)
 );
 CREATE INDEX IF NOT EXISTS idx_fe_time ON file_events(timestamp);
 CREATE INDEX IF NOT EXISTS idx_fe_path ON file_events(path_id);
 CREATE INDEX IF NOT EXISTS idx_fe_new_path ON file_events(new_path_id) WHERE new_path_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_fe_proc ON file_events(process_id);
+CREATE INDEX IF NOT EXISTS idx_fe_file ON file_events(file_ref) WHERE file_ref IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS drop_stats (
     id             INTEGER PRIMARY KEY,
@@ -114,8 +144,11 @@ SELECT
     f.id, f.timestamp,
     strftime('%Y-%m-%d %H:%M:%f', (f.timestamp - 116444736000000000) / 10000000.0, 'unixepoch')
         || 'Z' AS time_utc,
-    CASE f.op WHEN 1 THEN 'create' WHEN 2 THEN 'write' WHEN 3 THEN 'delete'
-              WHEN 4 THEN 'rename' ELSE f.op END AS op,
+    CASE f.op WHEN 1 THEN 'create' WHEN 2 THEN 'write'
+              WHEN 3 THEN CASE WHEN f.flags & 32 THEN 'undelete' ELSE 'delete' END
+              WHEN 4 THEN 'rename' WHEN 5 THEN 'set_basic' WHEN 6 THEN 'set_size'
+              WHEN 7 THEN 'hardlink' WHEN 8 THEN 'set_security' ELSE f.op END AS op,
+    f.status,
     p.pid, p.image_path AS process, p.start_utc AS process_start, f.process_id,
     a.path, b.path AS new_path,
     (SELECT v.dos || substr(a.path, length(v.device) + 1) FROM volumes v
@@ -124,17 +157,21 @@ SELECT
     (SELECT v.dos || substr(b.path, length(v.device) + 1) FROM volumes v
       WHERE substr(b.path, 1, length(v.device) + 1) = v.device || '\'
       ORDER BY length(v.device) DESC LIMIT 1) AS dos_new_path,
-    CASE WHEN f.op = 1 THEN
+    CASE WHEN f.op = 1 AND f.status >= 0 THEN
         CASE f.create_result WHEN 0 THEN 'superseded' WHEN 1 THEN 'opened'
                              WHEN 2 THEN 'created' WHEN 3 THEN 'overwritten' END
     END AS create_result,
     f.desired_access, f.write_count, f.write_bytes,
     (f.flags & 1) != 0 AS is_dir,
-    (f.flags & 8) != 0 AS delete_on_close
+    (f.flags & 8) != 0 AS delete_on_close,
+    (f.flags & 16) != 0 AS mapped_write,
+    f.info, f.set_created, f.set_accessed, f.set_written, f.set_changed,
+    f.file_ref, printf('%016X', fl.volume_serial) || ':' || hex(fl.file_id) AS file_key
 FROM file_events f
 JOIN processes p ON p.id = f.process_id
 JOIN paths a ON a.id = f.path_id
-LEFT JOIN paths b ON b.id = f.new_path_id;
+LEFT JOIN paths b ON b.id = f.new_path_id
+LEFT JOIN files fl ON fl.id = f.file_ref;
 "#;
 
 /// DB に書く 1 ファイルイベント (パスは受信スレッドで文字列にしておく)
@@ -151,6 +188,10 @@ struct FileRecord {
     write_bytes: u64,
     path: String,
     new_path: Option<String>,
+    /// (ボリュームシリアル, ファイル ID)
+    file_id: Option<(u64, [u8; 16])>,
+    info: u64,
+    times: [i64; 4],
 }
 
 impl From<&FileEvent> for FileRecord {
@@ -168,6 +209,9 @@ impl From<&FileEvent> for FileRecord {
             write_bytes: ev.write_bytes,
             path: String::from_utf16_lossy(ev.path()),
             new_path: (ev.new_path_len > 0).then(|| String::from_utf16_lossy(ev.new_path())),
+            file_id: (ev.flags & FILE_FLAG_HAS_FILE_ID != 0).then_some((ev.volume_serial, ev.file_id)),
+            info: ev.info,
+            times: ev.times,
         }
     }
 }
@@ -311,7 +355,7 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
             "fileops schema v{version} is newer than this app (v{SCHEMA_VERSION})"
         )));
     }
-    let old = (1..SCHEMA_VERSION).contains(&version);
+    let old = (1..3).contains(&version);
     let reset = if old {
         crate::log!("fileops: schema v{version} is replaced by v{SCHEMA_VERSION} (old file events are discarded)");
         "DROP VIEW IF EXISTS file_ops; DROP TABLE IF EXISTS file_events; DROP TABLE IF EXISTS paths;
@@ -319,9 +363,20 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     } else {
         ""
     };
+    // v3: 列を足す (SCHEMA の新しいインデックスより先に)
+    let add_columns: String = if version == 3 {
+        crate::log!("fileops: schema v3 is upgraded to v{SCHEMA_VERSION}");
+        V4_COLUMNS
+            .iter()
+            .map(|c| format!("ALTER TABLE file_events ADD COLUMN {c};"))
+            .collect()
+    } else {
+        String::new()
+    };
     conn.execute_batch(&format!(
-        "BEGIN; {reset} {SCHEMA} {VIEWS} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+        "BEGIN; {reset} {add_columns} {SCHEMA} {VIEWS} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
     ))?;
+    crate::chain::load(&conn, "file_events")?;
     if old {
         conn.execute_batch("VACUUM")?;
     }
@@ -514,6 +569,7 @@ fn writer_loop(
 ) -> rusqlite::Result<FileDbStats> {
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
     let mut stats = FileDbStats { session_id, ..Default::default() };
+    let mut chain_prev = crate::chain::load(&conn, "file_events")?;
     let mut procs = ProcTable::default();
     let mut paths = PathStore::default();
     let mut batch: Vec<Msg> = Vec::with_capacity(BATCH_MAX);
@@ -535,6 +591,7 @@ fn writer_loop(
                 }
                 Err(e) => crate::log!("fileops: retention failed: {e}"),
             }
+            crate::chain::log_head(&conn, "file_events", "fileops", &chain_prev);
             next_retention = Instant::now() + RETENTION_CHECK;
         }
 
@@ -558,7 +615,7 @@ fn writer_loop(
         let due = deadline.is_some_and(|d| Instant::now() >= d);
         if !batch.is_empty() && (batch.len() >= BATCH_MAX || due || closed) {
             let t = Instant::now();
-            let r = flush(&mut conn, session_id, &mut procs, &mut paths, &batch);
+            let r = flush(&mut conn, session_id, &mut procs, &mut paths, &batch, &mut chain_prev);
             let ms = t.elapsed().as_millis() as u64;
             stats.flush_ms += ms;
             stats.max_flush_ms = stats.max_flush_ms.max(ms);
@@ -578,6 +635,7 @@ fn writer_loop(
         }
     }
 
+    crate::chain::log_head(&conn, "file_events", "fileops", &chain_prev);
     let now = filetime_now();
     conn.execute(
         "UPDATE sessions SET ended_at = ?1, ended_at_utc = ?2, events_received = ?3,
@@ -593,25 +651,34 @@ fn flush(
     procs: &mut ProcTable,
     paths: &mut PathStore,
     batch: &[Msg],
+    chain: &mut crate::chain::Hash,
 ) -> rusqlite::Result<u64> {
     let tx = conn.transaction()?;
     let mut inserted = 0;
+    let mut prev = *chain;
     {
         let mut insert = tx.prepare_cached(
             "INSERT INTO file_events
-               (session_id, timestamp, op, process_id, path_id, new_path_id, status, flags,
-                desired_access, create_options, create_result, write_count, write_bytes)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+               (timestamp, op, status, flags, desired_access, create_options, create_result,
+                write_count, write_bytes, info, set_created, set_accessed, set_written, set_changed,
+                session_id, process_id, path_id, new_path_id, file_ref, chain_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                     ?15, ?16, ?17, ?18, ?19, ?20)",
         )?;
         let mut path_stmt = tx.prepare_cached(
             "INSERT INTO paths (path) VALUES (?1)
              ON CONFLICT (path) DO UPDATE SET path = excluded.path RETURNING id",
         )?;
+        let mut file_stmt = tx.prepare_cached(
+            "INSERT INTO files (volume_serial, file_id) VALUES (?1, ?2)
+             ON CONFLICT (volume_serial, file_id) DO UPDATE SET file_id = excluded.file_id RETURNING id",
+        )?;
+        // 既にある行なら DB 側のイメージパスを返す (チェーンには DB に入っている値を使うため)
         let mut upsert_proc = tx.prepare_cached(
             "INSERT INTO processes (pid, start_time, start_utc, image_path, source, last_seen)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT (pid, start_time) DO UPDATE SET last_seen = max(last_seen, excluded.last_seen)
-             RETURNING id",
+             RETURNING id, image_path",
         )?;
         let mut touch_proc =
             tx.prepare_cached("UPDATE processes SET last_seen = max(last_seen, ?1) WHERE id = ?2")?;
@@ -637,7 +704,7 @@ fn flush(
                             id
                         }
                         None => {
-                            let id: i64 = upsert_proc.query_row(
+                            let (id, image): (i64, Option<String>) = upsert_proc.query_row(
                                 params![
                                     r.pid,
                                     p.start,
@@ -646,33 +713,38 @@ fn flush(
                                     p.source,
                                     r.timestamp
                                 ],
-                                |row| row.get(0),
+                                |row| Ok((row.get(0)?, row.get(1)?)),
                             )?;
                             p.row = Some(id);
+                            p.image = image;
                             id
                         }
                     };
+                    let process = (r.pid, p.start, p.image.clone());
                     let path_id = paths.id(&mut path_stmt, &r.path)?;
                     let new_path_id = match &r.new_path {
                         Some(p) => Some(paths.id(&mut path_stmt, p)?),
                         None => None,
                     };
-                    let is = |op: u32| r.op == op;
-                    insert.execute(params![
-                        session_id,
-                        r.timestamp,
-                        r.op,
-                        row,
-                        path_id,
-                        new_path_id,
-                        r.status,
-                        r.flags,
-                        is(1).then_some(r.desired_access),
-                        is(1).then_some(r.create_options),
-                        is(1).then_some(r.create_result),
-                        is(2).then_some(r.write_count),
-                        is(2).then_some(r.write_bytes as i64),
-                    ])?;
+                    let file_ref = match &r.file_id {
+                        Some((serial, id)) => Some(
+                            file_stmt.query_row(params![*serial as i64, &id[..]], |row| row.get::<_, i64>(0))?,
+                        ),
+                        None => None,
+                    };
+                    let mut values = canonical(r, &process);
+                    let hash = crate::chain::link(&prev, &values);
+                    values.truncate(CANONICAL_OWN);
+                    values.extend([
+                        Value::Integer(session_id),
+                        Value::Integer(row),
+                        Value::Integer(path_id),
+                        new_path_id.map_or(Value::Null, Value::Integer),
+                        file_ref.map_or(Value::Null, Value::Integer),
+                        Value::Blob(hash.to_vec()),
+                    ]);
+                    insert.execute(rusqlite::params_from_iter(values))?;
+                    prev = hash;
                     inserted += 1;
                 }
             }
@@ -682,8 +754,57 @@ fn flush(
         }
     }
     tx.commit()?;
+    *chain = prev;
     Ok(inserted)
 }
+
+/// canonical のうち file_events 自身の列の数 (残りは参照先を解決した値)
+const CANONICAL_OWN: usize = 14;
+
+/// ハッシュチェーンに入れる値の並び。`VERIFY_SELECT` の 3 列目以降と同じ順・同じ型にすること。
+/// 先頭 `CANONICAL_OWN` 個はそのまま file_events の列として INSERT する。
+fn canonical(r: &FileRecord, process: &(u32, i64, Option<String>)) -> Vec<Value> {
+    let int = |v: i64| Value::Integer(v);
+    let when = |cond: bool, v: i64| if cond { Value::Integer(v) } else { Value::Null };
+    let is = |op: u32| r.op == op;
+    let basic = is(5);
+    vec![
+        int(r.timestamp),
+        int(r.op as i64),
+        int(r.status as i64),
+        int(r.flags as i64),
+        when(is(1), r.desired_access as i64),
+        when(is(1), r.create_options as i64),
+        when(is(1), r.create_result as i64),
+        when(is(2), r.write_count as i64),
+        when(is(2), r.write_bytes as i64),
+        when(is(5) || is(6) || is(8), r.info as i64),
+        when(basic, r.times[0]),
+        when(basic, r.times[1]),
+        when(basic, r.times[2]),
+        when(basic, r.times[3]),
+        // ここから参照先 (processes, paths, files) を解決した値
+        int(process.0 as i64),
+        int(process.1),
+        process.2.clone().map_or(Value::Null, Value::Text),
+        Value::Text(r.path.clone()),
+        r.new_path.clone().map_or(Value::Null, Value::Text),
+        r.file_id.map_or(Value::Null, |(s, _)| Value::Integer(s as i64)),
+        r.file_id.map_or(Value::Null, |(_, id)| Value::Blob(id.to_vec())),
+    ]
+}
+
+/// 検証用: `SELECT id, chain_hash, <canonical と同じ列>` (chain::verify に渡す)
+pub const VERIFY_SELECT: &str = "SELECT f.id, f.chain_hash,
+    f.timestamp, f.op, f.status, f.flags, f.desired_access, f.create_options, f.create_result,
+    f.write_count, f.write_bytes, f.info, f.set_created, f.set_accessed, f.set_written, f.set_changed,
+    p.pid, p.start_time, p.image_path, a.path, b.path, fl.volume_serial, fl.file_id
+    FROM file_events f
+    JOIN processes p ON p.id = f.process_id
+    JOIN paths a ON a.id = f.path_id
+    LEFT JOIN paths b ON b.id = f.new_path_id
+    LEFT JOIN files fl ON fl.id = f.file_ref
+    WHERE f.id > ?1 ORDER BY f.id";
 
 /// WAL の内容を DB 本体へ書き戻す (PASSIVE なので書き込みスレッドを止めない)。
 /// `stop` が閉じられたら終了し、(合計 ms, 最大 ms) を返す。
@@ -707,18 +828,7 @@ fn apply_retention(conn: &Connection, days: u32) -> rusqlite::Result<u64> {
         return Ok(0);
     }
     let cutoff = filetime_now() - days as i64 * FILETIME_DAY;
-    let mut total = 0u64;
-    loop {
-        let n = conn.execute(
-            "DELETE FROM file_events WHERE id IN
-               (SELECT id FROM file_events WHERE timestamp < ?1 ORDER BY timestamp LIMIT ?2)",
-            params![cutoff, DELETE_CHUNK],
-        )?;
-        total += n as u64;
-        if (n as i64) < DELETE_CHUNK {
-            break;
-        }
-    }
+    let total = crate::chain::delete_expired_prefix(conn, "file_events", cutoff, DELETE_CHUNK)?;
     conn.execute(
         "DELETE FROM processes WHERE last_seen < ?1
            AND NOT EXISTS (SELECT 1 FROM file_events f WHERE f.process_id = processes.id)",
@@ -728,6 +838,10 @@ fn apply_retention(conn: &Connection, days: u32) -> rusqlite::Result<u64> {
         conn.execute(
             "DELETE FROM paths WHERE NOT EXISTS (SELECT 1 FROM file_events f WHERE f.path_id = paths.id)
                AND NOT EXISTS (SELECT 1 FROM file_events f WHERE f.new_path_id = paths.id)",
+            [],
+        )?;
+        conn.execute(
+            "DELETE FROM files WHERE NOT EXISTS (SELECT 1 FROM file_events f WHERE f.file_ref = files.id)",
             [],
         )?;
     }
@@ -758,47 +872,70 @@ pub fn show_recent(path: &Path, n: u32) -> rusqlite::Result<()> {
     )?;
     println!("{}: file_events={events} processes={procs}", path.display());
     let mut stmt = conn.prepare(
-        "SELECT time_utc, op, pid, process, path, new_path, create_result || CASE WHEN delete_on_close THEN ' delete-on-close' ELSE '' END, write_count, write_bytes
+        "SELECT time_utc, op, pid, process, path, new_path,
+                create_result || CASE WHEN delete_on_close THEN ' delete-on-close' ELSE '' END,
+                write_count, write_bytes, mapped_write, info, status, file_ref
          FROM file_ops ORDER BY id DESC LIMIT ?1",
     )?;
-    type Row = (
-        String,
-        String,
-        i64,
-        Option<String>,
-        String,
-        Option<String>,
-        Option<String>,
-        Option<i64>,
-        Option<i64>,
-    );
+    struct Row {
+        time: String,
+        op: String,
+        pid: i64,
+        process: Option<String>,
+        path: String,
+        new_path: Option<String>,
+        result: Option<String>,
+        count: Option<i64>,
+        bytes: Option<i64>,
+        mapped: bool,
+        info: Option<i64>,
+        status: i32,
+        file_ref: Option<i64>,
+    }
     let rows = stmt.query_map([n], |r| {
-        Ok((
-            r.get(0)?,
-            r.get(1)?,
-            r.get(2)?,
-            r.get(3)?,
-            r.get(4)?,
-            r.get(5)?,
-            r.get(6)?,
-            r.get(7)?,
-            r.get(8)?,
-        ))
+        Ok(Row {
+            time: r.get(0)?,
+            op: r.get(1)?,
+            pid: r.get(2)?,
+            process: r.get(3)?,
+            path: r.get(4)?,
+            new_path: r.get(5)?,
+            result: r.get(6)?,
+            count: r.get(7)?,
+            bytes: r.get(8)?,
+            mapped: r.get(9)?,
+            info: r.get(10)?,
+            status: r.get(11)?,
+            file_ref: r.get(12)?,
+        })
     })?;
     let mut list: Vec<Row> = rows.collect::<Result<_, _>>()?;
     list.reverse();
-    for (time, op, pid, process, path, new_path, result, count, bytes) in list {
-        let exe = process
-            .as_deref()
-            .and_then(|p| p.rsplit('\\').next())
-            .unwrap_or("?");
-        let detail = match op.as_str() {
-            "create" => result.unwrap_or_default(),
-            "write" => format!("{}x {}B", count.unwrap_or(0), bytes.unwrap_or(0)),
-            "rename" => format!("-> {}", new_path.unwrap_or_default()),
+    for r in list {
+        let exe = r.process.as_deref().and_then(|p| p.rsplit('\\').next()).unwrap_or("?");
+        let mut detail = match r.op.as_str() {
+            "create" => r.result.unwrap_or_default(),
+            // マップだけで書いた場合は WriteFile の回数が 0 なので回数を出さない
+            "write" if r.count.unwrap_or(0) == 0 && r.mapped => "via memory map".to_owned(),
+            "write" => format!(
+                "{}x {}B{}",
+                r.count.unwrap_or(0),
+                r.bytes.unwrap_or(0),
+                if r.mapped { " +memory map" } else { "" }
+            ),
+            "rename" | "hardlink" => format!("-> {}", r.new_path.unwrap_or_default()),
+            "set_basic" => format!("attrs=0x{:X}", r.info.unwrap_or(0)),
+            "set_size" => format!("size={}", r.info.unwrap_or(0)),
+            "set_security" => format!("secinfo=0x{:X}", r.info.unwrap_or(0)),
             _ => String::new(),
         };
-        println!("{time} {op:<6} pid={pid:<6} {exe:<20} {path} {detail}");
+        if r.status < 0 {
+            detail += &format!(" [status 0x{:08X}]", r.status as u32);
+        }
+        if let Some(f) = r.file_ref {
+            detail += &format!(" file#{f}");
+        }
+        println!("{} {:<12} pid={:<6} {exe:<20} {} {detail}", r.time, r.op, r.pid, r.path);
     }
     Ok(())
 }
@@ -859,9 +996,12 @@ mod tests {
                     r"\Device\HarddiskVolume2\Windows\WinSxS\Manifests\amd64_microsoft-windows-component-{file:06}_31bf3856ad364e35_10.0.19041.1_none_{file:016x}.manifest"
                 ),
                 new_path: None,
+                file_id: None,
+                info: 0,
+                times: [0; 4],
             }));
             if batch.len() == BATCH_MAX {
-                flush(&mut conn, 1, &mut procs, &mut paths, &batch).unwrap();
+                flush(&mut conn, 1, &mut procs, &mut paths, &batch, &mut [0; 32]).unwrap();
                 batch.clear();
             }
         }
@@ -906,6 +1046,9 @@ mod tests {
                 write_bytes: 5,
                 path: path.into(),
                 new_path: None,
+                file_id: Some((0x1234, [7; 16])),
+                info: 0,
+                times: [0; 4],
             })
         };
         let batch = vec![
@@ -913,7 +1056,12 @@ mod tests {
             rec(1, 7, 110, r"\Device\Nowhere\a.txt"),
             rec(2, 7, 120, r"\Device\Mup\srv\share\b.txt"),
         ];
-        assert_eq!(flush(&mut conn, 1, &mut procs, &mut paths, &batch).unwrap(), 2);
+        let mut chain = crate::chain::load(&conn, "file_events").unwrap();
+        assert_eq!(flush(&mut conn, 1, &mut procs, &mut paths, &batch, &mut chain).unwrap(), 2);
+        let v = crate::chain::verify(&conn, "file_events", VERIFY_SELECT).unwrap();
+        assert_eq!((v.checked, v.broken.is_none(), v.head), (2, true, chain));
+        let file_key: i64 = conn.query_row("SELECT count(DISTINCT file_ref) FROM file_events", [], |r| r.get(0)).unwrap();
+        assert_eq!(file_key, 1);
         let (n, img, last): (i64, String, i64) = conn
             .query_row(
                 "SELECT count(*), max(p.image_path), max(p.last_seen)
@@ -949,11 +1097,13 @@ mod tests {
         conn.execute(r"UPDATE paths SET path = '\Device\TestVol10\a.txt' WHERE path LIKE '%TestVol1\x%'", [])
             .unwrap();
         assert_eq!(row("create").1, None);
+        // 参照先のパスを書き換えたのでチェーンの検証で見つかる
+        assert_eq!(crate::chain::verify(&conn, "file_events", VERIFY_SELECT).unwrap().broken.map(|b| b.0), Some(1));
 
         // timestamp 110/120 は 1601 年なので保持期間 7 日で全部消え、参照のなくなったプロセスも消える
         assert_eq!(apply_retention(&conn, 7).unwrap(), 2);
         let left: i64 = conn
-            .query_row("SELECT (SELECT count(*) FROM file_events) + (SELECT count(*) FROM processes) + (SELECT count(*) FROM paths)", [], |r| r.get(0))
+            .query_row("SELECT (SELECT count(*) FROM file_events) + (SELECT count(*) FROM processes) + (SELECT count(*) FROM paths) + (SELECT count(*) FROM files)", [], |r| r.get(0))
             .unwrap();
         assert_eq!(left, 0);
         let free: i64 = conn.pragma_query_value(None, "freelist_count", |r| r.get(0)).unwrap();

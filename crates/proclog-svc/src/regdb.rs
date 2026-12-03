@@ -10,8 +10,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use proclog_common::{EventKind, ProcessEvent, RegOp};
-use rusqlite::{Connection, params};
+use proclog_common::{EventKind, ProcessEvent, REG_FLAG_HAS_OLD, RegOp};
+use rusqlite::{Connection, params, types::Value};
 use windows_sys::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
 };
@@ -32,7 +32,19 @@ const RETENTION_CHECK: Duration = Duration::from_secs(3600);
 const DELETE_CHUNK: i64 = 20_000;
 const KEY_CACHE_MAX: usize = 50_000;
 
-pub const SCHEMA_VERSION: i64 = 1;
+/// 1: 最初の版
+/// 2: 変更前の値 (old_*)、キー名変更の新しいキー (new_key_id)、chain_hash を追加
+pub const SCHEMA_VERSION: i64 = 2;
+
+/// v1 → v2 で足す列
+const V2_COLUMNS: &[&str] = &[
+    "new_key_id INTEGER REFERENCES keys(id)",
+    "old_value_type INTEGER",
+    "old_data BLOB",
+    "old_data_size INTEGER",
+    "old_value TEXT",
+    "chain_hash BLOB",
+];
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
@@ -71,7 +83,7 @@ CREATE TABLE IF NOT EXISTS reg_events (
     id          INTEGER PRIMARY KEY,
     session_id  INTEGER NOT NULL REFERENCES sessions(id),
     timestamp   INTEGER NOT NULL,   -- FILETIME (UTC, 100ns)。文字列は reg_ops ビューの time_utc
-    op          INTEGER NOT NULL,   -- 1 create_key / 2 set_value / 3 delete_key / 4 delete_value
+    op          INTEGER NOT NULL,   -- 1 create_key / 2 set_value / 3 delete_key / 4 delete_value / 5 rename_key
     process_id  INTEGER NOT NULL REFERENCES processes(id),
     key_id      INTEGER NOT NULL REFERENCES keys(id),
     value_name  TEXT,               -- set_value / delete_value のみ ('' は既定値)
@@ -79,8 +91,16 @@ CREATE TABLE IF NOT EXISTS reg_events (
     data        BLOB,               -- set_value のみ。1MB を超えた分は切り詰め
     data_size   INTEGER,            -- set_value のみ。元のサイズ
     value       TEXT,               -- set_value のみ。文字列型はそのまま (MULTI_SZ は改行区切り)、数値型は 10 進
-    status      INTEGER NOT NULL,
-    flags       INTEGER NOT NULL    -- bit0 キー切り詰め / bit1 名前切り詰め / bit2 データ切り詰め / bit3 読めない / bit4 キー名なし
+    status      INTEGER NOT NULL,   -- 0 = 成功、負 = 失敗 (アクセス拒否 0xC0000022 など)
+    flags       INTEGER NOT NULL,   -- bit0 キー切り詰め / bit1 名前切り詰め / bit2 データ切り詰め / bit3 読めない
+                                    -- bit4 キー名なし / bit5 変更前の値あり / bit6 変更前の値を切り詰め
+                                    -- bit7 キー削除に伴う値の記録 / bit8 キー削除時の値の記録が上限で途中まで
+    new_key_id      INTEGER REFERENCES keys(id), -- rename_key のみ。変更後のキー
+    old_value_type  INTEGER,        -- 上書き・削除される前の値 (flags bit5 のとき)
+    old_data        BLOB,
+    old_data_size   INTEGER,
+    old_value       TEXT,
+    chain_hash      BLOB            -- 改ざん検出用 (chain.rs)
 );
 CREATE INDEX IF NOT EXISTS idx_re_time ON reg_events(timestamp);
 CREATE INDEX IF NOT EXISTS idx_re_key ON reg_events(key_id);
@@ -102,9 +122,10 @@ SELECT
     strftime('%Y-%m-%d %H:%M:%f', (r.timestamp - 116444736000000000) / 10000000.0, 'unixepoch')
         || 'Z' AS time_utc,
     CASE r.op WHEN 1 THEN 'create_key' WHEN 2 THEN 'set_value' WHEN 3 THEN 'delete_key'
-              WHEN 4 THEN 'delete_value' ELSE r.op END AS op,
+              WHEN 4 THEN 'delete_value' WHEN 5 THEN 'rename_key' ELSE r.op END AS op,
+    r.status, r.status < 0 AS failed,
     p.pid, p.image_path AS process, p.start_utc AS process_start, r.process_id,
-    k.path AS key, r.value_name,
+    k.path AS key, nk.path AS new_key, r.value_name,
     CASE r.value_type WHEN 0 THEN 'REG_NONE' WHEN 1 THEN 'REG_SZ' WHEN 2 THEN 'REG_EXPAND_SZ'
         WHEN 3 THEN 'REG_BINARY' WHEN 4 THEN 'REG_DWORD' WHEN 5 THEN 'REG_DWORD_BIG_ENDIAN'
         WHEN 6 THEN 'REG_LINK' WHEN 7 THEN 'REG_MULTI_SZ' WHEN 8 THEN 'REG_RESOURCE_LIST'
@@ -112,10 +133,19 @@ SELECT
         WHEN 11 THEN 'REG_QWORD' ELSE r.value_type END AS value_type,
     r.value, r.data, r.data_size,
     (r.flags & 4) != 0 AS data_truncated,
+    CASE r.old_value_type WHEN 0 THEN 'REG_NONE' WHEN 1 THEN 'REG_SZ' WHEN 2 THEN 'REG_EXPAND_SZ'
+        WHEN 3 THEN 'REG_BINARY' WHEN 4 THEN 'REG_DWORD' WHEN 5 THEN 'REG_DWORD_BIG_ENDIAN'
+        WHEN 6 THEN 'REG_LINK' WHEN 7 THEN 'REG_MULTI_SZ' WHEN 8 THEN 'REG_RESOURCE_LIST'
+        WHEN 9 THEN 'REG_FULL_RESOURCE_DESCRIPTOR' WHEN 10 THEN 'REG_RESOURCE_REQUIREMENTS_LIST'
+        WHEN 11 THEN 'REG_QWORD' ELSE r.old_value_type END AS old_value_type,
+    r.old_value, r.old_data, r.old_data_size,
+    (r.flags & 64) != 0 AS old_truncated,
+    (r.flags & 128) != 0 AS with_key_delete,
     r.flags
 FROM reg_events r
 JOIN processes p ON p.id = r.process_id
-JOIN keys k ON k.id = r.key_id;
+JOIN keys k ON k.id = r.key_id
+LEFT JOIN keys nk ON nk.id = r.new_key_id;
 "#;
 
 /// DB に書く 1 レジストリ操作 (文字列化は受信スレッドで済ませる)
@@ -130,6 +160,17 @@ struct RegRow {
     value_type: Option<u32>,
     data: Option<Vec<u8>>,
     data_size: Option<u32>,
+    /// rename_key のみ: 変更後のキーのフルパス
+    new_key: Option<String>,
+    old_type: Option<u32>,
+    old_data: Option<Vec<u8>>,
+    old_size: Option<u32>,
+}
+
+impl RegRow {
+    fn data_bytes(&self) -> usize {
+        self.data.as_ref().map_or(0, Vec::len) + self.old_data.as_ref().map_or(0, Vec::len)
+    }
 }
 
 impl From<&RegRecord<'_>> for RegRow {
@@ -137,17 +178,31 @@ impl From<&RegRecord<'_>> for RegRow {
         let h = &r.header;
         let has_name = h.op == RegOp::SetValue as u32 || h.op == RegOp::DeleteValue as u32;
         let set = h.op == RegOp::SetValue as u32;
+        let has_old = h.flags & REG_FLAG_HAS_OLD != 0;
+        let key = String::from_utf16_lossy(r.key);
+        // キー名変更: value_name に新しい名前 (最後の要素だけ) が入っている
+        let new_key = (h.op == RegOp::RenameKey as u32).then(|| {
+            let leaf = String::from_utf16_lossy(r.value_name);
+            match key.rfind('\\') {
+                Some(i) => format!("{}\\{leaf}", &key[..i]),
+                None => leaf,
+            }
+        });
         Self {
             op: h.op,
             pid: h.pid,
             status: h.status,
             flags: h.flags,
             timestamp: h.timestamp,
-            key: String::from_utf16_lossy(r.key),
+            key,
             value_name: has_name.then(|| String::from_utf16_lossy(r.value_name)),
             value_type: set.then_some(h.value_type),
             data: set.then(|| r.data.to_vec()),
             data_size: set.then_some(h.data_original_len),
+            new_key,
+            old_type: has_old.then_some(h.old_value_type),
+            old_data: has_old.then(|| r.old_data.to_vec()),
+            old_size: has_old.then_some(h.old_data_original_len),
         }
     }
 }
@@ -224,7 +279,7 @@ impl RegDbWriter {
     fn send(&mut self, msg: Msg) {
         use std::sync::atomic::Ordering;
         let bytes = match &msg {
-            Msg::Reg(r) => r.data.as_ref().map_or(0, Vec::len),
+            Msg::Reg(r) => r.data_bytes(),
             _ => 0,
         };
         if bytes > 0 && self.queued_data.load(Ordering::Relaxed) + bytes > QUEUE_DATA_MAX {
@@ -301,9 +356,17 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
             "registry schema v{version} is newer than this app (v{SCHEMA_VERSION})"
         )));
     }
+    // v1: 列を足す (CREATE TABLE IF NOT EXISTS は既存の表を変えないため)
+    let add_columns: String = if version == 1 {
+        crate::log!("registry: schema v1 is upgraded to v{SCHEMA_VERSION}");
+        V2_COLUMNS.iter().map(|c| format!("ALTER TABLE reg_events ADD COLUMN {c};")).collect()
+    } else {
+        String::new()
+    };
     conn.execute_batch(&format!(
-        "BEGIN; {SCHEMA} {VIEWS} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+        "BEGIN; {add_columns} {SCHEMA} {VIEWS} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
     ))?;
+    crate::chain::load(&conn, "reg_events")?;
     Ok(conn)
 }
 
@@ -344,6 +407,7 @@ fn writer_loop(
     let mut deadline: Option<Instant> = None;
     let mut last_dropped = 0u64;
     let mut next_retention = Instant::now();
+    let mut chain_prev = crate::chain::load(&conn, "reg_events")?;
 
     loop {
         if Instant::now() >= next_retention {
@@ -356,6 +420,7 @@ fn writer_loop(
                 }
                 Err(e) => crate::log!("registry: retention failed: {e}"),
             }
+            crate::chain::log_head(&conn, "reg_events", "registry", &chain_prev);
             next_retention = Instant::now() + RETENTION_CHECK;
         }
 
@@ -379,7 +444,7 @@ fn writer_loop(
         let due = deadline.is_some_and(|d| Instant::now() >= d);
         if !batch.is_empty() && (batch.len() >= BATCH_MAX || due || closed) {
             let t = Instant::now();
-            let r = flush(&mut conn, session_id, &mut procs, &mut keys, &batch);
+            let r = flush(&mut conn, session_id, &mut procs, &mut keys, &batch, &mut chain_prev);
             let ms = t.elapsed().as_millis() as u64;
             stats.flush_ms += ms;
             stats.max_flush_ms = stats.max_flush_ms.max(ms);
@@ -393,7 +458,7 @@ fn writer_loop(
             let bytes: usize = batch
                 .iter()
                 .map(|m| match m {
-                    Msg::Reg(r) => r.data.as_ref().map_or(0, Vec::len),
+                    Msg::Reg(r) => r.data_bytes(),
                     _ => 0,
                 })
                 .sum();
@@ -407,6 +472,7 @@ fn writer_loop(
         }
     }
 
+    crate::chain::log_head(&conn, "reg_events", "registry", &chain_prev);
     let now = filetime_now();
     conn.execute(
         "UPDATE sessions SET ended_at = ?1, ended_at_utc = ?2, events_received = ?3,
@@ -422,15 +488,19 @@ fn flush(
     procs: &mut ProcTable,
     keys: &mut KeyStore,
     batch: &[Msg],
+    chain: &mut crate::chain::Hash,
 ) -> rusqlite::Result<u64> {
     let tx = conn.transaction()?;
     let mut inserted = 0;
+    let mut prev = *chain;
     {
         let mut insert = tx.prepare_cached(
             "INSERT INTO reg_events
-               (session_id, timestamp, op, process_id, key_id, value_name, value_type, data,
-                data_size, value, status, flags)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+               (timestamp, op, status, flags, value_name, value_type, data, data_size, value,
+                old_value_type, old_data, old_data_size, old_value,
+                session_id, process_id, key_id, new_key_id, chain_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
+                     ?14, ?15, ?16, ?17, ?18)",
         )?;
         let mut key_stmt = tx.prepare_cached(
             "INSERT INTO keys (path) VALUES (?1)
@@ -440,7 +510,7 @@ fn flush(
             "INSERT INTO processes (pid, start_time, start_utc, image_path, source, last_seen)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT (pid, start_time) DO UPDATE SET last_seen = max(last_seen, excluded.last_seen)
-             RETURNING id",
+             RETURNING id, image_path",
         )?;
         let mut touch_proc =
             tx.prepare_cached("UPDATE processes SET last_seen = max(last_seen, ?1) WHERE id = ?2")?;
@@ -465,7 +535,7 @@ fn flush(
                             id
                         }
                         None => {
-                            let id: i64 = upsert_proc.query_row(
+                            let (id, image): (i64, Option<String>) = upsert_proc.query_row(
                                 params![
                                     r.pid,
                                     p.start,
@@ -474,31 +544,31 @@ fn flush(
                                     p.source,
                                     r.timestamp
                                 ],
-                                |row| row.get(0),
+                                |row| Ok((row.get(0)?, row.get(1)?)),
                             )?;
                             p.row = Some(id);
+                            p.image = image;
                             id
                         }
                     };
+                    let process = (r.pid, p.start, p.image.clone());
                     let key_id = keys.id(&mut key_stmt, &r.key)?;
-                    let value = match (r.value_type, &r.data) {
-                        (Some(t), Some(d)) => regval::decode_text(t, d),
-                        _ => None,
+                    let new_key_id = match &r.new_key {
+                        Some(k) => Some(keys.id(&mut key_stmt, k)?),
+                        None => None,
                     };
-                    insert.execute(params![
-                        session_id,
-                        r.timestamp,
-                        r.op,
-                        row,
-                        key_id,
-                        r.value_name,
-                        r.value_type,
-                        r.data,
-                        r.data_size,
-                        value,
-                        r.status,
-                        r.flags,
-                    ])?;
+                    let mut values = canonical(r, &process);
+                    let hash = crate::chain::link(&prev, &values);
+                    values.truncate(CANONICAL_OWN);
+                    values.extend([
+                        Value::Integer(session_id),
+                        Value::Integer(row),
+                        Value::Integer(key_id),
+                        new_key_id.map_or(Value::Null, Value::Integer),
+                        Value::Blob(hash.to_vec()),
+                    ]);
+                    insert.execute(rusqlite::params_from_iter(values))?;
+                    prev = hash;
                     inserted += 1;
                 }
             }
@@ -508,8 +578,56 @@ fn flush(
         }
     }
     tx.commit()?;
+    *chain = prev;
     Ok(inserted)
 }
+
+/// canonical のうち reg_events 自身の列の数 (残りは参照先を解決した値)
+const CANONICAL_OWN: usize = 13;
+
+/// ハッシュチェーンに入れる値の並び。`VERIFY_SELECT` の 3 列目以降と同じ順・同じ型にすること。
+/// 先頭 `CANONICAL_OWN` 個はそのまま reg_events の列として INSERT する。
+fn canonical(r: &RegRow, process: &(u32, i64, Option<String>)) -> Vec<Value> {
+    let opt_int = |v: Option<u32>| v.map_or(Value::Null, |v| Value::Integer(v as i64));
+    let opt_blob = |v: &Option<Vec<u8>>| v.clone().map_or(Value::Null, Value::Blob);
+    let opt_text = |v: Option<String>| v.map_or(Value::Null, Value::Text);
+    let text_of = |t: Option<u32>, d: &Option<Vec<u8>>| match (t, d) {
+        (Some(t), Some(d)) => regval::decode_text(t, d),
+        _ => None,
+    };
+    vec![
+        Value::Integer(r.timestamp),
+        Value::Integer(r.op as i64),
+        Value::Integer(r.status as i64),
+        Value::Integer(r.flags as i64),
+        opt_text(r.value_name.clone()),
+        opt_int(r.value_type),
+        opt_blob(&r.data),
+        opt_int(r.data_size),
+        opt_text(text_of(r.value_type, &r.data)),
+        opt_int(r.old_type),
+        opt_blob(&r.old_data),
+        opt_int(r.old_size),
+        opt_text(text_of(r.old_type, &r.old_data)),
+        // ここから参照先 (processes, keys) を解決した値
+        Value::Integer(process.0 as i64),
+        Value::Integer(process.1),
+        opt_text(process.2.clone()),
+        Value::Text(r.key.clone()),
+        opt_text(r.new_key.clone()),
+    ]
+}
+
+/// 検証用: `SELECT id, chain_hash, <canonical と同じ列>` (chain::verify に渡す)
+pub const VERIFY_SELECT: &str = "SELECT r.id, r.chain_hash,
+    r.timestamp, r.op, r.status, r.flags, r.value_name, r.value_type, r.data, r.data_size, r.value,
+    r.old_value_type, r.old_data, r.old_data_size, r.old_value,
+    p.pid, p.start_time, p.image_path, k.path, nk.path
+    FROM reg_events r
+    JOIN processes p ON p.id = r.process_id
+    JOIN keys k ON k.id = r.key_id
+    LEFT JOIN keys nk ON nk.id = r.new_key_id
+    WHERE r.id > ?1 ORDER BY r.id";
 
 /// 保持期間を過ぎた行を少しずつ消す。消した reg_events の行数を返す。
 fn apply_retention(conn: &Connection, days: u32) -> rusqlite::Result<u64> {
@@ -517,18 +635,7 @@ fn apply_retention(conn: &Connection, days: u32) -> rusqlite::Result<u64> {
         return Ok(0);
     }
     let cutoff = filetime_now() - days as i64 * FILETIME_DAY;
-    let mut total = 0u64;
-    loop {
-        let n = conn.execute(
-            "DELETE FROM reg_events WHERE id IN
-               (SELECT id FROM reg_events WHERE timestamp < ?1 ORDER BY timestamp LIMIT ?2)",
-            params![cutoff, DELETE_CHUNK],
-        )?;
-        total += n as u64;
-        if (n as i64) < DELETE_CHUNK {
-            break;
-        }
-    }
+    let total = crate::chain::delete_expired_prefix(conn, "reg_events", cutoff, DELETE_CHUNK)?;
     conn.execute(
         "DELETE FROM processes WHERE last_seen < ?1
            AND NOT EXISTS (SELECT 1 FROM reg_events r WHERE r.process_id = processes.id)",
@@ -536,7 +643,8 @@ fn apply_retention(conn: &Connection, days: u32) -> rusqlite::Result<u64> {
     )?;
     if total > 0 {
         conn.execute(
-            "DELETE FROM keys WHERE NOT EXISTS (SELECT 1 FROM reg_events r WHERE r.key_id = keys.id)",
+            "DELETE FROM keys WHERE NOT EXISTS (SELECT 1 FROM reg_events r WHERE r.key_id = keys.id)
+               AND NOT EXISTS (SELECT 1 FROM reg_events r WHERE r.new_key_id = keys.id)",
             [],
         )?;
     }
@@ -567,51 +675,83 @@ pub fn show_recent(path: &Path, n: u32) -> rusqlite::Result<()> {
     println!("{}: reg_events={events} processes={procs}", path.display());
     let mut stmt = conn.prepare(
         "SELECT r.time_utc, r.op, r.pid, r.process, r.key, r.value_name, e.value_type, e.data,
-                r.data_size, r.data_truncated
+                r.data_size, r.data_truncated, r.new_key, e.old_value_type, e.old_data,
+                r.old_truncated, r.with_key_delete, r.status
          FROM reg_ops r JOIN reg_events e ON e.id = r.id ORDER BY r.id DESC LIMIT ?1",
     )?;
-    type Row = (
-        String,
-        String,
-        i64,
-        Option<String>,
-        String,
-        Option<String>,
-        Option<u32>,
-        Option<Vec<u8>>,
-        Option<i64>,
-        bool,
-    );
+    struct Row {
+        time: String,
+        op: String,
+        pid: i64,
+        process: Option<String>,
+        key: String,
+        name: Option<String>,
+        vtype: Option<u32>,
+        data: Option<Vec<u8>>,
+        size: Option<i64>,
+        truncated: bool,
+        new_key: Option<String>,
+        old_type: Option<u32>,
+        old_data: Option<Vec<u8>>,
+        old_truncated: bool,
+        with_key: bool,
+        status: i32,
+    }
     let rows = stmt.query_map([n], |r| {
-        Ok((
-            r.get(0)?,
-            r.get(1)?,
-            r.get(2)?,
-            r.get(3)?,
-            r.get(4)?,
-            r.get(5)?,
-            r.get(6)?,
-            r.get(7)?,
-            r.get(8)?,
-            r.get(9)?,
-        ))
+        Ok(Row {
+            time: r.get(0)?,
+            op: r.get(1)?,
+            pid: r.get(2)?,
+            process: r.get(3)?,
+            key: r.get(4)?,
+            name: r.get(5)?,
+            vtype: r.get(6)?,
+            data: r.get(7)?,
+            size: r.get(8)?,
+            truncated: r.get(9)?,
+            new_key: r.get(10)?,
+            old_type: r.get(11)?,
+            old_data: r.get(12)?,
+            old_truncated: r.get(13)?,
+            with_key: r.get(14)?,
+            status: r.get(15)?,
+        })
     })?;
     let mut list: Vec<Row> = rows.collect::<Result<_, _>>()?;
     list.reverse();
-    for (time, op, pid, process, key, name, vtype, data, size, truncated) in list {
-        let exe = process.as_deref().and_then(|p| p.rsplit('\\').next()).unwrap_or("?");
-        let name = name.map(|n| if n.is_empty() { "(default)".to_owned() } else { n });
-        let detail = match (op.as_str(), name, vtype, data) {
+    for r in list {
+        let exe = r.process.as_deref().and_then(|p| p.rsplit('\\').next()).unwrap_or("?");
+        let name = r.name.map(|n| if n.is_empty() { "(default)".to_owned() } else { n });
+        let mut detail = match (r.op.as_str(), name, r.vtype, r.data) {
             ("set_value", Some(n), Some(t), Some(d)) => format!(
                 " : {n} = {} {}{}",
                 regval::type_name(t),
                 regval::format_value(t, &d, 32),
-                if truncated { format!(" (truncated, original {} bytes)", size.unwrap_or(0)) } else { String::new() }
+                if r.truncated {
+                    format!(" (truncated, original {} bytes)", r.size.unwrap_or(0))
+                } else {
+                    String::new()
+                }
             ),
+            ("rename_key", ..) => format!(" -> {}", r.new_key.unwrap_or_default()),
             (_, Some(n), _, _) => format!(" : {n}"),
             _ => String::new(),
         };
-        println!("{time} {op:<12} pid={pid:<6} {exe:<20} {key}{detail}");
+        if let (Some(t), Some(d)) = (r.old_type, r.old_data) {
+            detail += &format!(
+                " (was {} {}{})",
+                regval::type_name(t),
+                regval::format_value(t, &d, 32),
+                if r.old_truncated { ", truncated" } else { "" }
+            );
+        }
+        if r.with_key {
+            detail += " (with key)";
+        }
+        if r.status < 0 {
+            detail += &format!(" [status 0x{:08X}]", r.status as u32);
+        }
+        println!("{} {:<12} pid={:<6} {exe:<20} {}{detail}", r.time, r.op, r.pid, r.key);
     }
     Ok(())
 }
@@ -634,7 +774,15 @@ mod tests {
             value_type: set.then_some(t),
             data: set.then(|| data.to_vec()),
             data_size: set.then_some(data.len() as u32),
+            new_key: None,
+            old_type: None,
+            old_data: None,
+            old_size: None,
         })
+    }
+
+    fn verify(conn: &Connection) -> crate::chain::VerifyReport {
+        crate::chain::verify(conn, "reg_events", VERIFY_SELECT).unwrap()
     }
 
     #[test]
@@ -642,15 +790,25 @@ mod tests {
         let key: Vec<u16> = r"\REGISTRY\MACHINE\SOFTWARE\X".encode_utf16().collect();
         let name: Vec<u16> = "v".encode_utf16().collect();
         let mut header = RegEventHeader { op: RegOp::DeleteKey as u32, pid: 5, ..Default::default() };
-        let rec = RegRecord { header, key: &key, value_name: &[], data: &[] };
+        let rec = RegRecord { header, key: &key, value_name: &[], data: &[], old_data: &[] };
         let r = RegRow::from(&rec);
         assert_eq!((r.key.as_str(), r.value_name, r.data), (r"\REGISTRY\MACHINE\SOFTWARE\X", None, None));
         header.op = RegOp::SetValue as u32;
         header.value_type = 4;
         header.data_original_len = 4;
-        let rec = RegRecord { header, key: &key, value_name: &name, data: &[7, 0, 0, 0] };
+        header.flags = REG_FLAG_HAS_OLD;
+        header.old_value_type = 4;
+        header.old_data_original_len = 4;
+        let rec = RegRecord { header, key: &key, value_name: &name, data: &[7, 0, 0, 0], old_data: &[1, 0, 0, 0] };
         let r = RegRow::from(&rec);
         assert_eq!((r.value_name.as_deref(), r.value_type, r.data_size), (Some("v"), Some(4), Some(4)));
+        assert_eq!((r.old_type, r.old_data.as_deref(), r.old_size), (Some(4), Some(&[1u8, 0, 0, 0][..]), Some(4)));
+        // キー名変更: value_name の新しい名前を親キーにつなげる
+        let new: Vec<u16> = "Y".encode_utf16().collect();
+        let header = RegEventHeader { op: RegOp::RenameKey as u32, ..Default::default() };
+        let rec = RegRecord { header, key: &key, value_name: &new, data: &[], old_data: &[] };
+        let r = RegRow::from(&rec);
+        assert_eq!((r.new_key.as_deref(), r.value_name), (Some(r"\REGISTRY\MACHINE\SOFTWARE\Y"), None));
     }
 
     #[test]
@@ -677,7 +835,10 @@ mod tests {
             row(RegOp::DeleteValue, 9, 150, k, Some("s"), 0, &[]),
             row(RegOp::DeleteKey, 9, 160, k, None, 0, &[]),
         ];
-        assert_eq!(flush(&mut conn, 1, &mut procs, &mut keys, &batch).unwrap(), 6);
+        let mut chain = crate::chain::load(&conn, "reg_events").unwrap();
+        assert_eq!(flush(&mut conn, 1, &mut procs, &mut keys, &batch, &mut chain).unwrap(), 6);
+        let v = verify(&conn);
+        assert_eq!((v.checked, v.broken.is_none(), v.head), (6, true, chain));
         type Op = (String, String, Option<String>, Option<String>, Option<String>, Option<Vec<u8>>);
         let ops: Vec<Op> = conn
             .prepare("SELECT op, key, value_name, value_type, value, data FROM reg_ops ORDER BY id")
@@ -700,8 +861,43 @@ mod tests {
         let keys_n: i64 = conn.query_row("SELECT count(*) FROM keys", [], |r| r.get(0)).unwrap();
         assert_eq!(keys_n, 1);
 
-        // timestamp は 1601 年なので保持期間 7 日で全部消える
-        assert_eq!(apply_retention(&conn, 7).unwrap(), 6);
+        // 変更前の値とキー名変更 (次のバッチ、チェーンは続く)
+        let Msg::Reg(mut over) = row(RegOp::SetValue, 9, 170, k, Some("n"), 4, &2u32.to_le_bytes()) else {
+            unreachable!()
+        };
+        over.flags = REG_FLAG_HAS_OLD;
+        (over.old_type, over.old_data, over.old_size) = (Some(4), Some(1u32.to_le_bytes().to_vec()), Some(4));
+        let Msg::Reg(mut ren) = row(RegOp::RenameKey, 9, 180, k, None, 0, &[]) else { unreachable!() };
+        ren.new_key = Some(format!("{k}2"));
+        assert_eq!(flush(&mut conn, 1, &mut procs, &mut keys, &[Msg::Reg(over), Msg::Reg(ren)], &mut chain).unwrap(), 2);
+        let (old_value, new_key): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT (SELECT old_value FROM reg_ops WHERE id = 7), (SELECT new_key FROM reg_ops WHERE id = 8)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((old_value.as_deref(), new_key), (Some("1"), Some(format!("{k}2"))));
+        let v = verify(&conn);
+        assert_eq!((v.checked, v.broken.is_none(), v.head), (8, true, chain));
+
+        // 改ざん: 値・参照先のキー名・行の削除をそれぞれ検出する
+        conn.execute("UPDATE reg_events SET value = '43' WHERE id = 3", []).unwrap();
+        assert_eq!(verify(&conn).broken.map(|b| b.0), Some(3));
+        conn.execute("UPDATE reg_events SET value = '42' WHERE id = 3", []).unwrap();
+        assert!(verify(&conn).broken.is_none());
+        conn.execute("UPDATE keys SET path = path || 'x' WHERE id = (SELECT new_key_id FROM reg_events WHERE id = 8)", [])
+            .unwrap();
+        assert_eq!(verify(&conn).broken.map(|b| b.0), Some(8));
+        conn.execute("UPDATE keys SET path = substr(path, 1, length(path) - 1) WHERE id = (SELECT new_key_id FROM reg_events WHERE id = 8)", [])
+            .unwrap();
+        conn.execute("DELETE FROM reg_events WHERE id = 4", []).unwrap();
+        assert_eq!(verify(&conn).broken.map(|b| b.0), Some(5));
+
+        // timestamp は 1601 年なので保持期間 7 日で全部消え、アンカーが最後の行まで進む
+        assert_eq!(apply_retention(&conn, 7).unwrap(), 7);
+        let v = verify(&conn);
+        assert_eq!((v.checked, v.anchor_id, v.head), (0, 8, chain));
         let left: i64 = conn
             .query_row(
                 "SELECT (SELECT count(*) FROM reg_events) + (SELECT count(*) FROM processes) + (SELECT count(*) FROM keys)",

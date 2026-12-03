@@ -10,18 +10,20 @@ use std::{
 };
 
 use proclog_common::{EventKind, ProcessEvent, TOKEN_ELEVATED, TOKEN_INFO_VALID};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params, types::Value};
 
 use crate::{
+    chain,
     device::{filetime_now, format_filetime},
     enrich::{HashCache, SidCache},
 };
 
 const BATCH_MAX: usize = 100;
 const BATCH_INTERVAL: Duration = Duration::from_secs(1);
+const HEAD_LOG_INTERVAL: Duration = Duration::from_secs(3600);
 
-/// 1: 初版 / 2: user_sid, user_name, integrity, elevated, win_session, sha256 を追加
-pub const SCHEMA_VERSION: i64 = 2;
+/// 1: 初版 / 2: user_sid, user_name, integrity, elevated, win_session, sha256 を追加 / 3: chain_hash を追加
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// v1 → v2 で追加した列
 const V2_COLUMNS: &[&str] = &[
@@ -69,7 +71,9 @@ CREATE TABLE IF NOT EXISTS process_events (
     integrity        INTEGER,             -- 整合性レベル RID (0x2000 = Medium など)
     elevated         INTEGER,             -- 1 = 管理者として昇格済み
     win_session      INTEGER,             -- Windows セッション ID
-    sha256           TEXT                 -- 実行ファイルのハッシュ (取得できなければ NULL)
+    sha256           TEXT,                -- 実行ファイルのハッシュ (取得できなければ NULL)
+    -- v3
+    chain_hash       BLOB                 -- 改ざん検出用 (chain.rs)。v3 より前の行は NULL
 );
 CREATE INDEX IF NOT EXISTS idx_pe_time ON process_events(timestamp);
 CREATE INDEX IF NOT EXISTS idx_pe_pid  ON process_events(pid, timestamp);
@@ -272,6 +276,10 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
                 conn.execute_batch(&format!("ALTER TABLE process_events ADD COLUMN {col}"))?;
             }
         }
+        if (1..3).contains(&version) {
+            conn.execute_batch("ALTER TABLE process_events ADD COLUMN chain_hash BLOB")?;
+        }
+        crate::chain::load(conn, "process_events")?;
         conn.execute_batch(VIEWS)?;
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)
     })();
@@ -298,12 +306,19 @@ fn writer_loop(
     let mut enricher = Enricher::default();
     let mut batch: Vec<Msg> = Vec::with_capacity(BATCH_MAX);
     let mut deadline: Option<Instant> = None;
+    let mut chain_prev = chain::load(&conn, "process_events")?;
     let mut last_dropped = 0u64;
+    let mut next_head_log = Instant::now() + HEAD_LOG_INTERVAL;
 
     loop {
+        // 1 時間ごとにチェーンの先頭をログに残す (末尾を消された時の照合用)
+        if Instant::now() >= next_head_log {
+            chain::log_head(&conn, "process_events", "process", &chain_prev);
+            next_head_log = Instant::now() + HEAD_LOG_INTERVAL;
+        }
         let msg = match deadline {
             Some(d) => rx.recv_timeout(d.saturating_duration_since(Instant::now())),
-            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            None => rx.recv_timeout(HEAD_LOG_INTERVAL),
         };
         let closed = match msg {
             Ok(m) => {
@@ -320,7 +335,7 @@ fn writer_loop(
 
         let due = deadline.is_some_and(|d| Instant::now() >= d);
         if !batch.is_empty() && (batch.len() >= BATCH_MAX || due || closed) {
-            match flush(&mut conn, session_id, &mut live, &mut enricher, &batch) {
+            match flush(&mut conn, session_id, &mut live, &mut enricher, &batch, &mut chain_prev) {
                 Ok(n) => {
                     stats.inserted += n;
                     stats.batches += 1;
@@ -336,6 +351,7 @@ fn writer_loop(
         }
     }
 
+    chain::log_head(&conn, "process_events", "process", &chain_prev);
     let now = filetime_now();
     conn.execute(
         "UPDATE sessions SET ended_at = ?1, ended_at_utc = ?2, events_received = ?3, dropped_total = ?4
@@ -392,6 +408,7 @@ fn flush(
     live: &mut HashMap<u32, i64>,
     enricher: &mut Enricher,
     batch: &[Msg],
+    chain: &mut chain::Hash,
 ) -> rusqlite::Result<u64> {
     // ハッシュ計算などはトランザクションの外で済ませておく
     let extras: Vec<Option<Extra>> = batch
@@ -404,14 +421,16 @@ fn flush(
 
     let tx = conn.transaction()?;
     let mut inserted = 0;
+    let mut prev = *chain;
     {
         let mut insert = tx.prepare_cached(
             "INSERT INTO process_events
-               (session_id, kind, timestamp, time_utc, pid, parent_pid, creator_pid, creator_tid,
-                creation_status, image_path, command_line, truncated, exit_status, start_id,
-                user_sid, user_name, integrity, elevated, win_session, sha256)
+               (kind, timestamp, time_utc, pid, parent_pid, creator_pid, creator_tid,
+                creation_status, image_path, command_line, truncated, exit_status,
+                user_sid, user_name, integrity, elevated, win_session, sha256,
+                session_id, start_id, chain_hash)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                     ?15, ?16, ?17, ?18, ?19, ?20)",
+                     ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
         )?;
         let mut drop_stmt = tx.prepare_cached(
             "INSERT INTO drop_stats (session_id, observed_at, dropped_total) VALUES (?1, ?2, ?3)",
@@ -419,59 +438,20 @@ fn flush(
 
         for (msg, extra) in batch.iter().zip(&extras) {
             match msg {
-                Msg::Event(r) if r.kind == EventKind::Create as u32 => {
-                    let x = extra.as_ref().expect("extra for create");
-                    let token_valid = r.token_flags & TOKEN_INFO_VALID != 0;
-                    insert.execute(params![
-                        session_id,
-                        r.kind,
-                        r.timestamp,
-                        format_filetime(r.timestamp),
-                        r.pid,
-                        r.parent_pid,
-                        r.creator_pid,
-                        r.creator_tid,
-                        r.creation_status,
-                        r.image_path,
-                        r.command_line,
-                        r.truncated,
-                        None::<i32>,
-                        None::<i64>,
-                        x.user_sid,
-                        x.user_name,
-                        token_valid.then_some(r.integrity_rid),
-                        token_valid.then_some((r.token_flags & TOKEN_ELEVATED != 0) as i32),
-                        token_valid.then_some(r.win_session_id),
-                        x.sha256,
-                    ])?;
-                    // PID 再利用に備えて上書き
-                    live.insert(r.pid, tx.last_insert_rowid());
-                    inserted += 1;
-                }
                 Msg::Event(r) => {
-                    let start_id = live.remove(&r.pid);
-                    insert.execute(params![
-                        session_id,
-                        r.kind,
-                        r.timestamp,
-                        format_filetime(r.timestamp),
-                        r.pid,
-                        None::<u32>,
-                        None::<u32>,
-                        None::<u32>,
-                        None::<i32>,
-                        None::<String>,
-                        None::<String>,
-                        0,
-                        r.exit_status,
-                        start_id,
-                        None::<String>,
-                        None::<String>,
-                        None::<u32>,
-                        None::<i32>,
-                        None::<u32>,
-                        None::<String>,
-                    ])?;
+                    let is_create = r.kind == EventKind::Create as u32;
+                    let start_id = if is_create { None } else { live.remove(&r.pid) };
+                    let mut values = canonical(r, extra.as_ref());
+                    let hash = chain::link(&prev, &values);
+                    values.push(Value::Integer(session_id));
+                    values.push(start_id.map_or(Value::Null, Value::Integer));
+                    values.push(Value::Blob(hash.to_vec()));
+                    insert.execute(rusqlite::params_from_iter(values))?;
+                    prev = hash;
+                    if is_create {
+                        // PID 再利用に備えて上書き
+                        live.insert(r.pid, tx.last_insert_rowid());
+                    }
                     inserted += 1;
                 }
                 Msg::Dropped(total) => {
@@ -481,8 +461,45 @@ fn flush(
         }
     }
     tx.commit()?;
+    *chain = prev;
     Ok(inserted)
 }
+
+/// ハッシュチェーンに入れる値の並び。`VERIFY_SELECT` の 3 列目以降と同じ順・同じ型にすること。
+fn canonical(r: &Record, x: Option<&Extra>) -> Vec<Value> {
+    let int = |v: i64| Value::Integer(v);
+    let opt_int = |v: Option<i64>| v.map_or(Value::Null, Value::Integer);
+    let opt_text = |v: Option<&String>| v.map_or(Value::Null, |s| Value::Text(s.clone()));
+    let create = r.kind == EventKind::Create as u32;
+    let token_valid = create && r.token_flags & TOKEN_INFO_VALID != 0;
+    let c = |v: i64| if create { Value::Integer(v) } else { Value::Null };
+    vec![
+        int(r.kind as i64),
+        int(r.timestamp),
+        Value::Text(format_filetime(r.timestamp)),
+        int(r.pid as i64),
+        c(r.parent_pid as i64),
+        c(r.creator_pid as i64),
+        c(r.creator_tid as i64),
+        c(r.creation_status as i64),
+        if create { Value::Text(r.image_path.clone()) } else { Value::Null },
+        if create { Value::Text(r.command_line.clone()) } else { Value::Null },
+        int(if create { r.truncated as i64 } else { 0 }),
+        if create { Value::Null } else { int(r.exit_status as i64) },
+        opt_text(x.and_then(|x| x.user_sid.as_ref())),
+        opt_text(x.and_then(|x| x.user_name.as_ref())),
+        opt_int(token_valid.then_some(r.integrity_rid as i64)),
+        opt_int(token_valid.then_some((r.token_flags & TOKEN_ELEVATED != 0) as i64)),
+        opt_int(token_valid.then_some(r.win_session_id as i64)),
+        opt_text(x.and_then(|x| x.sha256.as_ref())),
+    ]
+}
+
+/// 検証用: `SELECT id, chain_hash, <canonical と同じ列>` (chain::verify に渡す)
+pub const VERIFY_SELECT: &str = "SELECT id, chain_hash, kind, timestamp, time_utc, pid, parent_pid,
+    creator_pid, creator_tid, creation_status, image_path, command_line, truncated, exit_status,
+    user_sid, user_name, integrity, elevated, win_session, sha256
+    FROM process_events WHERE id > ?1 ORDER BY id";
 
 /// `--show N`: 直近 N プロセスを表示する
 pub fn show_recent(path: &PathBuf, n: u32) -> rusqlite::Result<()> {

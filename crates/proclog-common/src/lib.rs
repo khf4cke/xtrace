@@ -11,7 +11,7 @@ pub const SYMLINK_NAME: &str = r"\DosDevices\ProcLog";
 pub const USER_DEVICE_PATH: &str = r"\\.\ProcLog";
 
 /// プロトコルのバージョン。構造体レイアウトを変えたら上げる。
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// 文字列フィールドの最大長 (UTF-16 コードユニット数)。超えた分は切り詰める。
 pub const MAX_IMAGE_PATH: usize = 520;
@@ -166,6 +166,14 @@ pub enum FileOp {
     Delete = 3,
     /// 名前変更 (`new_path` が変更後)
     Rename = 4,
+    /// 属性・タイムスタンプの変更 (FileBasicInformation)。`times` と `info` (属性)
+    SetBasic = 5,
+    /// サイズの変更 (FileEndOfFileInformation)。`info` が新しいサイズ
+    SetSize = 6,
+    /// ハードリンクの作成 (`new_path` が作ったリンク)
+    HardLink = 7,
+    /// セキュリティ記述子の変更 (IRP_MJ_SET_SECURITY)。`info` が SECURITY_INFORMATION
+    SetSecurity = 8,
 }
 
 /// `FileEvent::flags` のビット
@@ -174,6 +182,14 @@ pub const FILE_FLAG_PATH_TRUNCATED: u32 = 1 << 1;
 pub const FILE_FLAG_NEW_PATH_TRUNCATED: u32 = 1 << 2;
 /// FILE_DELETE_ON_CLOSE 付きで開いた
 pub const FILE_FLAG_DELETE_ON_CLOSE: u32 = 1 << 3;
+/// 書き込み可能なセクションを作った (メモリマップトファイル経由の書き込み。バイト数は数えられない)
+pub const FILE_FLAG_MAPPED_WRITE: u32 = 1 << 4;
+/// 削除指定を取り消した (Delete で DeleteFile = FALSE)
+pub const FILE_FLAG_DELETE_CLEARED: u32 = 1 << 5;
+/// `volume_serial` / `file_id` が有効
+pub const FILE_FLAG_HAS_FILE_ID: u32 = 1 << 6;
+/// 正規化した名前を取れず、呼び出し元が渡した名前をそのまま入れた (失敗した作成など)
+pub const FILE_FLAG_RAW_NAME: u32 = 1 << 7;
 
 /// 1 ファイル操作イベント (固定長)
 #[repr(C)]
@@ -201,6 +217,15 @@ pub struct FileEvent {
     pub path_len: u16,
     pub new_path_len: u16,
     pub _reserved: u32,
+    // ---- 以下 v5 ----
+    /// FileIdInformation のボリュームシリアル番号 (FILE_FLAG_HAS_FILE_ID のとき有効)
+    pub volume_serial: u64,
+    /// 128 ビットのファイル ID。名前変更・移動をまたいで同じファイルを追うのに使う
+    pub file_id: [u8; 16],
+    /// 操作ごとの値: SetBasic は属性、SetSize は新しいサイズ、SetSecurity は SECURITY_INFORMATION
+    pub info: u64,
+    /// SetBasic: 作成・最終アクセス・最終書き込み・変更の各時刻 (0 = 変更なし, -1 = 自動更新を止める)
+    pub times: [i64; 4],
     pub path: [u16; MAX_FILE_PATH],
     pub new_path: [u16; MAX_FILE_PATH],
 }
@@ -215,8 +240,8 @@ impl FileEvent {
     }
 }
 
-const _: () = assert!(core::mem::size_of::<FileEvent>() == 56 + MAX_FILE_PATH * 4);
-const _: () = assert!(core::mem::offset_of!(FileEvent, path) == 56);
+const _: () = assert!(core::mem::size_of::<FileEvent>() == 120 + MAX_FILE_PATH * 4);
+const _: () = assert!(core::mem::offset_of!(FileEvent, path) == 120);
 
 // ---- レジストリ操作イベント ------------------------------------------------
 
@@ -231,6 +256,8 @@ pub enum RegOp {
     DeleteKey = 3,
     /// 値の削除
     DeleteValue = 4,
+    /// キーの名前変更 (value_name に新しい名前 (末尾の要素だけ) が入る)
+    RenameKey = 5,
 }
 
 /// キーパスの最大長 (UTF-16 コードユニット数)。NT パス (`\REGISTRY\MACHINE\...`)。
@@ -248,8 +275,16 @@ pub const REG_FLAG_DATA_TRUNCATED: u32 = 1 << 2;
 pub const REG_FLAG_UNREADABLE: u32 = 1 << 3;
 /// キー名を取得できなかった
 pub const REG_FLAG_NO_KEY_NAME: u32 = 1 << 4;
+/// 変更前の値を取得できた (SetValue: 上書きされた値 / DeleteValue: 消された値)。old_* が有効
+pub const REG_FLAG_HAS_OLD: u32 = 1 << 5;
+/// 変更前の値を切り詰めた
+pub const REG_FLAG_OLD_TRUNCATED: u32 = 1 << 6;
+/// キーの削除に伴って消えた値 (DeleteValue として、DeleteKey の前に出す)
+pub const REG_FLAG_WITH_KEY: u32 = 1 << 7;
+/// キー削除時の値の一覧が上限 (件数/サイズ) で途中までしか取れなかった (DeleteKey に付く)
+pub const REG_FLAG_SNAPSHOT_INCOMPLETE: u32 = 1 << 8;
 
-/// 可変長レコードの先頭。後ろに key (UTF-16) → value_name (UTF-16) → data (バイト列) が続き、
+/// 可変長レコードの先頭。後ろに key (UTF-16) → value_name (UTF-16) → data → old_data (バイト列) が続き、
 /// 全体を 8 バイト境界に揃えた長さが `size`。
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
@@ -276,22 +311,34 @@ pub struct RegEventHeader {
     /// value_name の UTF-16 コードユニット数
     pub value_name_len: u16,
     pub _reserved: u32,
+    /// 変更前の値の型 (REG_FLAG_HAS_OLD のとき)
+    pub old_value_type: u32,
+    /// 後続の old_data のバイト数 (切り詰め後)
+    pub old_data_len: u32,
+    /// 変更前の値の元のサイズ
+    pub old_data_original_len: u32,
+    pub _reserved2: u32,
 }
 
 impl RegEventHeader {
     pub const SIZE: usize = core::mem::size_of::<Self>();
 
     /// ヘッダと可変部からレコード全体のバイト数を求める
-    pub const fn record_size(key_len: usize, value_name_len: usize, data_len: usize) -> usize {
-        (Self::SIZE + (key_len + value_name_len) * 2 + data_len + 7) & !7
+    pub const fn record_size(
+        key_len: usize,
+        value_name_len: usize,
+        data_len: usize,
+        old_data_len: usize,
+    ) -> usize {
+        (Self::SIZE + (key_len + value_name_len) * 2 + data_len + old_data_len + 7) & !7
     }
 }
 
 /// 1 レコードの最大バイト数
 pub const REG_MAX_RECORD: usize =
-    RegEventHeader::record_size(REG_MAX_KEY, REG_MAX_VALUE_NAME, REG_MAX_DATA);
+    RegEventHeader::record_size(REG_MAX_KEY, REG_MAX_VALUE_NAME, REG_MAX_DATA, REG_MAX_DATA);
 
-const _: () = assert!(RegEventHeader::SIZE == 48);
+const _: () = assert!(RegEventHeader::SIZE == 64);
 const _: () = assert!(core::mem::offset_of!(RegEventHeader, timestamp) == 16);
 
 // レイアウトが意図せず変わったらコンパイルエラーにする

@@ -291,6 +291,8 @@ pub struct RegRecord<'a> {
     pub key: &'a [u16],
     pub value_name: &'a [u16],
     pub data: &'a [u8],
+    /// 変更前の値 (REG_FLAG_HAS_OLD のとき)
+    pub old_data: &'a [u8],
 }
 
 /// `RegBuffer` 内のレコードを順に返す。壊れたレコードがあればそこで止まる。
@@ -320,9 +322,10 @@ impl<'a> Iterator for RegRecords<'a> {
         let key_bytes = header.key_len as usize * 2;
         let name_bytes = header.value_name_len as usize * 2;
         let data_len = header.data_len as usize;
+        let old_len = header.old_data_len as usize;
         if !size.is_multiple_of(8)
             || size > self.rest.len()
-            || RegEventHeader::SIZE + key_bytes + name_bytes + data_len > size
+            || RegEventHeader::SIZE + key_bytes + name_bytes + data_len + old_len > size
         {
             return fail(self, format!("invalid record size {size}"));
         }
@@ -335,6 +338,7 @@ impl<'a> Iterator for RegRecords<'a> {
             key: u16s(&body[..key_bytes]),
             value_name: u16s(&body[key_bytes..key_bytes + name_bytes]),
             data: &body[key_bytes + name_bytes..key_bytes + name_bytes + data_len],
+            old_data: &body[key_bytes + name_bytes + data_len..key_bytes + name_bytes + data_len + old_len],
         };
         self.rest = &self.rest[size..];
         Some(Ok(rec))
