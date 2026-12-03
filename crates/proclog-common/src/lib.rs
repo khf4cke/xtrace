@@ -14,11 +14,17 @@ pub const SYMLINK_NAME: &str = r"\DosDevices\ProcLog";
 pub const USER_DEVICE_PATH: &str = r"\\.\ProcLog";
 
 /// プロトコルのバージョン。構造体レイアウトを変えたら上げる。
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// 文字列フィールドの最大長 (UTF-16 コードユニット数)。超えた分は切り詰める。
 pub const MAX_IMAGE_PATH: usize = 520;
 pub const MAX_COMMAND_LINE: usize = 2048;
+/// SID の最大バイト数 (`SECURITY_MAX_SID_SIZE`)
+pub const MAX_SID: usize = 68;
+
+/// `token_flags` のビット
+pub const TOKEN_INFO_VALID: u32 = 1 << 0;
+pub const TOKEN_ELEVATED: u32 = 1 << 1;
 
 // ---- IOCTL ----------------------------------------------------------------
 
@@ -71,6 +77,18 @@ pub struct ProcessEvent {
     pub command_line_len: u16,
     /// 切り詰めが発生したら bit0=image, bit1=cmdline
     pub truncated: u32,
+    // ---- 以下 v2 (Create のみ。新プロセスのプライマリトークンから取得) ----
+    /// `TOKEN_INFO_VALID` | `TOKEN_ELEVATED`
+    pub token_flags: u32,
+    /// Windows のセッション ID (0 = サービス, 1 以上 = ログオンセッション)
+    pub win_session_id: u32,
+    /// 整合性レベルの RID (0x1000 Low / 0x2000 Medium / 0x3000 High / 0x4000 System)
+    pub integrity_rid: u32,
+    /// `user_sid` の有効バイト数 (0 なら取得失敗)
+    pub user_sid_len: u32,
+    /// バイナリ SID
+    pub user_sid: [u8; MAX_SID],
+    pub _reserved2: u32,
     pub image_path: [u16; MAX_IMAGE_PATH],
     pub command_line: [u16; MAX_COMMAND_LINE],
 }
@@ -90,6 +108,12 @@ impl ProcessEvent {
             image_path_len: 0,
             command_line_len: 0,
             truncated: 0,
+            token_flags: 0,
+            win_session_id: 0,
+            integrity_rid: 0,
+            user_sid_len: 0,
+            user_sid: [0; MAX_SID],
+            _reserved2: 0,
             image_path: [0; MAX_IMAGE_PATH],
             command_line: [0; MAX_COMMAND_LINE],
         }
@@ -101,6 +125,10 @@ impl ProcessEvent {
 
     pub fn command_line(&self) -> &[u16] {
         &self.command_line[..(self.command_line_len as usize).min(MAX_COMMAND_LINE)]
+    }
+
+    pub fn user_sid(&self) -> &[u8] {
+        &self.user_sid[..(self.user_sid_len as usize).min(MAX_SID)]
     }
 }
 
@@ -118,8 +146,10 @@ pub struct ReadEventsHeader {
 // レイアウトが意図せず変わったらコンパイルエラーにする
 const _: () = assert!(core::mem::size_of::<ReadEventsHeader>() == 16);
 const _: () = assert!(
-    core::mem::size_of::<ProcessEvent>() == 48 + (MAX_IMAGE_PATH + MAX_COMMAND_LINE) * 2
+    core::mem::size_of::<ProcessEvent>() == 136 + (MAX_IMAGE_PATH + MAX_COMMAND_LINE) * 2
 );
+const _: () = assert!(core::mem::offset_of!(ProcessEvent, user_sid) == 64);
+const _: () = assert!(core::mem::offset_of!(ProcessEvent, image_path) == 136);
 const _: () = assert!(core::mem::offset_of!(ProcessEvent, timestamp) == 32);
 
 /// ASCII 文字列を UTF-16 配列に変換する (カーネル側の UNICODE_STRING 定数用)

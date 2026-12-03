@@ -17,7 +17,7 @@ Windows のプロセス起動/終了をカーネルドライバで捕捉し、SQ
 - [x] フェーズ 2: 最小ドライバ (`PsSetCreateProcessNotifyRoutineEx` → `DbgPrint`)
 - [x] フェーズ 3: デバイス + リングバッファ (1024 件) + IOCTL / 通知イベント、コンソール表示
 - [x] フェーズ 4: SQLite (WAL, バッチ INSERT, `processes` ビュー, `--show`)
-- [ ] フェーズ 5: SID / 整合性レベル / SHA-256 / ドロップ数
+- [x] フェーズ 5: ユーザー SID・アカウント名 / 整合性レベル / 昇格 / セッション ID / SHA-256 (プロトコル v2, スキーマ v2)
 - [ ] フェーズ 6: Windows サービス化
 - [ ] フェーズ 7: Driver Verifier・負荷テスト
 
@@ -77,9 +77,15 @@ cargo build -p proclog-svc
 | `sessions` | アプリの起動 1 回 = 1 行 (開始/終了時刻、ホスト、受信数、ドライバの累計ドロップ数) |
 | `process_events` | 1 イベント = 1 行。`kind` 1=起動 / 2=終了。終了行の `start_id` が対応する起動行を指す |
 | `drop_stats` | ドライバの累計ドロップ数が変化した時刻と値 |
-| `processes` (ビュー) | 1 プロセス = 1 行 (開始/終了時刻、所要 ms、終了コード、パス、コマンドライン) |
+| `processes` (ビュー) | 1 プロセス = 1 行 (開始/終了時刻、所要 ms、終了コード、ユーザー、整合性レベル、パス、コマンドライン、SHA-256) |
 
 - 時刻は `timestamp` (FILETIME, UTC, 100ns) と `time_utc` (文字列) の両方を持つ
+- ユーザー SID・整合性レベル (`integrity`, RID)・昇格 (`elevated`)・Windows セッション (`win_session`) は
+  ドライバが新プロセスのプライマリトークンから取得する (短命なプロセスでも取りこぼさない)
+- `user_name` は SID をアプリ側で `LookupAccountSid` したもの (キャッシュあり)
+- `sha256` はアプリ側で `\\?\GLOBALROOT` + NT パスを開いて計算する。パス・サイズ・更新時刻が同じならキャッシュを使う。
+  ファイルが消えていたりロックされていると NULL
+- スキーマ v1 の DB は起動時に自動で列追加される (`PRAGMA user_version` で管理)
 - `start_id` はアプリが見た範囲でしか紐付かない (アプリ起動前に始まったプロセス、ドロップされた起動イベントは NULL)
 - 例: `SELECT * FROM processes WHERE image_path LIKE '%\powershell.exe' ORDER BY id DESC LIMIT 20;`
 

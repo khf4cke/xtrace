@@ -16,6 +16,7 @@
 
 mod db;
 mod device;
+mod enrich;
 
 use std::{
     path::PathBuf,
@@ -138,11 +139,15 @@ fn main() {
     drop(device);
     match writer.finish() {
         Ok(s) => eprintln!(
-            "proclog-svc: received {total} events, inserted {} in {} batches (session {}), driver dropped_total={}",
+            "proclog-svc: received {total} events, inserted {} in {} batches (session {}), \
+             driver dropped_total={}, sha256 computed={} cached={} failed={}",
             s.inserted,
             s.batches,
             s.session_id,
-            last_dropped.unwrap_or(0)
+            last_dropped.unwrap_or(0),
+            s.hashes_computed,
+            s.hash_cache_hits,
+            s.hash_failed
         ),
         Err(e) => eprintln!("proclog-svc: failed to close session: {e}"),
     }
@@ -211,9 +216,20 @@ fn print_event(ev: &ProcessEvent) {
         let image = String::from_utf16_lossy(ev.image_path());
         let cmdline = String::from_utf16_lossy(ev.command_line());
         let trunc = if ev.truncated != 0 { " (truncated)" } else { "" };
+        let user = enrich::sid_to_string(ev.user_sid()).unwrap_or_else(|| "?".into());
+        let elevated = if ev.token_flags & proclog_common::TOKEN_ELEVATED != 0 {
+            " elevated"
+        } else {
+            ""
+        };
         println!(
             "{time} CREATE pid={} ppid={} creator={}:{} status=0x{:08X} image={image}{trunc}",
             ev.pid, ev.parent_pid, ev.creator_pid, ev.creator_tid, ev.creation_status as u32
+        );
+        println!(
+            "{time}        user={user} integrity={}{elevated} session={}",
+            enrich::integrity_label(ev.integrity_rid),
+            ev.win_session_id
         );
         if !cmdline.is_empty() {
             println!("{time}        cmdline={cmdline}");

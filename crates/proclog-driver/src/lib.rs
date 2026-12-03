@@ -27,22 +27,26 @@ use core::{mem::size_of, ptr};
 
 use proclog_common::{
     EventKind, IOCTL_PROCLOG_READ_EVENTS, IOCTL_PROCLOG_REGISTER_EVENT, MAX_COMMAND_LINE,
-    MAX_IMAGE_PATH, PROTOCOL_VERSION, ProcessEvent, ReadEventsHeader,
+    MAX_IMAGE_PATH, MAX_SID, PROTOCOL_VERSION, ProcessEvent, ReadEventsHeader, TOKEN_ELEVATED,
+    TOKEN_INFO_VALID,
 };
 use wdk_sys::{
-    BOOLEAN, DEVICE_OBJECT, DRIVER_OBJECT, EVENT_MODIFY_STATE, ExEventObjectType,
-    FILE_DEVICE_SECURE_OPEN, FILE_DEVICE_UNKNOWN, HANDLE, IO_NO_INCREMENT, IO_STACK_LOCATION, IRP,
-    IRP_MJ_CLEANUP, IRP_MJ_CLOSE, IRP_MJ_CREATE, IRP_MJ_DEVICE_CONTROL, KGUARDED_MUTEX,
-    LARGE_INTEGER, NTSTATUS, PCUNICODE_STRING, PDEVICE_OBJECT, PDRIVER_OBJECT, PEPROCESS,
-    PFILE_OBJECT, POOL_FLAG_PAGED, PPS_CREATE_NOTIFY_INFO, PRKEVENT, PVOID, STATUS_BUFFER_TOO_SMALL,
-    STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_DEVICE_REQUEST, STATUS_INVALID_PARAMETER,
-    STATUS_SUCCESS, UNICODE_STRING,
+    _MODE, _TOKEN_INFORMATION_CLASS, BOOLEAN, DEVICE_OBJECT, DRIVER_OBJECT, EVENT_MODIFY_STATE,
+    ExEventObjectType, FILE_DEVICE_SECURE_OPEN, FILE_DEVICE_UNKNOWN, HANDLE, IO_NO_INCREMENT,
+    IO_STACK_LOCATION, IRP, IRP_MJ_CLEANUP, IRP_MJ_CLOSE, IRP_MJ_CREATE, IRP_MJ_DEVICE_CONTROL,
+    KGUARDED_MUTEX, LARGE_INTEGER, NTSTATUS, OBJ_KERNEL_HANDLE, PCUNICODE_STRING, PDEVICE_OBJECT,
+    PDRIVER_OBJECT, PEPROCESS, PFILE_OBJECT, POOL_FLAG_PAGED, PPS_CREATE_NOTIFY_INFO, PRKEVENT,
+    PVOID, STATUS_BUFFER_TOO_SMALL, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_DEVICE_REQUEST,
+    STATUS_INVALID_PARAMETER, STATUS_SUCCESS, SeTokenObjectType, TOKEN_ELEVATION,
+    TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, UNICODE_STRING,
     ntddk::{
         DbgPrint, ExAllocatePool2, ExFreePoolWithTag, IoCreateDevice, IoCreateSymbolicLink,
         IoDeleteDevice, IoDeleteSymbolicLink, IofCompleteRequest, KeAcquireGuardedMutex,
         KeInitializeGuardedMutex, KeQuerySystemTimePrecise, KeReleaseGuardedMutex, KeSetEvent,
-        ObReferenceObjectByHandle, ObfDereferenceObject, PsGetProcessExitStatus,
-        PsSetCreateProcessNotifyRoutineEx,
+        ObOpenObjectByPointer, ObReferenceObjectByHandle, ObfDereferenceObject,
+        PsGetProcessExitStatus, PsReferencePrimaryToken, PsSetCreateProcessNotifyRoutineEx,
+        RtlLengthSid, RtlSubAuthorityCountSid, RtlSubAuthoritySid, ZwClose,
+        ZwQueryInformationToken,
     },
 };
 
@@ -202,6 +206,128 @@ unsafe fn complete(irp: *mut IRP, status: NTSTATUS, information: usize) -> NTSTA
     status
 }
 
+// ---- トークン情報 ------------------------------------------------------------
+
+/// 新プロセスのプライマリトークンから取った情報
+struct TokenInfo {
+    flags: u32,
+    session_id: u32,
+    integrity_rid: u32,
+    sid_len: u32,
+    sid: [u8; MAX_SID],
+}
+
+/// `ZwQueryInformationToken` で固定長の値を 1 つ読む
+///
+/// # Safety
+/// `token` は有効なカーネルハンドル。`T` はその情報クラスの出力型と一致すること。
+unsafe fn query_token_fixed<T>(token: HANDLE, class: TOKEN_INFORMATION_CLASS) -> Option<T> {
+    let mut value = core::mem::MaybeUninit::<T>::zeroed();
+    let mut ret = 0u32;
+    let status = unsafe {
+        ZwQueryInformationToken(
+            token,
+            class,
+            value.as_mut_ptr().cast(),
+            size_of::<T>() as u32,
+            &mut ret,
+        )
+    };
+    (status == STATUS_SUCCESS).then(|| unsafe { value.assume_init() })
+}
+
+/// プロセスのユーザー SID・整合性レベル・昇格の有無・セッション ID を取得する。
+/// 失敗した項目は 0 のまま (`flags` に `TOKEN_INFO_VALID` が立たない)。
+///
+/// # Safety
+/// PASSIVE_LEVEL で呼ぶこと。`process` は有効な EPROCESS。
+unsafe fn query_token_info(process: PEPROCESS) -> TokenInfo {
+    let mut info = TokenInfo {
+        flags: 0,
+        session_id: 0,
+        integrity_rid: 0,
+        sid_len: 0,
+        sid: [0; MAX_SID],
+    };
+
+    // トークンへのカーネルハンドルを作る (Zw* はハンドルを要求するため)
+    let token = unsafe { PsReferencePrimaryToken(process) };
+    if token.is_null() {
+        return info;
+    }
+    let mut handle: HANDLE = ptr::null_mut();
+    let status = unsafe {
+        ObOpenObjectByPointer(
+            token,
+            OBJ_KERNEL_HANDLE,
+            ptr::null_mut(),
+            TOKEN_QUERY,
+            *SeTokenObjectType,
+            _MODE::KernelMode as _,
+            &mut handle,
+        )
+    };
+    // PsDereferencePrimaryToken 相当
+    unsafe { ObfDereferenceObject(token) };
+    if status != STATUS_SUCCESS {
+        return info;
+    }
+
+    // TOKEN_USER / TOKEN_MANDATORY_LABEL は SID 本体が後ろに続く可変長。
+    // SID_AND_ATTRIBUTES (16) + SID (最大 68) なので 128 バイトで足りる。
+    let mut buf = [0u64; 16];
+    let mut ret = 0u32;
+    unsafe {
+        if ZwQueryInformationToken(
+            handle,
+            _TOKEN_INFORMATION_CLASS::TokenUser,
+            buf.as_mut_ptr().cast(),
+            size_of_val(&buf) as u32,
+            &mut ret,
+        ) == STATUS_SUCCESS
+        {
+            let sid = (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+            let len = RtlLengthSid(sid) as usize;
+            if len <= MAX_SID {
+                ptr::copy_nonoverlapping(sid.cast::<u8>(), info.sid.as_mut_ptr(), len);
+                info.sid_len = len as u32;
+                info.flags |= TOKEN_INFO_VALID;
+            }
+        }
+
+        if ZwQueryInformationToken(
+            handle,
+            _TOKEN_INFORMATION_CLASS::TokenIntegrityLevel,
+            buf.as_mut_ptr().cast(),
+            size_of_val(&buf) as u32,
+            &mut ret,
+        ) == STATUS_SUCCESS
+        {
+            // 整合性レベル SID (S-1-16-xxxx) の最後のサブ権限が RID
+            let sid = (*buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
+            let count = *RtlSubAuthorityCountSid(sid);
+            if count > 0 {
+                info.integrity_rid = *RtlSubAuthoritySid(sid, (count - 1) as u32);
+            }
+        }
+
+        if let Some(e) =
+            query_token_fixed::<TOKEN_ELEVATION>(handle, _TOKEN_INFORMATION_CLASS::TokenElevation)
+            && e.TokenIsElevated != 0
+        {
+            info.flags |= TOKEN_ELEVATED;
+        }
+        if let Some(s) =
+            query_token_fixed::<u32>(handle, _TOKEN_INFORMATION_CLASS::TokenSessionId)
+        {
+            info.session_id = s;
+        }
+
+        let _ = ZwClose(handle);
+    }
+    info
+}
+
 // ---- 通知コールバック --------------------------------------------------------
 
 /// プロセス作成/終了の通知。作成元スレッドのコンテキスト・PASSIVE_LEVEL で同期的に呼ばれる。
@@ -211,6 +337,12 @@ unsafe extern "C" fn on_process_notify(
     create_info: PPS_CREATE_NOTIFY_INFO,
 ) {
     let timestamp = now_filetime();
+    // トークン照会はロックの外で行う (Zw* 呼び出しで時間がかかり得るため)
+    let token = if create_info.is_null() {
+        None
+    } else {
+        Some(unsafe { query_token_info(process) })
+    };
     let mut guard = unsafe { Locked::acquire() };
     let st = guard.get();
     if st.ring.is_null() {
@@ -247,6 +379,13 @@ unsafe extern "C" fn on_process_notify(
             let (n, t2) = unsafe { copy_unicode(info.CommandLine, &mut ev.command_line) };
             ev.command_line_len = n;
             ev.truncated = (t1 as u32) | ((t2 as u32) << 1);
+            if let Some(t) = &token {
+                ev.token_flags = t.flags;
+                ev.win_session_id = t.session_id;
+                ev.integrity_rid = t.integrity_rid;
+                ev.user_sid_len = t.sid_len;
+                ev.user_sid = t.sid;
+            }
         }
         None => {
             ev.kind = EventKind::Exit as u32;
