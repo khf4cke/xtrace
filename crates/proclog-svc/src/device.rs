@@ -14,6 +14,7 @@ use windows_sys::Win32::{
     Storage::FileSystem::{CreateFileW, OPEN_EXISTING},
     System::{
         IO::DeviceIoControl,
+        SystemInformation::GetSystemTimePreciseAsFileTime,
         Threading::{CreateEventW, WaitForSingleObject},
         Time::FileTimeToSystemTime,
     },
@@ -184,6 +185,13 @@ impl EventBuffer {
         };
         Ok((header, events))
     }
+}
+
+/// 現在時刻 (FILETIME, UTC)。ドライバの `KeQuerySystemTimePrecise` と同じ基準。
+pub fn filetime_now() -> i64 {
+    let mut ft: FILETIME = unsafe { std::mem::zeroed() };
+    unsafe { GetSystemTimePreciseAsFileTime(&mut ft) };
+    ((ft.dwHighDateTime as i64) << 32) | ft.dwLowDateTime as i64
 }
 
 /// FILETIME (UTC, 100ns 単位) を `YYYY-MM-DD HH:MM:SS.mmmZ` にする

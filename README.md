@@ -16,7 +16,7 @@ Windows のプロセス起動/終了をカーネルドライバで捕捉し、SQ
 
 - [x] フェーズ 2: 最小ドライバ (`PsSetCreateProcessNotifyRoutineEx` → `DbgPrint`)
 - [x] フェーズ 3: デバイス + リングバッファ (1024 件) + IOCTL / 通知イベント、コンソール表示
-- [ ] フェーズ 4: SQLite (WAL, バッチ INSERT)
+- [x] フェーズ 4: SQLite (WAL, バッチ INSERT, `processes` ビュー, `--show`)
 - [ ] フェーズ 5: SID / 整合性レベル / SHA-256 / ドロップ数
 - [ ] フェーズ 6: Windows サービス化
 - [ ] フェーズ 7: Driver Verifier・負荷テスト
@@ -59,12 +59,29 @@ cargo build -p proclog-svc
 .\scripts\vm-unload.ps1            # -Delete でサービス登録も削除
 ```
 
-イベントの表示 (管理者で実行):
+記録 (管理者で実行):
 
 ```powershell
-.\package\proclog-svc.exe                 # Ctrl+C まで
-.\package\proclog-svc.exe --duration 10   # 10 秒で終了
+.\package\proclog-svc.exe                            # Ctrl+C まで記録 (受信イベントも表示)
+.\package\proclog-svc.exe --quiet --duration 10      # 表示なしで 10 秒記録
+.\package\proclog-svc.exe --db C:\work\test.db       # DB の場所を変える
+.\package\proclog-svc.exe --show 20                  # DB の直近 20 プロセスを表示
 ```
+
+既定の DB は `C:\ProgramData\proclog\proclog.db`。
+
+### DB スキーマ
+
+| テーブル / ビュー | 内容 |
+|---|---|
+| `sessions` | アプリの起動 1 回 = 1 行 (開始/終了時刻、ホスト、受信数、ドライバの累計ドロップ数) |
+| `process_events` | 1 イベント = 1 行。`kind` 1=起動 / 2=終了。終了行の `start_id` が対応する起動行を指す |
+| `drop_stats` | ドライバの累計ドロップ数が変化した時刻と値 |
+| `processes` (ビュー) | 1 プロセス = 1 行 (開始/終了時刻、所要 ms、終了コード、パス、コマンドライン) |
+
+- 時刻は `timestamp` (FILETIME, UTC, 100ns) と `time_utc` (文字列) の両方を持つ
+- `start_id` はアプリが見た範囲でしか紐付かない (アプリ起動前に始まったプロセス、ドロップされた起動イベントは NULL)
+- 例: `SELECT * FROM processes WHERE image_path LIKE '%\powershell.exe' ORDER BY id DESC LIMIT 20;`
 
 DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だけが出る。
 

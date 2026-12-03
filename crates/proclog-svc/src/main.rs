@@ -1,24 +1,59 @@
-//! proclog ユーザーモード側 (フェーズ 3: コンソール表示)
+//! proclog ユーザーモード側 (フェーズ 4: SQLite 保存)
 //!
 //! `\\.\ProcLog` を開き、自動リセット Event をドライバに登録して、
-//! シグナルされるたびに `IOCTL_PROCLOG_READ_EVENTS` で溜まったイベントを取り出して表示する。
+//! シグナルされるたびに `IOCTL_PROCLOG_READ_EVENTS` で溜まったイベントを取り出し、
+//! SQLite (WAL) に書き込む。
 //!
 //! 使い方 (管理者で実行):
-//!   proclog-svc.exe                 Ctrl+C まで表示し続ける
-//!   proclog-svc.exe --duration 10   10 秒で終了 (SSH からのテスト用)
+//!   proclog-svc.exe [--db PATH] [--duration SECONDS] [--quiet]
+//!       Ctrl+C (または --duration 経過) まで記録する。既定では受信したイベントも表示する。
+//!   proclog-svc.exe --show N [--db PATH]
+//!       DB の直近 N プロセスを表示して終了する。
 //!
-//! フェーズ 4: SQLite (WAL) へバッチ INSERT / フェーズ 6: Windows サービス化
+//! 既定の DB: C:\ProgramData\proclog\proclog.db
+//!
+//! フェーズ 6: Windows サービス化
 
+mod db;
 mod device;
 
-use std::time::{Duration, Instant};
+use std::{
+    path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
+};
 
 use proclog_common::{EventKind, ProcessEvent};
+use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
 
-use crate::device::{Device, WaitResult};
+use crate::{
+    db::DbWriter,
+    device::{Device, WaitResult},
+};
+
+const DEFAULT_DB: &str = r"C:\ProgramData\proclog\proclog.db";
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+struct Args {
+    db: PathBuf,
+    duration: Option<Duration>,
+    quiet: bool,
+    show: Option<u32>,
+}
 
 fn main() {
-    let duration = parse_args();
+    let args = parse_args();
+
+    if let Some(n) = args.show {
+        if let Err(e) = db::show_recent(&args.db, n) {
+            eprintln!("failed to read {}: {e}", args.db.display());
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    install_ctrl_handler();
 
     let device = match Device::open() {
         Ok(d) => d,
@@ -28,27 +63,36 @@ fn main() {
             std::process::exit(1);
         }
     };
+    let writer = match DbWriter::start(&args.db) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("failed to open database {}: {e}", args.db.display());
+            std::process::exit(1);
+        }
+    };
     eprintln!(
-        "proclog-svc: connected to {} (protocol v{}){}",
+        "proclog-svc: connected to {} (protocol v{}), db={}{}",
         proclog_common::USER_DEVICE_PATH,
         proclog_common::PROTOCOL_VERSION,
-        duration.map(|d| format!(", exit after {}s", d.as_secs())).unwrap_or_default()
+        args.db.display(),
+        args.duration
+            .map(|d| format!(", exit after {}s", d.as_secs()))
+            .unwrap_or_default()
     );
 
     let start = Instant::now();
     let mut buf = device::EventBuffer::new(64);
-    let mut last_dropped = 0u64;
+    let mut last_dropped = None::<u64>;
     let mut total = 0u64;
 
-    loop {
-        let remaining = match duration {
-            Some(d) => match d.checked_sub(start.elapsed()) {
-                Some(r) => r,
-                None => break,
-            },
-            None => Duration::from_secs(3600),
-        };
-        match device.wait(remaining.min(Duration::from_secs(1))) {
+    'outer: while !STOP.load(Ordering::Relaxed) {
+        if let Some(d) = args.duration
+            && start.elapsed() >= d
+        {
+            break;
+        }
+        // 1 秒ごとに起きて停止要求を確認する
+        match device.wait(Duration::from_secs(1)) {
             Ok(WaitResult::Signaled | WaitResult::Timeout) => {}
             Err(e) => {
                 eprintln!("wait failed: {e}");
@@ -62,19 +106,26 @@ fn main() {
                 Ok(r) => r,
                 Err(e) => {
                     eprintln!("read failed: {e}");
-                    std::process::exit(1);
+                    break 'outer;
                 }
             };
-            if header.dropped_total != last_dropped {
-                eprintln!(
-                    "!! driver dropped {} events (total {})",
-                    header.dropped_total - last_dropped,
-                    header.dropped_total
-                );
-                last_dropped = header.dropped_total;
+            if last_dropped != Some(header.dropped_total) {
+                // 初回は値を記録するだけ (前回セッション以前のドロップも含む累計なので)
+                if let Some(prev) = last_dropped {
+                    eprintln!(
+                        "!! driver dropped {} events (total {})",
+                        header.dropped_total - prev,
+                        header.dropped_total
+                    );
+                }
+                writer.dropped(header.dropped_total);
+                last_dropped = Some(header.dropped_total);
             }
             for ev in events {
-                print_event(ev);
+                writer.push(ev);
+                if !args.quiet {
+                    print_event(ev);
+                }
             }
             total += events.len() as u64;
             if events.is_empty() {
@@ -82,33 +133,75 @@ fn main() {
             }
         }
     }
-    eprintln!("proclog-svc: received {total} events, dropped {last_dropped}");
+
+    // デバイスを先に閉じてから DB を閉じる
+    drop(device);
+    match writer.finish() {
+        Ok(s) => eprintln!(
+            "proclog-svc: received {total} events, inserted {} in {} batches (session {}), driver dropped_total={}",
+            s.inserted,
+            s.batches,
+            s.session_id,
+            last_dropped.unwrap_or(0)
+        ),
+        Err(e) => eprintln!("proclog-svc: failed to close session: {e}"),
+    }
 }
 
-fn parse_args() -> Option<Duration> {
-    let mut args = std::env::args().skip(1);
-    let mut duration = None;
-    while let Some(a) = args.next() {
+/// Ctrl+C / Ctrl+Break / コンソールを閉じた時に STOP を立てる
+fn install_ctrl_handler() {
+    unsafe extern "system" fn handler(_ctrl_type: u32) -> i32 {
+        STOP.store(true, Ordering::Relaxed);
+        1 // 処理した (プロセスを即終了させない)
+    }
+    unsafe { SetConsoleCtrlHandler(Some(handler), 1) };
+}
+
+fn parse_args() -> Args {
+    let mut it = std::env::args().skip(1);
+    let mut args = Args {
+        db: PathBuf::from(DEFAULT_DB),
+        duration: None,
+        quiet: false,
+        show: None,
+    };
+    while let Some(a) = it.next() {
         match a.as_str() {
+            "--db" => {
+                args.db = it
+                    .next()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| usage("--db needs a path"))
+            }
             "--duration" => {
-                let secs: u64 = args
+                let secs: u64 = it
                     .next()
                     .and_then(|s| s.parse().ok())
                     .unwrap_or_else(|| usage("--duration needs seconds"));
-                duration = Some(Duration::from_secs(secs));
+                args.duration = Some(Duration::from_secs(secs));
             }
+            "--show" => {
+                args.show = Some(
+                    it.next()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or_else(|| usage("--show needs a count")),
+                )
+            }
+            "-q" | "--quiet" => args.quiet = true,
             "-h" | "--help" => usage(""),
             other => usage(&format!("unknown argument: {other}")),
         }
     }
-    duration
+    args
 }
 
 fn usage(msg: &str) -> ! {
     if !msg.is_empty() {
         eprintln!("{msg}");
     }
-    eprintln!("usage: proclog-svc [--duration SECONDS]");
+    eprintln!("usage: proclog-svc [--db PATH] [--duration SECONDS] [--quiet]");
+    eprintln!("       proclog-svc --show N [--db PATH]");
+    eprintln!("default db: {DEFAULT_DB}");
     std::process::exit(2);
 }
 
