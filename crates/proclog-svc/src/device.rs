@@ -1,0 +1,203 @@
+//! `\\.\ProcLog` デバイスとの通信 (Win32 API の薄いラッパ)
+
+use std::{io, mem::size_of, ptr, time::Duration};
+
+use proclog_common::{
+    IOCTL_PROCLOG_READ_EVENTS, IOCTL_PROCLOG_REGISTER_EVENT, PROTOCOL_VERSION, ProcessEvent,
+    ReadEventsHeader, USER_DEVICE_PATH,
+};
+use windows_sys::Win32::{
+    Foundation::{
+        CloseHandle, FILETIME, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+        SYSTEMTIME, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    },
+    Storage::FileSystem::{CreateFileW, OPEN_EXISTING},
+    System::{
+        IO::DeviceIoControl,
+        Threading::{CreateEventW, WaitForSingleObject},
+        Time::FileTimeToSystemTime,
+    },
+};
+
+/// 所有権付きの HANDLE
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+pub struct Device {
+    // フィールドの drop 順: event → file (ファイルを閉じるとドライバ側で Event 参照が解放される)
+    event: OwnedHandle,
+    file: OwnedHandle,
+}
+
+pub enum WaitResult {
+    Signaled,
+    Timeout,
+}
+
+impl Device {
+    /// デバイスを開き、自動リセット Event を作ってドライバに登録する
+    pub fn open() -> io::Result<Self> {
+        let path: Vec<u16> = USER_DEVICE_PATH.encode_utf16().chain([0]).collect();
+        let file = unsafe {
+            CreateFileW(
+                path.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                0,
+                ptr::null(),
+                OPEN_EXISTING,
+                0,
+                ptr::null_mut(),
+            )
+        };
+        if file == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let file = OwnedHandle(file);
+
+        // bManualReset = FALSE (自動リセット), bInitialState = FALSE
+        let event = unsafe { CreateEventW(ptr::null(), 0, 0, ptr::null()) };
+        if event.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let event = OwnedHandle(event);
+
+        let handle_value: u64 = event.0 as usize as u64;
+        ioctl(
+            file.0,
+            IOCTL_PROCLOG_REGISTER_EVENT,
+            (&raw const handle_value).cast(),
+            size_of::<u64>(),
+            ptr::null_mut(),
+            0,
+        )?;
+
+        Ok(Self { event, file })
+    }
+
+    /// 新着イベントの通知を待つ
+    pub fn wait(&self, timeout: Duration) -> io::Result<WaitResult> {
+        let ms = timeout.as_millis().min(u32::MAX as u128 - 1) as u32;
+        match unsafe { WaitForSingleObject(self.event.0, ms) } {
+            WAIT_OBJECT_0 => Ok(WaitResult::Signaled),
+            WAIT_TIMEOUT => Ok(WaitResult::Timeout),
+            WAIT_FAILED => Err(io::Error::last_os_error()),
+            other => Err(io::Error::other(format!("unexpected wait result {other}"))),
+        }
+    }
+
+    /// 溜まっているイベントを `buf` に入るだけ取り出す
+    pub fn read_events<'a>(
+        &self,
+        buf: &'a mut EventBuffer,
+    ) -> io::Result<(ReadEventsHeader, &'a [ProcessEvent])> {
+        let returned = ioctl(
+            self.file.0,
+            IOCTL_PROCLOG_READ_EVENTS,
+            ptr::null(),
+            0,
+            buf.as_mut_ptr(),
+            buf.byte_len(),
+        )?;
+        buf.parse(returned)
+    }
+}
+
+fn ioctl(
+    file: HANDLE,
+    code: u32,
+    input: *const u8,
+    input_len: usize,
+    output: *mut u8,
+    output_len: usize,
+) -> io::Result<usize> {
+    let mut returned = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            file,
+            code,
+            input.cast(),
+            input_len as u32,
+            output.cast(),
+            output_len as u32,
+            &mut returned,
+            ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(returned as usize)
+}
+
+/// `ReadEventsHeader` + `ProcessEvent` × N を受け取る、8 バイト境界に揃えたバッファ
+pub struct EventBuffer {
+    storage: Vec<u64>,
+    capacity: usize,
+}
+
+impl EventBuffer {
+    const HDR: usize = size_of::<ReadEventsHeader>();
+    const EV: usize = size_of::<ProcessEvent>();
+
+    pub fn new(capacity: usize) -> Self {
+        let bytes = Self::HDR + capacity * Self::EV;
+        Self {
+            storage: vec![0u64; bytes.div_ceil(8)],
+            capacity,
+        }
+    }
+
+    fn byte_len(&self) -> usize {
+        Self::HDR + self.capacity * Self::EV
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.storage.as_mut_ptr().cast()
+    }
+
+    fn parse(&self, returned: usize) -> io::Result<(ReadEventsHeader, &[ProcessEvent])> {
+        if returned < Self::HDR {
+            return Err(io::Error::other(format!("short read: {returned} bytes")));
+        }
+        let base = self.storage.as_ptr().cast::<u8>();
+        // SAFETY: storage は 8 バイト境界、ヘッダ 16 バイトの後ろも 8 バイト境界
+        let header = unsafe { base.cast::<ReadEventsHeader>().read() };
+        if header.version != PROTOCOL_VERSION {
+            return Err(io::Error::other(format!(
+                "protocol mismatch: driver v{}, app v{PROTOCOL_VERSION}",
+                header.version
+            )));
+        }
+        let count = header.count as usize;
+        if count > self.capacity || Self::HDR + count * Self::EV > returned {
+            return Err(io::Error::other(format!(
+                "invalid count {count} for {returned} bytes"
+            )));
+        }
+        let events = unsafe {
+            std::slice::from_raw_parts(base.add(Self::HDR).cast::<ProcessEvent>(), count)
+        };
+        Ok((header, events))
+    }
+}
+
+/// FILETIME (UTC, 100ns 単位) を `YYYY-MM-DD HH:MM:SS.mmmZ` にする
+pub fn format_filetime(ft: i64) -> String {
+    let ft = FILETIME {
+        dwLowDateTime: ft as u32,
+        dwHighDateTime: (ft >> 32) as u32,
+    };
+    let mut st: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    if unsafe { FileTimeToSystemTime(&ft, &mut st) } == 0 {
+        return "????-??-?? ??:??:??".into();
+    }
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}Z",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds
+    )
+}

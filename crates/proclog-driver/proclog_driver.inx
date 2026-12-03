@@ -1,0 +1,50 @@
+;
+; proclog_driver.inf
+; Primitive (non-PnP) kernel driver. 開発中は sc create/start で直接ロードするため、
+; この INF はパッケージング (stampinf/inf2cat/署名) を通すためのもの。
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+CatalogFile = proclog_driver.cat
+DriverVer   =
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[DefaultInstall.NTamd64]
+CopyFiles = ProcLog.CopyFiles
+
+[DefaultInstall.NTamd64.Services]
+AddService = ProcLog, , ProcLog.Service
+
+[DefaultUninstall.NTamd64]
+LegacyUninstall = 1
+
+[DefaultUninstall.NTamd64.Services]
+DelService = ProcLog, 0x200
+
+[ProcLog.CopyFiles]
+proclog_driver.sys
+
+[ProcLog.Service]
+DisplayName   = %ServiceDesc%
+ServiceType   = 1 ; SERVICE_KERNEL_DRIVER
+StartType     = 3 ; SERVICE_DEMAND_START
+ErrorControl  = 1 ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\proclog_driver.sys
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+proclog_driver.sys = 1,,
+
+[Strings]
+ProviderName = "proclog"
+ServiceDesc  = "ProcLog process event driver"
+DiskName     = "proclog Installation Disk"

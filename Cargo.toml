@@ -1,0 +1,26 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/proclog-common",
+    "crates/proclog-driver",
+    "crates/proclog-svc",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+proclog-common = { path = "crates/proclog-common" }
+
+# カーネルモードでは unwinding できないため abort にする（ユーザーモード側も合わせる）
+[profile.dev]
+panic = "abort"
+
+# wdk-sys は生成コードが巨大 (~7MB) で、デバッグ情報付きだと rustc がメモリ不足で落ちることがある
+[profile.dev.package.wdk-sys]
+debug = 0
+
+[profile.release]
+panic = "abort"

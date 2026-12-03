@@ -1,0 +1,3 @@
+[build]
+# windows-drivers-rs の要件: CRT を静的リンク
+rustflags = ["-C", "target-feature=+crt-static"]

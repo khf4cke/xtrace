@@ -1,0 +1,510 @@
+//! proclog カーネルドライバ (フェーズ 3)
+//!
+//! - `PsSetCreateProcessNotifyRoutineEx` でプロセスの起動/終了を受け取る
+//! - 固定長 `ProcessEvent` をリングバッファ (ページプール, 上限 `QUEUE_CAPACITY`) に積む
+//!   - あふれたら最古のイベントを捨てて `dropped` を数える
+//! - `\Device\ProcLog` (`\\.\ProcLog`) の IOCTL でユーザーモードに渡す
+//!   - `IOCTL_PROCLOG_REGISTER_EVENT`: ユーザーの Event ハンドルを登録 → 新着時に KeSetEvent
+//!   - `IOCTL_PROCLOG_READ_EVENTS`: 溜まったイベントをまとめて取り出す
+//!
+//! ロックは KGUARDED_MUTEX (IRQL は PASSIVE のまま)。通知コールバックも IOCTL も
+//! PASSIVE_LEVEL で呼ばれ、ImageFileName などはページング可能なメモリにあり得るので
+//! スピンロック (DISPATCH_LEVEL) ではなくこちらを使う。
+
+#![no_std]
+
+#[cfg(not(test))]
+extern crate wdk_panic;
+
+#[cfg(not(test))]
+use wdk_alloc::WdkAllocator;
+
+#[cfg(not(test))]
+#[global_allocator]
+static GLOBAL_ALLOCATOR: WdkAllocator = WdkAllocator;
+
+use core::{mem::size_of, ptr};
+
+use proclog_common::{
+    EventKind, IOCTL_PROCLOG_READ_EVENTS, IOCTL_PROCLOG_REGISTER_EVENT, MAX_COMMAND_LINE,
+    MAX_IMAGE_PATH, PROTOCOL_VERSION, ProcessEvent, ReadEventsHeader,
+};
+use wdk_sys::{
+    BOOLEAN, DEVICE_OBJECT, DRIVER_OBJECT, EVENT_MODIFY_STATE, ExEventObjectType,
+    FILE_DEVICE_SECURE_OPEN, FILE_DEVICE_UNKNOWN, HANDLE, IO_NO_INCREMENT, IO_STACK_LOCATION, IRP,
+    IRP_MJ_CLEANUP, IRP_MJ_CLOSE, IRP_MJ_CREATE, IRP_MJ_DEVICE_CONTROL, KGUARDED_MUTEX,
+    LARGE_INTEGER, NTSTATUS, PCUNICODE_STRING, PDEVICE_OBJECT, PDRIVER_OBJECT, PEPROCESS,
+    PFILE_OBJECT, POOL_FLAG_PAGED, PPS_CREATE_NOTIFY_INFO, PRKEVENT, PVOID, STATUS_BUFFER_TOO_SMALL,
+    STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_DEVICE_REQUEST, STATUS_INVALID_PARAMETER,
+    STATUS_SUCCESS, UNICODE_STRING,
+    ntddk::{
+        DbgPrint, ExAllocatePool2, ExFreePoolWithTag, IoCreateDevice, IoCreateSymbolicLink,
+        IoDeleteDevice, IoDeleteSymbolicLink, IofCompleteRequest, KeAcquireGuardedMutex,
+        KeInitializeGuardedMutex, KeQuerySystemTimePrecise, KeReleaseGuardedMutex, KeSetEvent,
+        ObReferenceObjectByHandle, ObfDereferenceObject, PsGetProcessExitStatus,
+        PsSetCreateProcessNotifyRoutineEx,
+    },
+};
+
+const TRUE: BOOLEAN = 1;
+const FALSE: BOOLEAN = 0;
+
+/// リングバッファのイベント数。1 件 ~5KB なので 1024 件で ~5MB (ページプール)。
+const QUEUE_CAPACITY: usize = 1024;
+/// プールタグ (poolmon / !pool で "PLog" と表示される)
+const POOL_TAG: u32 = u32::from_le_bytes(*b"PLog");
+
+const DEVICE_NAME_STR: &str = proclog_common::DEVICE_NAME;
+const SYMLINK_NAME_STR: &str = proclog_common::SYMLINK_NAME;
+static DEVICE_NAME_W: [u16; DEVICE_NAME_STR.len()] =
+    proclog_common::ascii_to_utf16(DEVICE_NAME_STR);
+static SYMLINK_NAME_W: [u16; SYMLINK_NAME_STR.len()] =
+    proclog_common::ascii_to_utf16(SYMLINK_NAME_STR);
+
+// ---- グローバル状態 ---------------------------------------------------------
+
+struct State {
+    /// `ring`/`head`/`len`/`dropped`/`event`/`event_owner` を保護する
+    mutex: KGUARDED_MUTEX,
+    /// `QUEUE_CAPACITY` 個の `ProcessEvent` (ページプール)
+    ring: *mut ProcessEvent,
+    /// 最古のイベントの位置
+    head: usize,
+    /// 溜まっている件数
+    len: usize,
+    /// 累計ドロップ数
+    dropped: u64,
+    /// 登録済みのユーザー Event (参照カウントを 1 つ保持)
+    event: PRKEVENT,
+    /// `event` を登録したハンドルの FILE_OBJECT (クローズ時に解放するため)
+    event_owner: PFILE_OBJECT,
+    device: PDEVICE_OBJECT,
+    symlink_created: bool,
+    callback_registered: bool,
+}
+
+// 通知コールバックはコンテキスト引数を持たないのでグローバルに置く。
+// ドライバイメージのデータセクションは非ページなので KGUARDED_MUTEX を置いてよい。
+static mut STATE: State = State {
+    // SAFETY: KGUARDED_MUTEX は C の POD。DriverEntry で KeInitializeGuardedMutex する。
+    mutex: unsafe { core::mem::zeroed() },
+    ring: ptr::null_mut(),
+    head: 0,
+    len: 0,
+    dropped: 0,
+    event: ptr::null_mut(),
+    event_owner: ptr::null_mut(),
+    device: ptr::null_mut(),
+    symlink_created: false,
+    callback_registered: false,
+};
+
+/// グローバル状態への生ポインタ
+#[inline]
+fn state() -> *mut State {
+    &raw mut STATE
+}
+
+/// KGUARDED_MUTEX の RAII ガード。保持中は `&mut State` を安全に使える。
+struct Locked {
+    st: *mut State,
+}
+
+impl Locked {
+    /// # Safety
+    /// IRQL <= APC_LEVEL で呼ぶこと。DriverEntry で mutex 初期化済みであること。
+    unsafe fn acquire() -> Self {
+        let st = state();
+        unsafe { KeAcquireGuardedMutex(&raw mut (*st).mutex) };
+        Self { st }
+    }
+
+    fn get(&mut self) -> &mut State {
+        // SAFETY: mutex を保持している間は排他
+        unsafe { &mut *self.st }
+    }
+}
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        unsafe { KeReleaseGuardedMutex(&raw mut (*self.st).mutex) };
+    }
+}
+
+// ---- ヘルパ ----------------------------------------------------------------
+
+#[inline]
+fn handle_to_u32(h: HANDLE) -> u32 {
+    h as usize as u32
+}
+
+/// UNICODE_STRING をメモリ上で参照する (Buffer は読み取り専用で使われる前提)
+fn unicode_string(buf: &'static [u16]) -> UNICODE_STRING {
+    let bytes = (buf.len() * 2) as u16;
+    UNICODE_STRING {
+        Length: bytes,
+        MaximumLength: bytes,
+        Buffer: buf.as_ptr().cast_mut(),
+    }
+}
+
+/// UNICODE_STRING を固定長配列にコピーし、(文字数, 切り詰めたか) を返す
+///
+/// # Safety
+/// `src` は NULL か、有効な UNICODE_STRING を指すこと
+unsafe fn copy_unicode(src: PCUNICODE_STRING, dst: &mut [u16]) -> (u16, bool) {
+    let Some(s) = (unsafe { src.as_ref() }) else {
+        return (0, false);
+    };
+    if s.Buffer.is_null() {
+        return (0, false);
+    }
+    let chars = (s.Length / 2) as usize;
+    let n = chars.min(dst.len());
+    unsafe { ptr::copy_nonoverlapping(s.Buffer, dst.as_mut_ptr(), n) };
+    (n as u16, chars > n)
+}
+
+fn now_filetime() -> i64 {
+    let mut t: LARGE_INTEGER = unsafe { core::mem::zeroed() };
+    unsafe {
+        KeQuerySystemTimePrecise(&mut t);
+        t.QuadPart
+    }
+}
+
+/// `IoGetCurrentIrpStackLocation` 相当 (C ではインライン関数なのでバインディングがない)
+///
+/// # Safety
+/// `irp` は有効な IRP であること
+#[inline]
+unsafe fn current_stack(irp: *mut IRP) -> *mut IO_STACK_LOCATION {
+    unsafe {
+        (*irp)
+            .Tail
+            .Overlay
+            .__bindgen_anon_2
+            .__bindgen_anon_1
+            .CurrentStackLocation
+    }
+}
+
+/// `IoCompleteRequest` 相当
+///
+/// # Safety
+/// `irp` は有効で、まだ完了していないこと
+unsafe fn complete(irp: *mut IRP, status: NTSTATUS, information: usize) -> NTSTATUS {
+    unsafe {
+        (*irp).IoStatus.__bindgen_anon_1.Status = status;
+        (*irp).IoStatus.Information = information as _;
+        IofCompleteRequest(irp, IO_NO_INCREMENT as _);
+    }
+    status
+}
+
+// ---- 通知コールバック --------------------------------------------------------
+
+/// プロセス作成/終了の通知。作成元スレッドのコンテキスト・PASSIVE_LEVEL で同期的に呼ばれる。
+unsafe extern "C" fn on_process_notify(
+    process: PEPROCESS,
+    process_id: HANDLE,
+    create_info: PPS_CREATE_NOTIFY_INFO,
+) {
+    let timestamp = now_filetime();
+    let mut guard = unsafe { Locked::acquire() };
+    let st = guard.get();
+    if st.ring.is_null() {
+        return;
+    }
+
+    // あふれたら最古を捨てる
+    if st.len == QUEUE_CAPACITY {
+        st.head = (st.head + 1) % QUEUE_CAPACITY;
+        st.len -= 1;
+        st.dropped += 1;
+    }
+    let idx = (st.head + st.len) % QUEUE_CAPACITY;
+    st.len += 1;
+
+    // SAFETY: idx < QUEUE_CAPACITY。前回の内容がユーザーに漏れないようゼロクリアしてから埋める。
+    let ev = unsafe {
+        let p = st.ring.add(idx);
+        ptr::write_bytes(p, 0, 1);
+        &mut *p
+    };
+    ev.pid = handle_to_u32(process_id);
+    ev.timestamp = timestamp;
+
+    match unsafe { create_info.as_ref() } {
+        Some(info) => {
+            ev.kind = EventKind::Create as u32;
+            ev.parent_pid = handle_to_u32(info.ParentProcessId);
+            ev.creator_pid = handle_to_u32(info.CreatingThreadId.UniqueProcess);
+            ev.creator_tid = handle_to_u32(info.CreatingThreadId.UniqueThread);
+            ev.creation_status = info.CreationStatus;
+            let (n, t1) = unsafe { copy_unicode(info.ImageFileName, &mut ev.image_path) };
+            ev.image_path_len = n;
+            let (n, t2) = unsafe { copy_unicode(info.CommandLine, &mut ev.command_line) };
+            ev.command_line_len = n;
+            ev.truncated = (t1 as u32) | ((t2 as u32) << 1);
+        }
+        None => {
+            ev.kind = EventKind::Exit as u32;
+            ev.exit_status = unsafe { PsGetProcessExitStatus(process) };
+        }
+    }
+
+    if !st.event.is_null() {
+        unsafe { KeSetEvent(st.event, 0, FALSE) };
+    }
+}
+
+// ---- ディスパッチ -----------------------------------------------------------
+
+unsafe extern "C" fn dispatch_create_close(_dev: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTSTATUS {
+    unsafe { complete(irp, STATUS_SUCCESS, 0) }
+}
+
+/// ハンドルのクローズ (最後のハンドル) 時。登録された Event を解放する。
+unsafe extern "C" fn dispatch_cleanup(_dev: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTSTATUS {
+    let file_object = unsafe { (*current_stack(irp)).FileObject };
+    {
+        let mut guard = unsafe { Locked::acquire() };
+        let st = guard.get();
+        if !st.event.is_null() && st.event_owner == file_object {
+            unsafe { ObfDereferenceObject(st.event.cast()) };
+            st.event = ptr::null_mut();
+            st.event_owner = ptr::null_mut();
+        }
+    }
+    unsafe { complete(irp, STATUS_SUCCESS, 0) }
+}
+
+unsafe extern "C" fn dispatch_device_control(
+    _dev: *mut DEVICE_OBJECT,
+    irp: *mut IRP,
+) -> NTSTATUS {
+    let stack = unsafe { &*current_stack(irp) };
+    let params = unsafe { stack.Parameters.DeviceIoControl };
+    let in_len = params.InputBufferLength as usize;
+    let out_len = params.OutputBufferLength as usize;
+    // METHOD_BUFFERED: 入出力とも SystemBuffer (max(in, out) バイト)
+    let buf = unsafe { (*irp).AssociatedIrp.SystemBuffer };
+
+    let (status, info) = match params.IoControlCode {
+        IOCTL_PROCLOG_REGISTER_EVENT => unsafe { ioctl_register_event(irp, stack, buf, in_len) },
+        IOCTL_PROCLOG_READ_EVENTS => unsafe { ioctl_read_events(buf, out_len) },
+        _ => (STATUS_INVALID_DEVICE_REQUEST, 0),
+    };
+    unsafe { complete(irp, status, info) }
+}
+
+/// 入力の u64 をユーザーの Event ハンドルとして参照し、通知先として登録する。
+/// METHOD_BUFFERED の IOCTL は呼び出し元プロセスのコンテキストで届くので、ここでハンドルを解決できる。
+unsafe fn ioctl_register_event(
+    irp: *mut IRP,
+    stack: &IO_STACK_LOCATION,
+    buf: PVOID,
+    in_len: usize,
+) -> (NTSTATUS, usize) {
+    if buf.is_null() || in_len < size_of::<u64>() {
+        return (STATUS_INVALID_PARAMETER, 0);
+    }
+    let handle = unsafe { buf.cast::<u64>().read_unaligned() } as usize as HANDLE;
+
+    let mut object: PVOID = ptr::null_mut();
+    let status = unsafe {
+        ObReferenceObjectByHandle(
+            handle,
+            EVENT_MODIFY_STATE,
+            *ExEventObjectType, // Event 以外のハンドルは拒否される
+            (*irp).RequestorMode,
+            &mut object,
+            ptr::null_mut(),
+        )
+    };
+    if status != STATUS_SUCCESS {
+        return (status, 0);
+    }
+
+    let old = {
+        let mut guard = unsafe { Locked::acquire() };
+        let st = guard.get();
+        let old = st.event;
+        st.event = object.cast();
+        st.event_owner = stack.FileObject;
+        // 既に溜まっていればすぐ知らせる
+        if st.len > 0 {
+            unsafe { KeSetEvent(st.event, 0, FALSE) };
+        }
+        old
+    };
+    if !old.is_null() {
+        unsafe { ObfDereferenceObject(old.cast()) };
+    }
+    (STATUS_SUCCESS, 0)
+}
+
+/// 出力バッファに入るだけイベントを取り出す
+unsafe fn ioctl_read_events(buf: PVOID, out_len: usize) -> (NTSTATUS, usize) {
+    const HDR: usize = size_of::<ReadEventsHeader>();
+    const EV: usize = size_of::<ProcessEvent>();
+    if buf.is_null() || out_len < HDR {
+        return (STATUS_BUFFER_TOO_SMALL, 0);
+    }
+    let max = (out_len - HDR) / EV;
+    let out_events = unsafe { buf.cast::<u8>().add(HDR).cast::<ProcessEvent>() };
+
+    let mut guard = unsafe { Locked::acquire() };
+    let st = guard.get();
+    let n = st.len.min(max);
+    // リングは 2 区間に分かれ得る
+    let first = n.min(QUEUE_CAPACITY - st.head);
+    unsafe {
+        ptr::copy_nonoverlapping(st.ring.add(st.head), out_events, first);
+        ptr::copy_nonoverlapping(st.ring, out_events.add(first), n - first);
+    }
+    st.head = (st.head + n) % QUEUE_CAPACITY;
+    st.len -= n;
+
+    let header = ReadEventsHeader {
+        version: PROTOCOL_VERSION,
+        count: n as u32,
+        dropped_total: st.dropped,
+    };
+    unsafe { buf.cast::<ReadEventsHeader>().write_unaligned(header) };
+    (STATUS_SUCCESS, HDR + n * EV)
+}
+
+// ---- ロード / アンロード ----------------------------------------------------
+
+/// 確保したものを逆順に解放する。DriverEntry の失敗時と DriverUnload の両方から使う。
+unsafe fn teardown() {
+    let st = state();
+    unsafe {
+        // 1. コールバック解除 (実行中のコールバックの完了を待ってから戻る)
+        if (*st).callback_registered {
+            let _ = PsSetCreateProcessNotifyRoutineEx(Some(on_process_notify), TRUE);
+            (*st).callback_registered = false;
+        }
+        // 2. デバイス
+        if (*st).symlink_created {
+            let mut link = unicode_string(&SYMLINK_NAME_W);
+            let _ = IoDeleteSymbolicLink(&mut link);
+            (*st).symlink_created = false;
+        }
+        if !(*st).device.is_null() {
+            IoDeleteDevice((*st).device);
+            (*st).device = ptr::null_mut();
+        }
+        // 3. Event とリングバッファ (この時点で他から触られることはない)
+        if !(*st).event.is_null() {
+            ObfDereferenceObject((*st).event.cast());
+            (*st).event = ptr::null_mut();
+            (*st).event_owner = ptr::null_mut();
+        }
+        if !(*st).ring.is_null() {
+            ExFreePoolWithTag((*st).ring.cast(), POOL_TAG);
+            (*st).ring = ptr::null_mut();
+        }
+    }
+}
+
+unsafe extern "C" fn driver_unload(_driver: PDRIVER_OBJECT) {
+    let dropped = unsafe { (*state()).dropped };
+    unsafe {
+        teardown();
+        DbgPrint(c"[proclog] unload (dropped=%llu)\n".as_ptr(), dropped);
+    }
+}
+
+/// エントリポイント
+///
+/// # Safety
+/// OS から呼ばれる。`driver` は有効な DRIVER_OBJECT を指す。
+#[unsafe(export_name = "DriverEntry")]
+pub unsafe extern "system" fn driver_entry(
+    driver: &mut DRIVER_OBJECT,
+    _registry_path: PCUNICODE_STRING,
+) -> NTSTATUS {
+    let status = unsafe { init(driver) };
+    if status != STATUS_SUCCESS {
+        unsafe {
+            DbgPrint(c"[proclog] DriverEntry failed: 0x%08X\n".as_ptr(), status);
+            teardown();
+        }
+        return status;
+    }
+    unsafe {
+        DbgPrint(
+            c"[proclog] DriverEntry ok (protocol v%lu, queue=%lu, event=%lu bytes)\n".as_ptr(),
+            PROTOCOL_VERSION,
+            QUEUE_CAPACITY as u32,
+            size_of::<ProcessEvent>() as u32,
+        );
+    }
+    STATUS_SUCCESS
+}
+
+unsafe fn init(driver: &mut DRIVER_OBJECT) -> NTSTATUS {
+    let st = state();
+    unsafe {
+        KeInitializeGuardedMutex(&raw mut (*st).mutex);
+
+        // リングバッファ
+        let ring = ExAllocatePool2(
+            POOL_FLAG_PAGED,
+            (QUEUE_CAPACITY * size_of::<ProcessEvent>()) as _,
+            POOL_TAG,
+        );
+        if ring.is_null() {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        (*st).ring = ring.cast();
+        (*st).head = 0;
+        (*st).len = 0;
+        (*st).dropped = 0;
+
+        // デバイスとシンボリックリンク
+        let mut name = unicode_string(&DEVICE_NAME_W);
+        let mut device: PDEVICE_OBJECT = ptr::null_mut();
+        let status = IoCreateDevice(
+            driver,
+            0,
+            &mut name,
+            FILE_DEVICE_UNKNOWN,
+            FILE_DEVICE_SECURE_OPEN,
+            FALSE,
+            &mut device,
+        );
+        if status != STATUS_SUCCESS {
+            return status;
+        }
+        (*st).device = device;
+
+        let mut link = unicode_string(&SYMLINK_NAME_W);
+        let status = IoCreateSymbolicLink(&mut link, &mut name);
+        if status != STATUS_SUCCESS {
+            return status;
+        }
+        (*st).symlink_created = true;
+
+        driver.MajorFunction[IRP_MJ_CREATE as usize] = Some(dispatch_create_close);
+        driver.MajorFunction[IRP_MJ_CLOSE as usize] = Some(dispatch_create_close);
+        driver.MajorFunction[IRP_MJ_CLEANUP as usize] = Some(dispatch_cleanup);
+        driver.MajorFunction[IRP_MJ_DEVICE_CONTROL as usize] = Some(dispatch_device_control);
+        driver.DriverUnload = Some(driver_unload);
+
+        // 最後にコールバック登録 (ここから先は通知が来る)
+        // STATUS_ACCESS_DENIED (0xC0000022) の場合は /INTEGRITYCHECK が付いていない
+        let status = PsSetCreateProcessNotifyRoutineEx(Some(on_process_notify), FALSE);
+        if status != STATUS_SUCCESS {
+            return status;
+        }
+        (*st).callback_registered = true;
+    }
+    STATUS_SUCCESS
+}
+
+// 共有定義のサイズがこのドライバの想定と一致していること
+const _: () = assert!(MAX_IMAGE_PATH > 0 && MAX_COMMAND_LINE > 0);

@@ -1,0 +1,24 @@
+[package]
+name = "proclog-driver"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Kernel driver that reports process creation/exit events"
+
+[package.metadata.wdk.driver-model]
+driver-type = "WDM"
+
+[lib]
+crate-type = ["cdylib"]
+# ユニットテストはカーネル環境では動かないので無効
+test = false
+
+[dependencies]
+proclog-common.workspace = true
+wdk = "0.5.0"
+wdk-alloc = "0.4.2"
+wdk-panic = "0.5.0"
+wdk-sys = "0.5.2"
+
+[build-dependencies]
+wdk-build = "0.6.0"

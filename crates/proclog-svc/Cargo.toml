@@ -1,0 +1,11 @@
+[package]
+name = "proclog-svc"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "User-mode service that receives process events from the driver and stores them in SQLite"
+
+[dependencies]
+proclog-common.workspace = true
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Threading", "Win32_System_Time", "Win32_Security"] }
+# フェーズ 4 以降で追加予定: rusqlite (bundled), windows-service
