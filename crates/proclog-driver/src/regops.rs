@@ -470,7 +470,9 @@ unsafe fn query_value(key: &KeyHandle, name: &[u16]) -> Option<OldValue> {
     let mut us = UNICODE_STRING {
         Length: (name.len() * 2) as u16,
         MaximumLength: (name.len() * 2) as u16,
-        Buffer: name.as_ptr().cast_mut(),
+        // 既定値 (名前が空) のとき空スライスのポインタはダミー (0x2) なので NULL にする。
+        // そのまま渡すと Verifier にユーザーモードのアドレスとみなされる (0xC4/0xE3)
+        Buffer: if name.is_empty() { ptr::null_mut() } else { name.as_ptr().cast_mut() },
     };
     let class = _KEY_VALUE_INFORMATION_CLASS::KeyValuePartialInformation;
     // 先に固定部分だけ読んで型とサイズを知る

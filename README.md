@@ -314,6 +314,17 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 - `--verify`: 3 つとも OK。reg_events の値の書き換え、fileops の `paths` (参照先) の書き換え、
   reg_events の途中 1 行の削除がそれぞれ BROKEN として該当 id で報告され、元に戻すと OK に戻った
 
+### テスト結果 (R5: Driver Verifier, Win10 22H2 VM)
+
+- `verifier /standard /driver proclog_driver.sys` (Special pool, IRQL checking, Pool tracking, I/O verification,
+  Deadlock detection, DDI compliance など) で、ファイル 4 並列 (作成・名前変更・ハードリンク・属性・時刻・切り詰め・削除)、
+  レジストリ 2 並列 (上書き・値削除・200KB の値・キー名変更・値つきキー削除)、メモリマップ書き込み、削除の取り消し、
+  アクセス拒否、その後アンロード/ロード 5 回
+- 1 回目は 0xC4/0xE3 (Zw API にユーザーモードのアドレス) で停止。既定値 (名前が空) の前の値を読むとき、
+  空スライスのダミーポインタ (0x2) を `UNICODE_STRING.Buffer` に入れていた。NULL にして解消
+- 2 回目は違反なし。ファイル 5.4 万・レジストリ 6.5 千件を記録しドロップ 0、`--verify` は 3 つとも OK。
+  プール割り当て 164 万回で失敗 0、アンロード後に残る非ページプールは 0 (ページプールの 3 件 22MB は読み込み中のリング)
+
 ### トラブルシュート
 
 | 症状 | 原因 |
