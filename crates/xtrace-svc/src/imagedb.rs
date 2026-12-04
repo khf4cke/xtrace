@@ -18,7 +18,7 @@ use crate::{
     filedb::{
         Checkpointer, FILETIME_DAY, ProcTable, checkpoint_loop, open_configured, record_volumes,
     },
-    sign::{SignCache, SignInfo},
+    sign::{Cached, SignCache, SignInfo},
 };
 
 const BATCH_MAX: usize = 1000;
@@ -29,8 +29,9 @@ const DELETE_CHUNK: i64 = 20_000;
 /// カーネルのイメージ (ドライバ) を紐付けるプロセス
 const SYSTEM_PID: u32 = 4;
 
-/// 1: 初版 / 2: images にデジタル署名 (signer, sign_status, sign_kind, sign_error) を追加
-pub const SCHEMA_VERSION: i64 = 2;
+/// 1: 初版 / 2: images にデジタル署名 (signer, sign_status, sign_kind, sign_error) を追加 /
+/// 3: 列は同じ。v2 で「なし」とした行を調べ直す (カタログを引けない時に「なし」としていたため)
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// v1 → v2 で images に足す列
 const V2_COLUMNS: &[&str] = &[
@@ -199,6 +200,8 @@ pub struct ImageDbStats {
     pub hash_failed: u64,
     /// デジタル署名を調べたファイルの数
     pub signatures_checked: u64,
+    /// カタログを引けずに決められなかった数 (後で調べ直す)
+    pub signatures_unknown: u64,
     pub checkpoint_ms: u64,
     pub max_checkpoint_ms: u64,
 }
@@ -319,8 +322,10 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
         )));
     }
     // v1: 列を足す (SCHEMA の新しいインデックスより先に)
+    if (1..SCHEMA_VERSION).contains(&version) {
+        crate::log!("images: schema v{version} is upgraded to v{SCHEMA_VERSION}");
+    }
     let add_columns: String = if version == 1 {
-        crate::log!("images: schema v1 is upgraded to v{SCHEMA_VERSION}");
         V2_COLUMNS
             .iter()
             .map(|c| format!("ALTER TABLE images ADD COLUMN {c};"))
@@ -328,8 +333,16 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     } else {
         String::new()
     };
+    // v2 以前: 「なし」は OS の終了中などカタログを引けない時の誤りがあり得るので、未確認に戻して調べ直す
+    let recheck = if (1..3).contains(&version) {
+        // v1 の行は元から NULL なので何もしない
+        "UPDATE images SET signer = NULL, sign_status = NULL, sign_kind = NULL, sign_error = NULL
+         WHERE sign_status = 0;"
+    } else {
+        ""
+    };
     conn.execute_batch(&format!(
-        "BEGIN; {add_columns} {SCHEMA} {VIEWS} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+        "BEGIN; {add_columns} {recheck} {SCHEMA} {VIEWS} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
     ))?;
     crate::chain::load(&conn, "image_loads")?;
     Ok(conn)
@@ -485,6 +498,7 @@ fn writer_loop(
     stats.hashes_computed = enrich.hashes.computed;
     stats.hash_failed = enrich.hashes.failed;
     stats.signatures_checked = enrich.signs.checked;
+    stats.signatures_unknown = enrich.signs.unknown_count;
     Ok(stats)
 }
 
@@ -517,7 +531,7 @@ fn flush(
         .iter()
         .zip(&sums)
         .map(|(m, sha)| match m {
-            Msg::Image(r) => signature(conn, signs, &r.path, sha).map(Some),
+            Msg::Image(r) => signature(conn, signs, &r.path, sha),
             _ => Ok(None),
         })
         .collect::<rusqlite::Result<_>>()?;
@@ -614,17 +628,20 @@ fn flush(
     Ok(inserted)
 }
 
-/// イメージのデジタル署名。同じ中身 (SHA-256) はキャッシュか DB の記録を使い、無ければファイルを調べる
+/// イメージのデジタル署名。同じ中身 (SHA-256) はキャッシュか DB の記録を使い、無ければファイルを調べる。
+/// None は今は決められない (NULL で入れておき、後で backfill_signatures が調べ直す)
 fn signature(
     conn: &Connection,
     signs: &mut SignCache,
     path: &str,
     sha256: &str,
-) -> rusqlite::Result<SignInfo> {
+) -> rusqlite::Result<Option<SignInfo>> {
     // 中身が分からない (読めなかった) ものはパスで覚える
     let key = if sha256.is_empty() { path } else { sha256 };
-    if let Some(s) = signs.get(key) {
-        return Ok(s.clone());
+    match signs.get(key) {
+        Cached::Known(s) => return Ok(Some(s)),
+        Cached::Unknown => return Ok(None),
+        Cached::Miss => {}
     }
     let known = if sha256.is_empty() {
         None
@@ -643,12 +660,13 @@ fn signature(
         })
         .optional()?
     };
-    let info = known.unwrap_or_else(|| signs.check(path));
+    let info = known.or_else(|| signs.check(path));
     signs.insert(key.to_owned(), info.clone());
     Ok(info)
 }
 
-/// 署名をまだ調べていないイメージ (前の版で入れた行) を調べて埋める。埋めた数を返す
+/// 署名をまだ調べていないイメージ (前の版で入れた行や、カタログを引けずに決められなかった行) を
+/// 調べて埋める。埋めた数を返す
 fn backfill_signatures(conn: &Connection, signs: &mut SignCache) -> rusqlite::Result<u64> {
     let rows: Vec<(i64, String, String)> = conn
         .prepare("SELECT id, path, sha256 FROM images WHERE sign_status IS NULL")?
@@ -658,11 +676,14 @@ fn backfill_signatures(conn: &Connection, signs: &mut SignCache) -> rusqlite::Re
         "UPDATE images SET signer = ?2, sign_status = ?3, sign_kind = ?4, sign_error = ?5
          WHERE id = ?1",
     )?;
+    let mut filled = 0;
     for (id, path, sha256) in &rows {
-        let s = signature(conn, signs, path, sha256)?;
-        update.execute(params![id, s.signer, s.status, s.kind, s.error])?;
+        if let Some(s) = signature(conn, signs, path, sha256)? {
+            update.execute(params![id, s.signer, s.status, s.kind, s.error])?;
+            filled += 1;
+        }
     }
-    Ok(rows.len() as u64)
+    Ok(filled)
 }
 
 /// canonical のうち image_loads 自身の列の数 (残りは参照先を解決した値)

@@ -2,11 +2,17 @@
 //! 埋め込みの署名 (Authenticode) を先に見て、無ければ Windows のカタログ (.cat) から探す
 //! (Windows 付属の DLL の多くはカタログ署名)。失効の確認はしない (ネットワークに出ないため)。
 
-use std::{collections::HashMap, ptr};
+use std::{
+    collections::HashMap,
+    ptr,
+    time::{Duration, Instant},
+};
 
 use windows_sys::{
     Win32::{
-        Foundation::{CloseHandle, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE},
+        Foundation::{
+            CloseHandle, ERROR_NOT_FOUND, GENERIC_READ, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+        },
         Security::{
             Cryptography::{
                 CERT_NAME_SIMPLE_DISPLAY_TYPE,
@@ -71,29 +77,66 @@ impl SignInfo {
     }
 }
 
+/// 「今は分からない」をキャッシュしておく時間。過ぎたらまた調べる
+const UNKNOWN_TTL: Duration = Duration::from_secs(60);
+
 /// SHA-256 (空ならパス) → 結果のキャッシュ
 #[derive(Default)]
 pub struct SignCache {
     map: HashMap<String, SignInfo>,
+    /// カタログを引けずに決められなかったもの (いつ調べたか)
+    unknown: HashMap<String, Instant>,
     pub checked: u64,
+    /// カタログを引けずに決められなかった数
+    pub unknown_count: u64,
+}
+
+/// キャッシュの結果
+pub enum Cached {
+    Known(SignInfo),
+    /// 少し前に調べて決められなかった
+    Unknown,
+    Miss,
 }
 
 impl SignCache {
-    pub fn get(&self, key: &str) -> Option<&SignInfo> {
-        self.map.get(key)
+    pub fn get(&self, key: &str) -> Cached {
+        if let Some(s) = self.map.get(key) {
+            return Cached::Known(s.clone());
+        }
+        match self.unknown.get(key) {
+            Some(t) if t.elapsed() < UNKNOWN_TTL => Cached::Unknown,
+            _ => Cached::Miss,
+        }
     }
 
-    pub fn insert(&mut self, key: String, info: SignInfo) {
+    /// 結果を覚える。None (決められなかった) は少しの間だけ覚える
+    pub fn insert(&mut self, key: String, info: Option<SignInfo>) {
         if self.map.len() >= 50_000 {
             self.map.clear();
         }
-        self.map.insert(key, info);
+        if self.unknown.len() >= 10_000 {
+            self.unknown.clear();
+        }
+        match info {
+            Some(info) => {
+                self.unknown.remove(&key);
+                self.map.insert(key, info);
+            }
+            None => {
+                self.unknown.insert(key, Instant::now());
+            }
+        }
     }
 
-    /// NT パスのファイルを調べる (キャッシュは見ない)
-    pub fn check(&mut self, nt_path: &str) -> SignInfo {
+    /// NT パスのファイルを調べる (キャッシュは見ない)。None は今は決められない
+    pub fn check(&mut self, nt_path: &str) -> Option<SignInfo> {
         self.checked += 1;
-        check_file(nt_path)
+        let r = check_file(nt_path);
+        if r.is_none() {
+            self.unknown_count += 1;
+        }
+        r
     }
 }
 
@@ -109,15 +152,17 @@ impl Drop for File {
     }
 }
 
-/// NT パスのファイルの署名を調べる
-pub fn check_file(nt_path: &str) -> SignInfo {
+/// NT パスのファイルの署名を調べる。
+/// None は今は決められない (埋め込みの署名が無く、カタログも引けなかった。
+/// OS の終了中や起動直後でカタログのサービスが止まっている時など)。後でまた調べること
+pub fn check_file(nt_path: &str) -> Option<SignInfo> {
     if nt_path.is_empty() {
-        return SignInfo {
+        return Some(SignInfo {
             status: SIGN_UNREADABLE,
             kind: None,
             signer: None,
             error: 0,
-        };
+        });
     }
     // \\?\GLOBALROOT + NT パスで、\Device\... や \SystemRoot\... をそのまま開ける
     let path = wide(&format!(r"\\?\GLOBALROOT{nt_path}"));
@@ -133,21 +178,33 @@ pub fn check_file(nt_path: &str) -> SignInfo {
         )
     };
     if h == INVALID_HANDLE_VALUE {
-        return SignInfo {
+        return Some(SignInfo {
             status: SIGN_UNREADABLE,
             kind: None,
             signer: None,
             error: std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
-        };
+        });
     }
     let file = File(h);
     let embedded = verify_embedded(&path, file.0);
     match embedded.error {
         TRUST_E_NOSIGNATURE | TRUST_E_SUBJECT_FORM_UNKNOWN | TRUST_E_PROVIDER_UNKNOWN => {
-            verify_catalog(&path, file.0).unwrap_or(embedded)
+            match verify_catalog(&path, file.0) {
+                Catalog::Found(r) => Some(r),
+                Catalog::NotFound => Some(embedded),
+                Catalog::Unavailable => None,
+            }
         }
-        _ => embedded,
+        _ => Some(embedded),
     }
+}
+
+enum Catalog {
+    Found(SignInfo),
+    /// どのカタログにも無い
+    NotFound,
+    /// カタログを引けなかった (カタログのサービスが動いていないなど)
+    Unavailable,
 }
 
 /// WinVerifyTrust を呼んで、結果と署名者を返す
@@ -201,21 +258,28 @@ fn verify_embedded(path: &[u16], file: HANDLE) -> SignInfo {
 }
 
 /// カタログから探す。SHA-256 のカタログを先に、無ければ SHA-1 (古いカタログ) を見る。
-/// どのカタログにも無ければ None
-fn verify_catalog(path: &[u16], file: HANDLE) -> Option<SignInfo> {
+/// 片方でも引けなければ Unavailable
+fn verify_catalog(path: &[u16], file: HANDLE) -> Catalog {
     let sha256 = wide("SHA256");
+    let mut unavailable = false;
     for alg in [sha256.as_ptr(), ptr::null()] {
-        if let Some(r) = unsafe { verify_catalog_with(path, file, alg) } {
-            return Some(r);
+        match unsafe { verify_catalog_with(path, file, alg) } {
+            Catalog::Found(r) => return Catalog::Found(r),
+            Catalog::NotFound => {}
+            Catalog::Unavailable => unavailable = true,
         }
     }
-    None
+    if unavailable {
+        Catalog::Unavailable
+    } else {
+        Catalog::NotFound
+    }
 }
 
-unsafe fn verify_catalog_with(path: &[u16], file: HANDLE, alg: PCWSTR) -> Option<SignInfo> {
+unsafe fn verify_catalog_with(path: &[u16], file: HANDLE, alg: PCWSTR) -> Catalog {
     let mut admin: isize = 0;
     if unsafe { CryptCATAdminAcquireContext2(&mut admin, ptr::null(), alg, ptr::null(), 0) } == 0 {
-        return None;
+        return Catalog::Unavailable;
     }
     let result = (|| {
         let mut hash = [0u8; 64];
@@ -224,13 +288,18 @@ unsafe fn verify_catalog_with(path: &[u16], file: HANDLE, alg: PCWSTR) -> Option
             CryptCATAdminCalcHashFromFileHandle2(admin, file, &mut len, hash.as_mut_ptr(), 0)
         } == 0
         {
-            return None;
+            // 中身からハッシュを作れない形式。カタログには載りようがない
+            return Catalog::NotFound;
         }
         let cat = unsafe {
             CryptCATAdminEnumCatalogFromHash(admin, hash.as_ptr(), len, 0, ptr::null_mut())
         };
         if cat == 0 {
-            return None;
+            // 載っていなければ ERROR_NOT_FOUND。それ以外はカタログのデータベースを引けていない
+            return match unsafe { GetLastError() } {
+                ERROR_NOT_FOUND => Catalog::NotFound,
+                _ => Catalog::Unavailable,
+            };
         }
         let mut ci: CATALOG_INFO = unsafe { std::mem::zeroed() };
         ci.cbStruct = size_of::<CATALOG_INFO>() as u32;
@@ -252,9 +321,9 @@ unsafe fn verify_catalog_with(path: &[u16], file: HANDLE, alg: PCWSTR) -> Option
             let mut d = trust_data();
             d.dwUnionChoice = WTD_CHOICE_CATALOG;
             d.Anonymous.pCatalog = &mut info;
-            Some(unsafe { verify(&mut d, KIND_CATALOG) })
+            Catalog::Found(unsafe { verify(&mut d, KIND_CATALOG) })
         } else {
-            None
+            Catalog::Unavailable
         };
         unsafe { CryptCATAdminReleaseCatalogContext(admin, cat, 0) };
         r
@@ -320,7 +389,7 @@ pub(crate) mod tests {
         let windir = std::env::var("SystemRoot").unwrap();
         // カタログ署名 (kernel32.dll) と埋め込み署名 (ntoskrnl.exe) の両方
         for f in [r"System32\kernel32.dll", r"System32\ntoskrnl.exe"] {
-            let r = check_file(&nt(&format!(r"{windir}\{f}")));
+            let r = check_file(&nt(&format!(r"{windir}\{f}"))).unwrap();
             assert_eq!(r.status, SIGN_VALID, "{f}: {r:?}");
             assert!(
                 r.signer.as_deref().unwrap_or("").contains("Microsoft"),
@@ -328,7 +397,7 @@ pub(crate) mod tests {
             );
         }
         // \SystemRoot\ の形 (ドライバの読み込みで届く) でも開ける
-        let r = check_file(r"\SystemRoot\System32\drivers\tcpip.sys");
+        let r = check_file(r"\SystemRoot\System32\drivers\tcpip.sys").unwrap();
         assert_eq!(r.status, SIGN_VALID, "{r:?}");
     }
 
@@ -338,9 +407,9 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("plain.dll");
         std::fs::write(&p, b"MZ not really a dll").unwrap();
-        let r = check_file(&nt(p.to_str().unwrap()));
+        let r = check_file(&nt(p.to_str().unwrap())).unwrap();
         assert_eq!((r.status, r.signer), (SIGN_NONE, None));
-        let r = check_file(&nt(dir.join("missing.dll").to_str().unwrap()));
+        let r = check_file(&nt(dir.join("missing.dll").to_str().unwrap())).unwrap();
         assert_eq!(r.status, SIGN_UNREADABLE);
         let _ = std::fs::remove_dir_all(&dir);
     }

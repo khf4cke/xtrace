@@ -48,9 +48,10 @@ Windows のプロセス起動/終了をカーネルドライバで捕捉し、SQ
   - 保留: 実機の画面での見た目の確認 (全体図・時間軸の色や大きさ、操作感) はまだ
 - [x] I1: イメージ (exe / DLL / ドライバ) の読み込みを `PsSetLoadImageNotifyRoutineEx` で捕捉し、`images.db` に保存
   (プロトコル v6、プロセスへの紐付け、SHA-256、署名レベル、保持期間 7 日)、`--show-images`、ビューアの「DLL」タブ
-  - 保留: OS 起動直後の取りこぼしの確認 (再起動が要る)
+  - OS 起動直後の取りこぼしを再起動で確認 (起動 4 秒後から記録、取りこぼし 0)
 - [x] I2: イメージのデジタル署名 (署名者・有効か・埋め込みかカタログか) を調べて images.db に保存 (スキーマ v2)。
   ビューアの「DLL」タブに署名者を出す (署名が無ければ「なし」)
+  - スキーマ v3: カタログを引けない時 (OS の終了中など) は「なし」と決めず未確認にして後で調べ直す
 
 ## 配布パッケージを作る (ホスト)
 
@@ -255,7 +256,7 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 
 ### registry.db スキーマ
 
-`C:\ProgramData\xtrace\registry.db` (スキーマ v2。v1 は起動時に列を足して移行)。fileops.db と同じく別ファイル・別スレッドで書く。
+`C:\ProgramData\xtrace\registry.db` (スキーマ v3。v1 は起動時に列を足して移行。v2 → v3 は「なし」の行を未確認に戻して調べ直す)。fileops.db と同じく別ファイル・別スレッドで書く。
 
 | テーブル/ビュー | 内容 |
 |---|---|
@@ -282,7 +283,7 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 | テーブル/ビュー | 内容 |
 |---|---|
 | `image_loads` | 1 読み込み 1 行。`process_id`、`image_id`、`base` (読み込んだアドレス)、`size`、`properties` (IMAGE_INFO.Properties: bit8 カーネル / bit11 別アーキテクチャ / bit12-15 署名レベル / bit16-18 署名の種類 / bit19 一部だけのマップ)、`flags` (bit0 パスの切り詰め / bit1 名前なし)、`chain_hash` |
-| `images` | イメージのパス (OS が渡した名前のまま。`\Device\HarddiskVolume2\...` や `\SystemRoot\...`) と SHA-256 (読めなければ空文字)。同じパスでも中身が変われば別の行。v2: デジタル署名 `signer` (署名者)、`sign_status` (1 有効 / 2 署名はあるが信頼できない / 0 なし / -1 ファイルを開けない)、`sign_kind` (1 埋め込み / 2 カタログ)、`sign_error` (WinVerifyTrust の結果) |
+| `images` | イメージのパス (OS が渡した名前のまま。`\Device\HarddiskVolume2\...` や `\SystemRoot\...`) と SHA-256 (読めなければ空文字)。同じパスでも中身が変われば別の行。v2: デジタル署名 `signer` (署名者)、`sign_status` (1 有効 / 2 署名はあるが信頼できない / 0 なし / -1 ファイルを開けない / NULL 未確認)、`sign_kind` (1 埋め込み / 2 カタログ)、`sign_error` (WinVerifyTrust の結果) |
 | `processes` / `volumes` / `sessions` / `drop_stats` | fileops.db と同じ |
 | `image_ops` (ビュー) | `time_utc`、`process`、`path`、`dos_path`、`sha256`、`signer`、`sign_status` (valid / untrusted / none / unreadable)、`sign_kind`、`kernel`、`signature` (unchecked / unsigned / authenticode / microsoft / windows など)、`signature_type` |
 
@@ -293,6 +294,9 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
   署名者は署名に使った証明書のサブジェクトの表示名 (`Microsoft Windows`、`Microsoft Corporation` など)
 - 同じ中身 (SHA-256) は 1 回だけ調べる (メモリのキャッシュと DB の記録を使う)。調べていない行 (v1 で入れた行など) は
   サービスの起動時と 1 時間ごとに調べて埋める。読み込みからすぐ消されたファイルは調べられず -1 になる
+- 埋め込みの署名が無く、カタログも引けなかった時 (OS の終了中などで CryptSvc が止まっている。`CryptCATAdminEnumCatalogFromHash` が
+  ERROR_NOT_FOUND 以外で失敗) は「なし」と決めず NULL (未確認) で入れ、上の調べ直しで埋める。同じファイルは 60 秒は調べ直さない
+- Microsoft Store アプリ (`\Program Files\WindowsApps\...`) の DLL はファイル単体の署名もカタログも無いので「なし」になる
 - 署名の列はハッシュチェーンに含めない (後から埋めるため)
 - 例 (署名の無い DLL を読み込んだプロセス):
   `SELECT time_utc, process, coalesce(dos_path, path) FROM image_ops WHERE sign_status = 'none';`
@@ -470,6 +474,18 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 - イメージ 551 件: Microsoft Windows 481、Microsoft Corporation 31、XTrace Test Cert 2 (VM はテスト証明書を信頼している) など。
   署名なし 26 (.NET のネイティブイメージ `*.ni.dll`、xtrace-svc.exe など)、ファイルを開けない 6 (DISM が一時フォルダに置いて消した DLL)
 - 新しいイメージ 380 件の署名確認を含むバッチの書き込みは合計 27 秒 (最大 15 秒)。キューは 50,000 件あるので取りこぼしは 0
+
+### テスト結果 (I1/I2: 再起動, Win10 22H2 VM)
+
+- 起動 4 秒後からイメージの読み込みを記録 (サービスがつながるのは 31 秒後。それまではドライバのリングに溜まる)。
+  起動から 5,139 件 (カーネル 100 件)、取りこぼしはドライバ・アプリとも全 DB で 0。`--verify` は 4 つの DB とも OK
+- カーネルのドライバ 100 件は Microsoft Windows 96、Microsoft Windows Hardware Compatibility Publisher 4
+- 問題: OS の終了中に読み込まれた System32 の DLL 3 件 (UIAutomationCore.dll など、本当はカタログ署名) が「なし」になっていた。
+  終了中は CryptSvc が止まりカタログを引けないため。→ スキーマ v3 で修正し、移行時に調べ直して 3 件とも Microsoft Windows になった
+- CryptSvc を止めて未記録の DLL (aadjcsp.dll) を読み込むと NULL (未確認) で入り、CryptSvc を戻してサービスを起動すると
+  Microsoft Windows (カタログ) で埋まった
+- 再起動直後 (Windows が忙しい時) は署名確認を含むバッチの書き込みが合計 119 秒 (最大 43 秒、9 分間で 504 件) かかった。
+  取りこぼしは 0 だが、もっと重い時はキュー (50,000 件) があふれる恐れがある
 
 ### トラブルシュート
 
