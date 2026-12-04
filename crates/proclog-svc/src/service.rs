@@ -175,8 +175,8 @@ pub fn install(launch_args: Vec<OsString>) -> windows_service::Result<()> {
         ServiceAccess::CHANGE_CONFIG | ServiceAccess::QUERY_STATUS | ServiceAccess::START,
     )?;
     service.set_description(DESCRIPTION)?;
-    // 起動直後の混雑を避け、ドライバのロードも遅らせる
-    service.set_delayed_auto_start(true)?;
+    // OS 起動直後から記録するため遅延させない (ドライバも依存関係で同時にロードされる)
+    service.set_delayed_auto_start(false)?;
     service.update_failure_actions(ServiceFailureActions {
         reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(24 * 60 * 60)),
         reboot_msg: None,

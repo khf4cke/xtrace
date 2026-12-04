@@ -20,7 +20,7 @@ Windows のプロセス起動/終了をカーネルドライバで捕捉し、SQ
 - [x] フェーズ 3: デバイス + リングバッファ (1024 件) + IOCTL / 通知イベント、コンソール表示
 - [x] フェーズ 4: SQLite (WAL, バッチ INSERT, `processes` ビュー, `--show`)
 - [x] フェーズ 5: ユーザー SID・アカウント名 / 整合性レベル / 昇格 / セッション ID / SHA-256 (プロトコル v2, スキーマ v2)
-- [x] フェーズ 6: Windows サービス化 (`ProcLogSvc`, 自動開始・遅延, ドライバに依存, 異常終了時に再起動)
+- [x] フェーズ 6: Windows サービス化 (`ProcLogSvc`, 自動開始, ドライバに依存, 異常終了時に再起動)
 - [x] フェーズ 7: デバイス/データフォルダの ACL、Program Files への配置、Driver Verifier・負荷テスト
 - [x] 配布形式: INF/CAT 付きの zip パッケージ、Driver Store 経由のインストール/アンインストール
 - [x] インストーラー: Inno Setup の `proclog-setup-<ver>.exe` (アプリと機能からアンインストール可)
@@ -145,7 +145,8 @@ DB は読み取り専用で開くので、サービスが動いたままでよ�
 ### サービス
 
 - `proclog-svc.exe` は `C:\Program Files\proclog` に置かれる (一般ユーザーが書き換えられない場所)。サービス `ProcLogSvc` (LocalSystem) は `proclog-svc.exe --service` で動く
-- 自動開始 (遅延)。ドライバ `ProcLog` に依存しているので、SCM がドライバを先にロードする
+- インストール直後に開始し、OS 起動時も自動開始 (遅延なし) で起動直後から記録する。
+  ドライバ `ProcLog` に依存しているので、SCM がドライバを先にロードする
   (ドライバ自体は手動開始のまま。ブート直後の BSOD ループを避けるため)
 - 異常終了時は 5s / 10s / 30s 後に再起動 (0 以外の終了コードでも再起動)
 - ログ: `C:\ProgramData\proclog\proclog-svc.log` (10MB を超えたら起動時に `.log.old` へ退避)
