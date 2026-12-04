@@ -4,7 +4,11 @@
 use std::{
     collections::HashMap,
     path::Path,
-    sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, channel, sync_channel},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, channel, sync_channel},
+    },
     thread::JoinHandle,
     time::{Duration, Instant},
 };
@@ -210,8 +214,17 @@ pub struct ImageDbWriter {
     tx: Option<SyncSender<Msg>>,
     thread: Option<JoinHandle<rusqlite::Result<ImageDbStats>>>,
     checkpointer: Option<Checkpointer>,
+    signer: Option<Signer>,
     app_dropped: u64,
 }
+
+/// 署名を調べるスレッド (止める旗と、調べた数・決められなかった数を返すハンドル)
+type Signer = (Arc<AtomicBool>, JoinHandle<(u64, u64)>);
+
+/// 署名を調べるスレッドが、起こされなくても未確認の行を見直す間隔 (決められなかった行の再確認)
+const SIGN_RECHECK: Duration = Duration::from_secs(600);
+/// 署名の結果をまとめて書く件数 (書き込みスレッドを長く待たせないため小さめ)
+const SIGN_CHUNK: usize = 32;
 
 impl ImageDbWriter {
     pub fn start(path: &Path, retention_days: u32) -> rusqlite::Result<Self> {
@@ -229,10 +242,20 @@ impl ImageDbWriter {
             ],
         )?;
         let session_id = conn.last_insert_rowid();
+        // 署名の確認 (WinVerifyTrust) は時間がかかることがある (OS の起動直後に 1 回の書き込みが
+        // 40 秒止まった) ので別スレッドで行う。書き込みスレッドは未確認 (NULL) で入れて起こすだけ
+        let sign_conn = open_configured(path)?;
+        let (wake_tx, wake_rx) = sync_channel(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let signer_stop = stop.clone();
+        let signer = std::thread::Builder::new()
+            .name("imagedb-signer".into())
+            .spawn(move || signer_loop(sign_conn, wake_rx, &signer_stop))
+            .expect("spawn imagedb-signer");
         let (tx, rx) = sync_channel(QUEUE_MAX);
         let thread = std::thread::Builder::new()
             .name("imagedb-writer".into())
-            .spawn(move || writer_loop(conn, session_id, retention_days, rx))
+            .spawn(move || writer_loop(conn, session_id, retention_days, rx, wake_tx))
             .expect("spawn imagedb-writer");
         let (stop_tx, stop_rx) = channel();
         let ckpt_conn = Connection::open(path)?;
@@ -245,6 +268,7 @@ impl ImageDbWriter {
             tx: Some(tx),
             thread: Some(thread),
             checkpointer: Some((stop_tx, ckpt)),
+            signer: Some((stop, signer)),
             app_dropped: 0,
         })
     }
@@ -292,6 +316,11 @@ impl ImageDbWriter {
             .join()
             .expect("imagedb-writer panicked")?;
         stats.app_dropped = app_dropped;
+        // 調べ残しは次の起動時に調べる
+        if let Some((stop, t)) = self.signer.take() {
+            stop.store(true, Ordering::Relaxed);
+            (stats.signatures_checked, stats.signatures_unknown) = t.join().unwrap_or_default();
+        }
         if let Some((stop, t)) = self.checkpointer.take() {
             drop(stop);
             (stats.checkpoint_ms, stats.max_checkpoint_ms) = t.join().unwrap_or_default();
@@ -304,6 +333,10 @@ impl Drop for ImageDbWriter {
     fn drop(&mut self) {
         self.tx.take();
         if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        if let Some((stop, t)) = self.signer.take() {
+            stop.store(true, Ordering::Relaxed);
             let _ = t.join();
         }
         if let Some((stop, t)) = self.checkpointer.take() {
@@ -392,6 +425,7 @@ fn writer_loop(
     session_id: i64,
     retention_days: u32,
     rx: Receiver<Msg>,
+    wake_signer: SyncSender<()>,
 ) -> rusqlite::Result<ImageDbStats> {
     let mut stats = ImageDbStats {
         session_id,
@@ -400,7 +434,7 @@ fn writer_loop(
     let mut chain_prev = crate::chain::load(&conn, "image_loads")?;
     let mut procs = ProcTable::default();
     let mut images = ImageStore::default();
-    let mut enrich = Enrich::default();
+    let mut hashes = HashCache::default();
     let mut batch: Vec<Msg> = Vec::with_capacity(BATCH_MAX);
     let mut deadline: Option<Instant> = None;
     let mut last_dropped = 0u64;
@@ -421,11 +455,6 @@ fn writer_loop(
                 Err(e) => crate::log!("images: retention failed: {e}"),
             }
             procs.forget_rows();
-            match backfill_signatures(&conn, &mut enrich.signs) {
-                Ok(0) => {}
-                Ok(n) => crate::log!("images: checked signatures of {n} earlier images"),
-                Err(e) => crate::log!("images: checking signatures failed: {e}"),
-            }
             crate::chain::log_head(&conn, "image_loads", "images", &chain_prev);
             next_retention = Instant::now() + RETENTION_CHECK;
         }
@@ -455,7 +484,7 @@ fn writer_loop(
                 session_id,
                 &mut procs,
                 &mut images,
-                &mut enrich,
+                &mut hashes,
                 &batch,
                 &mut chain_prev,
             );
@@ -463,9 +492,13 @@ fn writer_loop(
             stats.flush_ms += ms;
             stats.max_flush_ms = stats.max_flush_ms.max(ms);
             match r {
-                Ok(n) => {
+                Ok((n, unsigned)) => {
                     stats.inserted += n;
                     stats.batches += 1;
+                    if unsigned {
+                        // 既に起こしてあれば (Full) それでよい
+                        let _ = wake_signer.try_send(());
+                    }
                 }
                 Err(e) => {
                     crate::log!("images: batch of {} failed: {e}", batch.len());
@@ -495,31 +528,22 @@ fn writer_loop(
             session_id
         ],
     )?;
-    stats.hashes_computed = enrich.hashes.computed;
-    stats.hash_failed = enrich.hashes.failed;
-    stats.signatures_checked = enrich.signs.checked;
-    stats.signatures_unknown = enrich.signs.unknown_count;
+    stats.hashes_computed = hashes.computed;
+    stats.hash_failed = hashes.failed;
     Ok(stats)
 }
 
-/// 書き込みスレッドが持つキャッシュ (SHA-256 と署名)
-#[derive(Default)]
-struct Enrich {
-    hashes: HashCache,
-    signs: SignCache,
-}
-
+/// 1 バッチを書く。書いた行数と、署名が未確認のイメージを入れたかを返す
 fn flush(
     conn: &mut Connection,
     session_id: i64,
     procs: &mut ProcTable,
     images: &mut ImageStore,
-    enrich: &mut Enrich,
+    hashes: &mut HashCache,
     batch: &[Msg],
     chain: &mut crate::chain::Hash,
-) -> rusqlite::Result<u64> {
-    // ハッシュ計算と署名の確認はトランザクションの外で済ませておく
-    let Enrich { hashes, signs } = enrich;
+) -> rusqlite::Result<(u64, bool)> {
+    // ハッシュ計算はトランザクションの外で済ませておく
     let sums: Vec<String> = batch
         .iter()
         .map(|m| match m {
@@ -527,11 +551,18 @@ fn flush(
             _ => String::new(),
         })
         .collect();
+    // 署名は、同じ中身を前に調べた結果が DB にあればそれを使う。無ければ NULL で入れて
+    // 署名のスレッドに任せる (ファイルはここでは調べない)
+    let mut unsigned = false;
     let sign_infos: Vec<Option<SignInfo>> = batch
         .iter()
         .zip(&sums)
         .map(|(m, sha)| match m {
-            Msg::Image(r) => signature(conn, signs, &r.path, sha),
+            Msg::Image(r) if !images.cache.contains_key(&(r.path.clone(), sha.clone())) => {
+                let s = known_signature(conn, sha)?;
+                unsigned |= s.is_none();
+                Ok(s)
+            }
             _ => Ok(None),
         })
         .collect::<rusqlite::Result<_>>()?;
@@ -625,11 +656,31 @@ fn flush(
     }
     tx.commit()?;
     *chain = prev;
-    Ok(inserted)
+    Ok((inserted, unsigned))
+}
+
+/// 同じ中身 (SHA-256) を前に調べた結果 (DB の記録)。中身が分からない・まだ調べていなければ None
+fn known_signature(conn: &Connection, sha256: &str) -> rusqlite::Result<Option<SignInfo>> {
+    if sha256.is_empty() {
+        return Ok(None);
+    }
+    conn.prepare_cached(
+        "SELECT sign_status, sign_kind, signer, sign_error FROM images
+         WHERE sha256 = ?1 AND sign_status IS NOT NULL AND sign_status != -1 LIMIT 1",
+    )?
+    .query_row([sha256], |r| {
+        Ok(SignInfo {
+            status: r.get(0)?,
+            kind: r.get(1)?,
+            signer: r.get(2)?,
+            error: r.get::<_, Option<i32>>(3)?.unwrap_or(0),
+        })
+    })
+    .optional()
 }
 
 /// イメージのデジタル署名。同じ中身 (SHA-256) はキャッシュか DB の記録を使い、無ければファイルを調べる。
-/// None は今は決められない (NULL で入れておき、後で backfill_signatures が調べ直す)
+/// None は今は決められない (NULL のままにして、後でまた調べる)
 fn signature(
     conn: &Connection,
     signs: &mut SignCache,
@@ -643,47 +694,82 @@ fn signature(
         Cached::Unknown => return Ok(None),
         Cached::Miss => {}
     }
-    let known = if sha256.is_empty() {
-        None
-    } else {
-        conn.prepare_cached(
-            "SELECT sign_status, sign_kind, signer, sign_error FROM images
-             WHERE sha256 = ?1 AND sign_status IS NOT NULL AND sign_status != -1 LIMIT 1",
-        )?
-        .query_row([sha256], |r| {
-            Ok(SignInfo {
-                status: r.get(0)?,
-                kind: r.get(1)?,
-                signer: r.get(2)?,
-                error: r.get::<_, Option<i32>>(3)?.unwrap_or(0),
-            })
-        })
-        .optional()?
+    let info = match known_signature(conn, sha256)? {
+        Some(s) => Some(s),
+        None => signs.check(path),
     };
-    let info = known.or_else(|| signs.check(path));
     signs.insert(key.to_owned(), info.clone());
     Ok(info)
 }
 
-/// 署名をまだ調べていないイメージ (前の版で入れた行や、カタログを引けずに決められなかった行) を
-/// 調べて埋める。埋めた数を返す
-fn backfill_signatures(conn: &Connection, signs: &mut SignCache) -> rusqlite::Result<u64> {
+/// 署名が未確認 (NULL) のイメージを調べて埋める。埋めた数を返す。
+/// ファイルを調べる間は DB をロックせず、SIGN_CHUNK 件ずつ短いトランザクションで書く。
+/// `stop` が立ったら途中でやめる (残りは次に調べる)
+fn backfill_signatures(
+    conn: &mut Connection,
+    signs: &mut SignCache,
+    stop: &AtomicBool,
+) -> rusqlite::Result<u64> {
     let rows: Vec<(i64, String, String)> = conn
         .prepare("SELECT id, path, sha256 FROM images WHERE sign_status IS NULL")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<Result<_, _>>()?;
-    let mut update = conn.prepare_cached(
-        "UPDATE images SET signer = ?2, sign_status = ?3, sign_kind = ?4, sign_error = ?5
-         WHERE id = ?1",
-    )?;
     let mut filled = 0;
-    for (id, path, sha256) in &rows {
-        if let Some(s) = signature(conn, signs, path, sha256)? {
-            update.execute(params![id, s.signer, s.status, s.kind, s.error])?;
-            filled += 1;
+    for chunk in rows.chunks(SIGN_CHUNK) {
+        let mut results = Vec::with_capacity(chunk.len());
+        for (id, path, sha256) in chunk {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            if let Some(s) = signature(conn, signs, path, sha256)? {
+                results.push((*id, s));
+            }
+        }
+        if !results.is_empty() {
+            let tx = conn.transaction()?;
+            {
+                // 書き込みスレッドが先に埋めていれば (同じ中身の記録から) そのままにする
+                let mut update = tx.prepare_cached(
+                    "UPDATE images SET signer = ?2, sign_status = ?3, sign_kind = ?4, sign_error = ?5
+                     WHERE id = ?1 AND sign_status IS NULL",
+                )?;
+                for (id, s) in &results {
+                    update.execute(params![id, s.signer, s.status, s.kind, s.error])?;
+                }
+            }
+            tx.commit()?;
+            filled += results.len() as u64;
+        }
+        if stop.load(Ordering::Relaxed) {
+            break;
         }
     }
     Ok(filled)
+}
+
+/// 署名を調べるスレッド。起動時と、書き込みスレッドに起こされた時と、SIGN_RECHECK ごとに
+/// 未確認の行を調べる。調べたファイルの数と決められなかった数を返す
+fn signer_loop(mut conn: Connection, wake: Receiver<()>, stop: &AtomicBool) -> (u64, u64) {
+    let mut signs = SignCache::default();
+    let mut first = true;
+    loop {
+        match backfill_signatures(&mut conn, &mut signs, stop) {
+            Ok(n) if first && n > 0 => {
+                crate::log!("images: checked signatures of {n} earlier images");
+            }
+            Ok(_) => {}
+            Err(e) => crate::log!("images: checking signatures failed: {e}"),
+        }
+        first = false;
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        match wake.recv_timeout(SIGN_RECHECK) {
+            Ok(()) | Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    (signs.checked, signs.unknown_count)
 }
 
 /// canonical のうち image_loads 自身の列の数 (残りは参照先を解決した値)
@@ -835,7 +921,7 @@ mod tests {
         .unwrap();
         let mut procs = ProcTable::default();
         let mut images = ImageStore::default();
-        let mut enrich = Enrich::default();
+        let mut hashes = HashCache::default();
         // 本物の DLL (署名者が取れる) を 1 つ混ぜる
         let real = crate::sign::tests::nt(&format!(
             r"{}\System32\kernel32.dll",
@@ -855,60 +941,69 @@ mod tests {
             rec(7, 140, &real, props),
         ];
         let mut chain = crate::chain::load(&conn, "image_loads").unwrap();
+        // 書き込みはファイルの署名を調べず、未確認 (NULL) で入れて「調べて」と返す
         assert_eq!(
             flush(
                 &mut conn,
                 1,
                 &mut procs,
                 &mut images,
-                &mut enrich,
+                &mut hashes,
                 &batch,
                 &mut chain
             )
             .unwrap(),
-            4
+            (4, true)
         );
         let v = crate::chain::verify(&conn, "image_loads", VERIFY_SELECT).unwrap();
         assert_eq!((v.checked, v.broken.is_none(), v.head), (4, true, chain));
-        let (n, imgs, sig): (i64, i64, String) = conn
+        let (n, imgs, sig, unchecked): (i64, i64, String, i64) = conn
             .query_row(
                 "SELECT count(*), count(DISTINCT image_id),
-                        (SELECT signature FROM image_ops WHERE path LIKE '%b.dll')
+                        (SELECT signature FROM image_ops WHERE path LIKE '%b.dll'),
+                        (SELECT count(*) FROM images WHERE sign_status IS NULL)
                  FROM image_ops WHERE process = 'x.exe'",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .unwrap();
-        assert_eq!((n, imgs, sig.as_str()), (4, 3, "unsigned"));
-        // 署名: 本物の DLL は Microsoft のカタログ署名、存在しないファイルは開けない
-        let signs: Vec<(String, Option<String>, Option<String>)> = conn
+        assert_eq!((n, imgs, sig.as_str(), unchecked), (4, 3, "unsigned", 3));
+        // 署名のスレッドが埋める: 本物の DLL は Microsoft のカタログ署名、存在しないファイルは開けない
+        let stop = AtomicBool::new(false);
+        let mut signs = SignCache::default();
+        assert_eq!(
+            backfill_signatures(&mut conn, &mut signs, &stop).unwrap(),
+            3
+        );
+        assert_eq!(
+            backfill_signatures(&mut conn, &mut signs, &stop).unwrap(),
+            0
+        );
+        let rows: Vec<(String, Option<String>, Option<String>)> = conn
             .prepare("SELECT path, sign_status, signer FROM image_ops ORDER BY id")
             .unwrap()
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(signs[0].1.as_deref(), Some("unreadable"));
-        assert_eq!(signs[3].1.as_deref(), Some("valid"), "{signs:?}");
-        assert!(signs[3].2.as_deref().unwrap_or("").contains("Microsoft"));
-        // v1 の行 (署名の列が NULL) は、次に同じイメージが来た時に埋める
-        conn.execute(
-            "UPDATE images SET signer = NULL, sign_status = NULL WHERE path = ?1",
-            [&real],
-        )
-        .unwrap();
-        images.cache.clear();
-        let again = vec![rec(7, 150, &real, props)];
-        flush(
-            &mut conn,
-            1,
-            &mut procs,
-            &mut images,
-            &mut Enrich::default(),
-            &again,
-            &mut chain,
-        )
-        .unwrap();
+        assert_eq!(rows[0].1.as_deref(), Some("unreadable"));
+        assert_eq!(rows[3].1.as_deref(), Some("valid"), "{rows:?}");
+        assert!(rows[3].2.as_deref().unwrap_or("").contains("Microsoft"));
+        // 同じ中身を別の名前で読み込んだら、書き込みの時に DB の記録から埋める
+        let again = vec![rec(7, 150, r"\SystemRoot\System32\kernel32.dll", props)];
+        assert_eq!(
+            flush(
+                &mut conn,
+                1,
+                &mut procs,
+                &mut images,
+                &mut hashes,
+                &again,
+                &mut chain,
+            )
+            .unwrap(),
+            (1, false)
+        );
         let st: (Option<String>, i64) = conn
             .query_row(
                 "SELECT sign_status, (SELECT count(*) FROM images) FROM image_ops WHERE id = 5",
@@ -916,13 +1011,23 @@ mod tests {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!(st, (Some("valid".into()), 3));
-        // 起動時の見直しでも埋まる (存在しないファイルは「開けない」として埋め、二度と調べない)
+        assert_eq!(st, (Some("valid".into()), 4));
+        // 止める旗が立っていれば調べない (存在しないファイルは「開けない」として埋め、二度と調べない)
         conn.execute("UPDATE images SET sign_status = NULL", [])
             .unwrap();
         let mut signs = SignCache::default();
-        assert_eq!(backfill_signatures(&conn, &mut signs).unwrap(), 3);
-        assert_eq!(backfill_signatures(&conn, &mut signs).unwrap(), 0);
+        assert_eq!(
+            backfill_signatures(&mut conn, &mut signs, &AtomicBool::new(true)).unwrap(),
+            0
+        );
+        assert_eq!(
+            backfill_signatures(&mut conn, &mut signs, &stop).unwrap(),
+            4
+        );
+        assert_eq!(
+            backfill_signatures(&mut conn, &mut signs, &stop).unwrap(),
+            0
+        );
         let valid: i64 = conn
             .query_row(
                 "SELECT count(*) FROM images WHERE sign_status = 1",
@@ -930,7 +1035,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(valid, 1);
+        assert_eq!(valid, 2);
         // 1601 年の時刻なので保持期間で消える (最新の 1 行は残す)
         assert_eq!(apply_retention(&conn, 7).unwrap(), 4);
         let left: i64 = conn

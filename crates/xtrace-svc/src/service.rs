@@ -20,7 +20,7 @@ use windows_service::{
         ServiceFailureResetPeriod, ServiceInfo, ServiceStartType, ServiceState, ServiceStatus,
         ServiceType,
     },
-    service_control_handler::{self, ServiceControlHandlerResult},
+    service_control_handler::{self, ServiceControlHandlerResult, ServiceStatusHandle},
     service_dispatcher,
     service_manager::{ServiceManager, ServiceManagerAccess},
 };
@@ -53,14 +53,22 @@ fn service_main(_args: Vec<OsString>) {
 fn run_service() -> windows_service::Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_for_handler = stop.clone();
+    // 停止の要求を受けたらすぐ「停止中」を返す (DB の書き終わりまで数秒かかる。
+    // Running のままだと Stop-Service が「停止できない」として失敗する)
+    let handle: Arc<OnceLock<ServiceStatusHandle>> = Arc::new(OnceLock::new());
+    let handle_for_handler = handle.clone();
     let status = service_control_handler::register(SERVICE_NAME, move |control| match control {
         ServiceControl::Stop | ServiceControl::Shutdown | ServiceControl::Preshutdown => {
             stop_for_handler.store(true, Ordering::Relaxed);
+            if let Some(h) = handle_for_handler.get() {
+                let _ = h.set_service_status(stop_pending());
+            }
             ServiceControlHandlerResult::NoError
         }
         ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
         _ => ServiceControlHandlerResult::NotImplemented,
     })?;
+    let _ = handle.set(status);
 
     let set = |state: ServiceState, exit_code: ServiceExitCode, wait_hint: Duration| {
         status.set_service_status(ServiceStatus {
@@ -99,6 +107,19 @@ fn run_service() -> windows_service::Result<()> {
     );
     set(ServiceState::Stopped, exit_code, Duration::ZERO)?;
     Ok(())
+}
+
+/// 停止中 (書き終わるまでの目安を 30 秒とする)
+fn stop_pending() -> ServiceStatus {
+    ServiceStatus {
+        service_type: ServiceType::OWN_PROCESS,
+        current_state: ServiceState::StopPending,
+        controls_accepted: ServiceControlAccept::empty(),
+        exit_code: ServiceExitCode::Win32(0),
+        checkpoint: 1,
+        wait_hint: Duration::from_secs(30),
+        process_id: None,
+    }
 }
 
 /// データフォルダを SYSTEM と Administrators だけがアクセスできるようにする。
