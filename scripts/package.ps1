@@ -19,8 +19,8 @@ $zip = Join-Path $distDir "$name.zip"
 # ---- ビルド (ドライバは build-driver.ps1 で .sys に署名済みになる) ----
 cmd /c "powershell -NoProfile -ExecutionPolicy Bypass -File `"$PSScriptRoot\build-driver.ps1`" -Release 2>&1" | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "build-driver.ps1 failed ($LASTEXITCODE)" }
-cmd /c "cargo build --release --manifest-path `"$root\Cargo.toml`" -p xtrace-svc -p xtrace-gui 2>&1" | Select-Object -Last 1
-if ($LASTEXITCODE -ne 0) { throw "cargo build xtrace-svc/xtrace-gui failed ($LASTEXITCODE)" }
+cmd /c "cargo build --release --manifest-path `"$root\Cargo.toml`" -p xtrace-svc -p xtrace-viewer 2>&1" | Select-Object -Last 1
+if ($LASTEXITCODE -ne 0) { throw "cargo build xtrace-svc/xtrace-viewer failed ($LASTEXITCODE)" }
 $rel = Join-Path $root 'target\release'
 
 # ---- WDK ツールと証明書 ----
@@ -48,7 +48,7 @@ Copy-Item (Join-Path $rel 'package\xtrace_driver.sys') $drvDir
 Copy-Item (Join-Path $rel 'package\xtrace_driver.pdb') $symDir
 Copy-Item (Join-Path $rel 'package\XTraceTestCert.cer') $stage
 Copy-Item (Join-Path $rel 'xtrace-svc.exe') $stage
-Copy-Item (Join-Path $rel 'xtrace-gui.exe') $stage
+Copy-Item (Join-Path $rel 'xtrace-viewer.exe') $stage
 Copy-Item (Join-Path $root 'packaging\*.ps1') $stage
 
 # ---- INF (DriverVer を埋める) → CAT → 署名 ----

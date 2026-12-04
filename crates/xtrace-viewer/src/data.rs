@@ -76,6 +76,10 @@ pub struct Proc {
     pub origin: Origin,
     /// 表示期間の外にいた親 (子をつなぐために読み足した)
     pub context: bool,
+    /// proclog.db の sessions.id (起動の記録を書いたセッション)。記録が無ければ 0
+    pub session: i64,
+    /// まだ動いている (終了の記録が無く、今の起動以降 / 最新のセッションで起動した)
+    pub alive: bool,
     /// fileops.db / registry.db の processes.id
     pub file_ids: Vec<i64>,
     pub reg_ids: Vec<i64>,
@@ -109,6 +113,8 @@ impl Proc {
             exit_status: None,
             origin,
             context: false,
+            session: 0,
+            alive: false,
             file_ids: Vec::new(),
             reg_ids: Vec::new(),
             files: 0,
@@ -155,6 +161,89 @@ pub struct Snapshot {
     /// 開けなかった DB など
     pub warnings: Vec<String>,
     pub elapsed: Duration,
+    /// 「実行中」の判定に使ったもの (画面に出す説明)
+    pub alive_basis: &'static str,
+    /// 読み込んだ時刻 (FILETIME)
+    pub now: i64,
+}
+
+/// 「実行中」の判定のもと
+struct AliveRule {
+    /// 最後の OS 起動の時刻 (FILETIME)
+    boot: Option<i64>,
+    /// `boot` が OS から取ったもの (この PC の DB)
+    local: bool,
+    /// proclog.db の最新のセッション
+    latest_session: i64,
+}
+
+impl AliveRule {
+    fn read(c: &Connection) -> rusqlite::Result<Self> {
+        let (latest_session, host): (i64, Option<String>) = c
+            .query_row(
+                "SELECT id, host FROM sessions ORDER BY id DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or((0, None));
+        let here = std::env::var("COMPUTERNAME").unwrap_or_default();
+        let local = host.is_some_and(|h| !here.is_empty() && h.eq_ignore_ascii_case(&here));
+        let boot = if local {
+            // SAFETY: 引数なしの読み取りだけ
+            let uptime_ms =
+                unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+            Some(filetime_now() - uptime_ms as i64 * 10_000)
+        } else {
+            // 別の PC の DB: smss.exe は OS の起動ごとに System (pid 4) から 1 回だけ起動される。
+            // ドライバが起動時から動いていれば、その記録が最後の起動の時刻になる
+            c.query_row(
+                "SELECT max(timestamp) FROM process_events
+                 WHERE kind = 1 AND parent_pid = 4 AND lower(image_path) LIKE '%\\smss.exe'",
+                [],
+                |r| r.get::<_, Option<i64>>(0),
+            )?
+        };
+        Ok(Self {
+            boot,
+            local,
+            latest_session,
+        })
+    }
+
+    fn basis(&self) -> &'static str {
+        match (self.local, self.boot) {
+            (true, _) => "終了の記録が無く、この PC の起動以降に始まったもの",
+            (false, Some(_)) => {
+                "終了の記録が無く、記録上の最後の OS 起動 (smss.exe) 以降に始まったもの"
+            }
+            (false, None) => "終了の記録が無く、最新のセッションで記録したもの",
+        }
+    }
+
+    fn alive(&self, p: &Proc) -> bool {
+        match (p.origin, self.boot) {
+            (Origin::Logged, Some(boot)) => p.end.is_none() && p.start >= boot,
+            (Origin::Logged, None) => p.end.is_none() && p.session == self.latest_session,
+            // サービスより前から動いていたもの: この起動の中で OS に照会したものなら生きているとみなす
+            (Origin::Earlier, Some(boot)) => p.start >= boot || p.pid == 4,
+            _ => false,
+        }
+    }
+}
+
+/// 同じ pid で後から起動したプロセスがあれば、前のものは終わっている (終了の記録を取りこぼしていても)
+fn drop_reused_pids(procs: &mut [Proc]) {
+    let mut latest: HashMap<u32, i64> = HashMap::new();
+    for p in procs.iter().filter(|p| p.origin == Origin::Logged) {
+        let e = latest.entry(p.pid).or_insert(p.start);
+        *e = (*e).max(p.start);
+    }
+    for p in procs.iter_mut() {
+        if p.alive && latest.get(&p.pid).is_some_and(|&s| s > p.start) {
+            p.alive = false;
+        }
+    }
 }
 
 /// 表示期間の開始 (FILETIME)。`None` = 全期間
@@ -168,15 +257,24 @@ pub fn load(dir: &Path, from: Option<i64>) -> Snapshot {
         roots: Vec::new(),
         warnings: Vec::new(),
         elapsed: Duration::ZERO,
+        alive_basis: "",
+        now: filetime_now(),
     };
     let mut index: HashMap<(u32, i64), usize> = HashMap::new();
 
-    match open(&dir.join("proclog.db"))
-        .and_then(|c| load_processes(&c, from, &mut snap, &mut index))
-    {
+    let mut rule = AliveRule {
+        boot: None,
+        local: false,
+        latest_session: 0,
+    };
+    match open(&dir.join("proclog.db")).and_then(|c| {
+        rule = AliveRule::read(&c)?;
+        load_processes(&c, from, rule.boot, &mut snap, &mut index)
+    }) {
         Ok(()) => {}
         Err(e) => snap.warnings.push(format!("proclog.db: {e}")),
     }
+    snap.alive_basis = rule.basis();
     for (file, kind) in [("fileops.db", Kind::File), ("registry.db", Kind::Reg)] {
         if let Err(e) =
             open(&dir.join(file)).and_then(|c| load_activity(&c, kind, from, &mut snap, &mut index))
@@ -195,6 +293,10 @@ pub fn load(dir: &Path, from: Option<i64>) -> Snapshot {
         }
     }
     link(&mut snap.procs);
+    for p in &mut snap.procs {
+        p.alive = rule.alive(p);
+    }
+    drop_reused_pids(&mut snap.procs);
     finish(&mut snap);
     snap.elapsed = t.elapsed();
     snap
@@ -215,12 +317,13 @@ fn proc_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Proc> {
     p.exit_status = r.get(9)?;
     p.start_text = r.get(10)?;
     p.end_text = r.get(11)?;
+    p.session = r.get(12)?;
     Ok(p)
 }
 
 fn proc_select(filter: &str) -> String {
     format!(
-        "SELECT {PROC_COLUMNS}, {}, {}
+        "SELECT {PROC_COLUMNS}, {}, {}, c.session_id
          FROM process_events c
          LEFT JOIN process_events e ON e.kind = 2 AND e.start_id = c.id
          WHERE c.kind = 1 AND {filter}",
@@ -229,20 +332,21 @@ fn proc_select(filter: &str) -> String {
     )
 }
 
-/// 表示期間に起動・終了したプロセスと、今のセッションでまだ動いているプロセス
+/// 表示期間に起動・終了したプロセスと、まだ動いているプロセス (最新のセッション、またはこの PC の起動以降)
 fn load_processes(
     c: &Connection,
     from: i64,
+    boot: Option<i64>,
     snap: &mut Snapshot,
     index: &mut HashMap<(u32, i64), usize>,
 ) -> rusqlite::Result<()> {
     let sql = proc_select(
         "(c.timestamp >= ?1 OR e.timestamp >= ?1
-          OR (e.id IS NULL AND c.session_id = (SELECT max(id) FROM sessions)))
+          OR (e.id IS NULL AND (c.session_id = (SELECT max(id) FROM sessions) OR c.timestamp >= ?2)))
          ORDER BY c.timestamp",
     );
     let mut stmt = c.prepare(&sql)?;
-    let rows = stmt.query_map([from], proc_from_row)?;
+    let rows = stmt.query_map(params![from, boot.unwrap_or(i64::MAX)], proc_from_row)?;
     for p in rows {
         let p = p?;
         index.insert((p.pid, p.start), snap.procs.len());
@@ -506,6 +610,63 @@ pub fn load_detail(dir: &Path, from: i64, file_ids: &[i64], reg_ids: &[i64]) -> 
     d
 }
 
+// ---- 時間軸の図: 時間ごとの操作数 ----------------------------------------------
+
+/// [from, to) を `files.len()` 個に区切った、ファイル / レジストリ操作の数 (全プロセス)
+pub struct Histogram {
+    pub from: i64,
+    pub to: i64,
+    pub files: Vec<u64>,
+    pub regs: Vec<u64>,
+    pub warnings: Vec<String>,
+}
+
+impl Histogram {
+    pub fn bucket(&self) -> i64 {
+        ((self.to - self.from) / self.files.len().max(1) as i64).max(1)
+    }
+}
+
+pub fn load_histogram(dir: &Path, from: i64, to: i64, buckets: usize) -> Histogram {
+    let mut h = Histogram {
+        from,
+        to,
+        files: vec![0; buckets],
+        regs: vec![0; buckets],
+        warnings: Vec::new(),
+    };
+    let size = h.bucket();
+    for (file, table, kind) in [
+        ("fileops.db", "file_events", Kind::File),
+        ("registry.db", "reg_events", Kind::Reg),
+    ] {
+        let r = open(&dir.join(file)).and_then(|c| {
+            let sql = format!(
+                "SELECT (timestamp - ?1) / ?2, count(*) FROM {table}
+                 WHERE timestamp >= ?1 AND timestamp < ?3 GROUP BY 1"
+            );
+            let mut stmt = c.prepare(&sql)?;
+            let mut rows = stmt.query(params![from, size, to])?;
+            let out = if kind == Kind::File {
+                &mut h.files
+            } else {
+                &mut h.regs
+            };
+            while let Some(r) = rows.next()? {
+                let i: i64 = r.get(0)?;
+                if let Some(slot) = out.get_mut(i as usize) {
+                    *slot += r.get::<_, i64>(1)? as u64;
+                }
+            }
+            Ok(())
+        });
+        if let Err(e) = r {
+            h.warnings.push(format!("{file}: {e}"));
+        }
+    }
+    h
+}
+
 fn counts(c: &Connection, sql: &str, from: i64) -> rusqlite::Result<Vec<(String, u64)>> {
     let mut stmt = c.prepare(sql)?;
     let v = stmt
@@ -750,6 +911,8 @@ mod tests {
             roots: vec![],
             warnings: vec![],
             elapsed: Duration::ZERO,
+            alive_basis: "",
+            now: 0,
         };
         finish(&mut snap);
         let pr = &snap.procs;
@@ -761,7 +924,7 @@ mod tests {
         assert_eq!((pr[2].subtree, pr[0].subtree), (3, 2));
     }
 
-    /// 実 DB で読み込みを試す: `XTRACE_DB_DIR=<フォルダ> cargo test -p xtrace-gui real_db -- --ignored --nocapture`
+    /// 実 DB で読み込みを試す: `XTRACE_DB_DIR=<フォルダ> cargo test -p xtrace-viewer real_db -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn real_db() {
@@ -806,6 +969,44 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn alive_rule() {
+        let mut a = p(1, None, 100, None);
+        a.session = 2;
+        let mut ended = p(2, None, 100, Some(150));
+        ended.session = 2;
+        let mut old = p(3, None, 10, None); // 前の起動 / 前のセッションで終了の記録が無いまま
+        old.session = 1;
+        let local = AliveRule {
+            boot: Some(50),
+            local: true,
+            latest_session: 2,
+        };
+        let copied = AliveRule {
+            boot: None,
+            local: false,
+            latest_session: 2,
+        };
+        for rule in [&local, &copied] {
+            assert!(rule.alive(&a));
+            assert!(!rule.alive(&ended));
+            assert!(!rule.alive(&old));
+        }
+        // サービスより前から動いていたものは、起動時刻が分かるときだけ
+        let mut earlier = p(4, None, 60, None);
+        earlier.origin = Origin::Earlier;
+        assert!(local.alive(&earlier));
+        assert!(!copied.alive(&earlier));
+
+        // 同じ pid が後で使われていれば、終了の記録が無くても終わっている
+        let mut procs = vec![p(7, None, 60, None), p(7, None, 80, None)];
+        for q in &mut procs {
+            q.alive = local.alive(q);
+        }
+        drop_reused_pids(&mut procs);
+        assert_eq!((procs[0].alive, procs[1].alive), (false, true));
     }
 
     #[test]

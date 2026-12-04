@@ -1,13 +1,15 @@
-//! xtrace-gui: 保存した DB を読んで、プロセスの親子ツリーと
+//! xtrace-viewer: 保存した DB を読んで、プロセスの親子ツリーと
 //! 各プロセスが操作したファイル・レジストリを図と一覧で見る。
 //!
-//! 使い方: `xtrace-gui.exe [DB のフォルダ]` (既定は C:\ProgramData\xtrace)。
+//! 使い方: `xtrace-viewer.exe [DB のフォルダ]` (既定は C:\ProgramData\xtrace)。
 //! DB は読み取り専用で開くので、サービスが動いたままでも使える (読むには管理者権限が要る)。
 
 #![windows_subsystem = "windows"]
 
 mod data;
 mod diagram;
+mod graph;
+mod timeline;
 
 use std::{
     collections::HashSet,
@@ -18,7 +20,7 @@ use std::{
     },
 };
 
-use data::{Detail, Op, Snapshot, Target};
+use data::{Detail, Histogram, Op, Snapshot, Target};
 use egui::{Color32, RichText, Ui};
 use egui_extras::{Column, TableBuilder};
 
@@ -31,11 +33,11 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1400.0, 900.0])
-            .with_title("xtrace ビューア"),
+            .with_title("xtrace viewer"),
         ..Default::default()
     };
     eframe::run_native(
-        "xtrace-gui",
+        "xtrace-viewer",
         options,
         Box::new(move |_cc| Ok(Box::new(App::new(dir)))),
     )
@@ -73,6 +75,27 @@ impl Range {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    /// 親子ツリー
+    Tree,
+    /// 実行中のものだけのツリー
+    Running,
+    /// 操作の多い順の平らな一覧
+    Ranking,
+}
+
+/// 右側の表示
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    /// 選んだプロセスの詳細
+    Detail,
+    /// 親子関係だけの全体図
+    Graph,
+    /// 時間軸
+    Timeline,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Diagram,
     Targets,
@@ -105,8 +128,22 @@ struct App {
     list_mode: ListMode,
     /// 子孫を含めた件数で表示するか
     subtree_counts: bool,
-    /// 左を「操作の多い順」の平らな一覧にする
-    ranking: bool,
+    /// 左の一覧の種類
+    side: Side,
+    /// 右側の表示
+    view: View,
+    /// 読み込むたびに増やす (全体図・時間軸の作り直しの判定)
+    generation: u64,
+    /// 全体図 (作った時の generation, 実行中だけか, 図)
+    graph: Option<(u64, bool, graph::Graph)>,
+    /// 全体図で見ている範囲
+    graph_rect: egui::Rect,
+    /// 次に描く時に全体図を選んだプロセスに合わせる
+    graph_focus: bool,
+    /// 時間軸で見ている範囲 (作った時の generation)
+    timeline: Option<(u64, timeline::Window)>,
+    hist: Option<(u64, Arc<Histogram>)>,
+    hist_rx: Option<(u64, Receiver<Histogram>)>,
     /// ファイル / レジストリ一覧の絞り込み
     filter: String,
     /// 次に描く時に関係図を選んだプロセスまでスクロールする
@@ -133,7 +170,15 @@ impl App {
             tab: Tab::Diagram,
             list_mode: ListMode::Grouped,
             subtree_counts: false,
-            ranking: false,
+            side: Side::Tree,
+            view: View::Detail,
+            generation: 0,
+            graph: None,
+            graph_rect: egui::Rect::NOTHING,
+            graph_focus: false,
+            timeline: None,
+            hist: None,
+            hist_rx: None,
             filter: String::new(),
             scroll_diagram: false,
             rows: Vec::new(),
@@ -174,6 +219,7 @@ impl App {
         }
         self.layout = Some((i, diagram::layout(&snap, i)));
         self.scroll_diagram = true;
+        self.graph_focus = true;
         if self.detail.as_ref().is_none_or(|(d, _)| *d != i) {
             self.filter.clear();
         }
@@ -203,6 +249,10 @@ impl App {
                 .zip(self.snap.as_ref())
                 .map(|(i, s)| (s.procs[i].pid, s.procs[i].start));
             self.snap = Some(Arc::new(snap));
+            self.generation += 1;
+            self.graph = None;
+            self.graph_rect = egui::Rect::NOTHING;
+            self.timeline = None;
             self.expanded.clear();
             self.selected = None;
             self.detail = None;
@@ -222,7 +272,13 @@ impl App {
             self.detail = Some((*i, Arc::new(d)));
             self.detail_rx = None;
         }
-        if self.loading.is_some() || self.detail_rx.is_some() {
+        if let Some((g, rx)) = &self.hist_rx
+            && let Ok(h) = rx.try_recv()
+        {
+            self.hist = Some((*g, Arc::new(h)));
+            self.hist_rx = None;
+        }
+        if self.loading.is_some() || self.detail_rx.is_some() || self.hist_rx.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
     }
@@ -241,7 +297,26 @@ impl App {
                     .is_some_and(|c| c.to_lowercase().contains(&q))
                 || p.image.to_lowercase().contains(&q)
         };
-        if self.ranking {
+        if self.side == Side::Running {
+            // 実行中のものだけ。親は一番近い実行中の先祖。検索中は一致したものを平らに
+            if !q.is_empty() {
+                self.rows = (0..snap.procs.len())
+                    .filter(|&i| snap.procs[i].alive && matches(&snap.procs[i]))
+                    .map(|i| (i, 0))
+                    .collect();
+                return;
+            }
+            let (roots, children) = graph::forest(snap, true);
+            let mut stack: Vec<(usize, usize)> = roots.iter().rev().map(|&r| (r, 0)).collect();
+            while let Some((i, d)) = stack.pop() {
+                self.rows.push((i, d));
+                for &c in children[i].iter().rev() {
+                    stack.push((c, d + 1));
+                }
+            }
+            return;
+        }
+        if self.side == Side::Ranking {
             // 操作の多い順 (操作のあるものだけ、平らに)
             let count = |p: &data::Proc| {
                 if self.subtree_counts {
@@ -341,28 +416,41 @@ impl App {
         let Some(snap) = self.snap.clone() else {
             return;
         };
+        let running = snap.procs.iter().filter(|p| p.alive).count();
         ui.horizontal(|ui| {
-            if ui.selectable_label(!self.ranking, "ツリー").clicked() {
-                self.ranking = false;
-                self.rows_dirty = true;
+            for (side, label) in [
+                (Side::Tree, "ツリー".to_owned()),
+                (Side::Running, format!("実行中 ({running})")),
+                (Side::Ranking, "操作の多い順".to_owned()),
+            ] {
+                if ui.selectable_label(self.side == side, label).clicked() && self.side != side {
+                    self.side = side;
+                    self.rows_dirty = true;
+                }
             }
-            if ui.selectable_label(self.ranking, "操作の多い順").clicked() {
-                self.ranking = true;
-                self.rows_dirty = true;
-            }
-            ui.separator();
-            if ui.small_button("すべて開く").clicked() {
-                self.expanded = (0..snap.procs.len())
-                    .filter(|&i| !snap.procs[i].children.is_empty())
-                    .collect();
-                self.rows_dirty = true;
-            }
-            if ui.small_button("すべて閉じる").clicked() {
-                self.expanded.clear();
-                self.rows_dirty = true;
+        });
+        ui.horizontal(|ui| {
+            if self.side == Side::Tree {
+                if ui.small_button("すべて開く").clicked() {
+                    self.expanded = (0..snap.procs.len())
+                        .filter(|&i| !snap.procs[i].children.is_empty())
+                        .collect();
+                    self.rows_dirty = true;
+                }
+                if ui.small_button("すべて閉じる").clicked() {
+                    self.expanded.clear();
+                    self.rows_dirty = true;
+                }
             }
             ui.label(RichText::new(format!("{} 行", self.rows.len())).weak());
         });
+        if self.side == Side::Running {
+            ui.label(
+                RichText::new(format!("実行中 = {}", snap.alive_basis))
+                    .small()
+                    .weak(),
+            );
+        }
         ui.separator();
         let row_h = ui.spacing().interact_size.y;
         let mut area = egui::ScrollArea::vertical().auto_shrink(false);
@@ -383,8 +471,8 @@ impl App {
         let mut toggle = None;
         let mut pick = None;
         let rows = &self.rows;
-        // 検索中・操作の多い順は平らな一覧なので開閉しない
-        let flat = self.ranking || !self.search.trim().is_empty();
+        // 検索中・操作の多い順は平らな一覧、実行中は全部開いた木なので開閉しない
+        let flat = self.side != Side::Tree || !self.search.trim().is_empty();
         let weak = ui.visuals().weak_text_color();
         area.show_rows(ui, row_h, rows.len(), |ui, range| {
             for &(i, depth) in &rows[range] {
@@ -412,7 +500,7 @@ impl App {
                         (p.files, p.regs)
                     };
                     let mut text = RichText::new(p.label());
-                    if p.end.is_some() || p.context {
+                    if !p.alive {
                         text = text.color(weak);
                     }
                     if p.elevated {
@@ -426,10 +514,11 @@ impl App {
                         "{}\n開始 {}{}",
                         p.image,
                         p.start_text,
-                        p.end_text
-                            .as_ref()
-                            .map(|e| format!("\n終了 {e}"))
-                            .unwrap_or_default()
+                        match &p.end_text {
+                            Some(e) => format!("\n終了 {e}"),
+                            None if p.alive => "\n実行中".to_owned(),
+                            None => "\n終了の記録なし".to_owned(),
+                        }
                     ));
                     if f + r > 0 {
                         ui.label(RichText::new(format!("F{f} R{r}")).small().weak());
@@ -446,6 +535,118 @@ impl App {
         if let Some(i) = pick {
             self.select(i, ui.ctx());
             self.scroll_to_selected = false;
+        }
+    }
+
+    /// 右側: 表示の切り替えと中身
+    fn central(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.view, View::Detail, "プロセスの詳細");
+            ui.selectable_value(&mut self.view, View::Graph, "親子関係の全体図");
+            ui.selectable_value(&mut self.view, View::Timeline, "時間軸");
+        });
+        ui.separator();
+        match self.view {
+            View::Detail => self.details(ui),
+            View::Graph => self.graph_view(ui),
+            View::Timeline => self.timeline_view(ui),
+        }
+    }
+
+    fn graph_view(&mut self, ui: &mut Ui) {
+        let Some(snap) = self.snap.clone() else {
+            ui.centered_and_justified(|ui| ui.spinner());
+            return;
+        };
+        // 左が「実行中」なら実行中のものだけで描く
+        let alive_only = self.side == Side::Running;
+        if self
+            .graph
+            .as_ref()
+            .is_none_or(|(g, a, _)| *g != self.generation || *a != alive_only)
+        {
+            let g = graph::build(&snap, alive_only);
+            // 縦に長すぎる時は全体を収めると字が潰れるので、左上から実寸で見せる
+            let view = ui.available_size();
+            self.graph_rect = if g.bounds.height() > view.y * 3.0 {
+                egui::Rect::from_min_size(g.bounds.min - egui::vec2(10.0, 10.0), view)
+            } else {
+                g.bounds
+            };
+            self.graph = Some((self.generation, alive_only, g));
+            self.graph_focus = self.selected.is_some();
+        }
+        let Some((_, _, g)) = &self.graph else { return };
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "{}{} 個 (箱 {} 個)。Ctrl+ホイールで拡大・縮小、ドラッグで移動。子のない同名のプロセスは 1 つの箱にまとめる",
+                    if alive_only { "実行中のプロセス " } else { "プロセス " },
+                    g.node_of.len(),
+                    g.nodes.len()
+                ))
+                .weak(),
+            );
+            if ui.small_button("全体を表示").clicked() {
+                self.graph_rect = g.bounds;
+            }
+            if self.selected.is_some() && ui.small_button("選んだプロセスへ").clicked() {
+                self.graph_focus = true;
+            }
+        });
+        if std::mem::take(&mut self.graph_focus)
+            && let Some(r) = self.selected.and_then(|s| {
+                let size = ui.available_size();
+                graph::focus(g, s, (size.x, size.y))
+            })
+        {
+            self.graph_rect = r;
+        }
+        let clicked = graph::show(ui, &snap, g, &mut self.graph_rect, self.selected);
+        if let Some(c) = clicked {
+            self.select(c, ui.ctx());
+            // 全体図の中でクリックした時は、見ている範囲を動かさない
+            self.graph_focus = false;
+        }
+    }
+
+    fn timeline_view(&mut self, ui: &mut Ui) {
+        if self.rows_dirty {
+            self.rebuild_rows();
+        }
+        let Some(snap) = self.snap.clone() else {
+            ui.centered_and_justified(|ui| ui.spinner());
+            return;
+        };
+        let generation = self.generation;
+        if self.timeline.as_ref().is_none_or(|(g, _)| *g != generation) {
+            self.timeline = Some((generation, timeline::Window::full(&snap)));
+        }
+        // 操作の数は全期間を一度だけ数えて、拡大しても同じものを使う
+        if self.hist.as_ref().is_none_or(|(g, _)| *g != generation)
+            && self.hist_rx.as_ref().is_none_or(|(g, _)| *g != generation)
+        {
+            let w = timeline::Window::full(&snap);
+            let (dir, from, to) = (snap.dir.clone(), w.t0 as i64, w.t1 as i64);
+            let (tx, rx) = channel();
+            let ctx = ui.ctx().clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(data::load_histogram(&dir, from, to, 1200));
+                ctx.request_repaint();
+            });
+            self.hist_rx = Some((generation, rx));
+        }
+        let hist = self
+            .hist
+            .as_ref()
+            .filter(|(g, _)| *g == generation)
+            .map(|(_, h)| h.clone());
+        let Some((_, win)) = &mut self.timeline else {
+            return;
+        };
+        let clicked = timeline::show(ui, &snap, &self.rows, win, hist.as_deref(), self.selected);
+        if let Some(c) = clicked {
+            self.select(c, ui.ctx());
         }
     }
 
@@ -779,6 +980,6 @@ impl eframe::App for App {
             .default_size(380.0)
             .min_size(300.0)
             .show(ui, |ui| self.tree(ui));
-        egui::CentralPanel::default().show(ui, |ui| self.details(ui));
+        egui::CentralPanel::default().show(ui, |ui| self.central(ui));
     }
 }

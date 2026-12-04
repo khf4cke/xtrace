@@ -10,7 +10,7 @@ fn main() {
         && std::env::var("PROFILE").as_deref() == Ok("release")
     {
         embed_manifest(
-            new_manifest("xtrace-gui")
+            new_manifest("xtrace-viewer")
                 .requested_execution_level(ExecutionLevel::RequireAdministrator),
         )
         .expect("embedding manifest");

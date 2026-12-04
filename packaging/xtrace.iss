@@ -32,20 +32,22 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Files]
 Source: "{#StageDir}\xtrace-svc.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#StageDir}\xtrace-gui.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\xtrace-viewer.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\XTraceTestCert.cer"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\driver\*"; DestDir: "{app}\driver"; Flags: ignoreversion
 Source: "{#StageDir}\symbols\*"; DestDir: "{app}\symbols"; Flags: ignoreversion
 Source: "{#StageDir}\common.ps1"; DestDir: "{app}\setup"; Flags: ignoreversion
 Source: "{#StageDir}\setup-actions.ps1"; DestDir: "{app}\setup"; Flags: ignoreversion
 
-; 旧名 proclog のショートカット (フォルダとサービスは setup-actions.ps1 の Prepare で外す)
+; 前の名前のビューア (proclog のフォルダとサービスは setup-actions.ps1 の Prepare で外す)
 [InstallDelete]
 Type: files; Name: "{autoprograms}\proclog ビューア.lnk"
+Type: files; Name: "{autoprograms}\xtrace ビューア.lnk"
+Type: files; Name: "{app}\xtrace-gui.exe"
 
 ; DB のビューア (DB は管理者だけが読めるので、管理者として実行する)
 [Icons]
-Name: "{autoprograms}\xtrace ビューア"; Filename: "{app}\xtrace-gui.exe"
+Name: "{autoprograms}\xtrace viewer"; Filename: "{app}\xtrace-viewer.exe"
 
 [CustomMessages]
 japanese.TestSigningOff=テスト署名モードが無効なため、ドライバを読み込めません。%n%nテスト署名モードを有効にしますか? (有効にした後、再起動してからもう一度セットアップを実行してください)

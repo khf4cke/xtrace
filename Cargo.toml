@@ -4,7 +4,7 @@ members = [
     "crates/xtrace-common",
     "crates/xtrace-driver",
     "crates/xtrace-svc",
-    "crates/xtrace-gui",
+    "crates/xtrace-viewer",
 ]
 
 [workspace.package]

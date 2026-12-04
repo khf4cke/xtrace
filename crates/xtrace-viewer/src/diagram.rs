@@ -153,6 +153,7 @@ pub struct Colors {
     pub file: Color32,
     pub reg: Color32,
     pub danger: Color32,
+    pub alive: Color32,
 }
 
 impl Colors {
@@ -180,6 +181,11 @@ impl Colors {
                 Color32::from_rgb(230, 90, 90)
             } else {
                 Color32::from_rgb(200, 40, 40)
+            },
+            alive: if dark {
+                Color32::from_rgb(90, 190, 110)
+            } else {
+                Color32::from_rgb(40, 150, 70)
             },
         }
     }

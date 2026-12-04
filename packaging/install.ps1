@@ -34,7 +34,9 @@ Remove-XTraceDriver
 Install-XTraceDriver (Join-Path $PSScriptRoot 'driver\xtrace_driver.inf')
 New-Item -ItemType Directory -Force $InstallDir | Out-Null
 Copy-Item (Join-Path $PSScriptRoot 'xtrace-svc.exe') $InstallDir -Force
-Copy-Item (Join-Path $PSScriptRoot 'xtrace-gui.exe') $InstallDir -Force
+Copy-Item (Join-Path $PSScriptRoot 'xtrace-viewer.exe') $InstallDir -Force
+# 前の名前のビューア
+Remove-Item (Join-Path $InstallDir 'xtrace-gui.exe') -ErrorAction SilentlyContinue
 Register-XTraceService $DbPath
 
 Start-Sleep -Seconds 2

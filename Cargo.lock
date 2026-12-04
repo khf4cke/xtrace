@@ -4991,17 +4991,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "xtrace-gui"
-version = "0.1.0"
-dependencies = [
- "eframe",
- "egui",
- "egui_extras",
- "embed-manifest",
- "rusqlite",
-]
-
-[[package]]
 name = "xtrace-svc"
 version = "0.1.0"
 dependencies = [
@@ -5010,6 +4999,18 @@ dependencies = [
  "windows-service",
  "windows-sys 0.101.0",
  "xtrace-common",
+]
+
+[[package]]
+name = "xtrace-viewer"
+version = "0.1.0"
+dependencies = [
+ "eframe",
+ "egui",
+ "egui_extras",
+ "embed-manifest",
+ "rusqlite",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
