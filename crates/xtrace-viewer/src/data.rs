@@ -85,11 +85,15 @@ pub struct Proc {
     pub reg_ids: Vec<i64>,
     /// images.db の processes.id
     pub image_ids: Vec<i64>,
+    /// network.db の processes.id
+    pub net_ids: Vec<i64>,
     /// 表示期間内の操作数
     pub files: u64,
     pub regs: u64,
     /// 表示期間内のイメージの読み込み数 (操作数には数えない)
     pub images: u64,
+    /// 表示期間内の通信の数 (操作数には数えない)
+    pub nets: u64,
     pub parent: Option<usize>,
     pub children: Vec<usize>,
     /// 子孫を含めた数
@@ -122,9 +126,11 @@ impl Proc {
             file_ids: Vec::new(),
             reg_ids: Vec::new(),
             image_ids: Vec::new(),
+            net_ids: Vec::new(),
             files: 0,
             regs: 0,
             images: 0,
+            nets: 0,
             parent: None,
             children: Vec::new(),
             subtree: 1,
@@ -285,9 +291,10 @@ pub fn load(dir: &Path, from: Option<i64>) -> Snapshot {
         ("fileops.db", Kind::File),
         ("registry.db", Kind::Reg),
         ("images.db", Kind::Image),
+        ("network.db", Kind::Net),
     ] {
-        // images.db は後から足したので、無ければ何も言わない
-        if kind == Kind::Image && !dir.join(file).exists() {
+        // images.db / network.db は後から足したので、無ければ何も言わない
+        if matches!(kind, Kind::Image | Kind::Net) && !dir.join(file).exists() {
             continue;
         }
         if let Err(e) =
@@ -374,6 +381,7 @@ enum Kind {
     File,
     Reg,
     Image,
+    Net,
 }
 
 /// OS に照会した開始時刻と起動通知の時刻を同じプロセスとみなす差 (1 秒)
@@ -391,6 +399,7 @@ fn load_activity(
         Kind::File => "file_events",
         Kind::Reg => "reg_events",
         Kind::Image => "image_loads",
+        Kind::Net => "flows",
     };
     let sql = format!(
         "SELECT p.id, p.pid, p.start_time, p.image_path, p.source, count(*), {},
@@ -468,6 +477,10 @@ fn load_activity(
             Kind::Image => {
                 p.image_ids.push(id);
                 p.images += n as u64;
+            }
+            Kind::Net => {
+                p.net_ids.push(id);
+                p.nets += n as u64;
             }
         }
     }
@@ -613,6 +626,10 @@ pub struct Detail {
     pub reg_counts: Vec<(String, u64)>,
     /// 読み込んだイメージ (最初の読み込みの順)
     pub modules: Vec<Module>,
+    /// 通信 (始まりの順)
+    pub flows: Vec<NetFlow>,
+    /// 通信を相手 (名前、無ければ IP) ごとにまとめたもの (通信の多い順)
+    pub hosts: Vec<Host>,
     pub warnings: Vec<String>,
     /// 一覧の上限で切った
     pub truncated: bool,
@@ -632,6 +649,137 @@ pub struct Module {
     pub signature: &'static str,
     pub kernel: bool,
     pub sha256: Option<String>,
+}
+
+/// 通信の 1 行 (network.db の flows)
+#[derive(Debug, Clone)]
+pub struct NetFlow {
+    /// flows.id (pcapng の書き出しに使う)
+    pub id: i64,
+    pub time: String,
+    pub protocol: String,
+    /// このマシンから始めた
+    pub outbound: bool,
+    pub loopback: bool,
+    pub local: String,
+    pub remote_addr: String,
+    pub remote_port: u16,
+    /// DNS の応答から付けた名前
+    pub dns_name: Option<String>,
+    /// TLS の SNI / HTTP の Host
+    pub server_name: Option<String>,
+    /// 終わっていれば送受信のバイト数
+    pub bytes_out: Option<i64>,
+    pub bytes_in: Option<i64>,
+    /// 保存した中身のバイト数
+    pub captured: i64,
+    pub ended: Option<String>,
+}
+
+impl NetFlow {
+    /// 相手の名前 (SNI / Host を優先、無ければ DNS、どちらも無ければ空)
+    pub fn name(&self) -> Option<&str> {
+        self.server_name.as_deref().or(self.dns_name.as_deref())
+    }
+
+    /// 相手の IP:ポート
+    pub fn remote(&self) -> String {
+        if self.remote_addr.contains(':') {
+            format!("[{}]:{}", self.remote_addr, self.remote_port)
+        } else {
+            format!("{}:{}", self.remote_addr, self.remote_port)
+        }
+    }
+}
+
+/// 相手ごとにまとめた通信
+#[derive(Debug, Clone)]
+pub struct Host {
+    /// 名前 (無ければ IP)
+    pub name: String,
+    /// 名前が分からず IP だけ
+    pub unnamed: bool,
+    /// 相手の IP (重複なし、出てきた順)
+    pub addrs: Vec<String>,
+    /// "TCP 443" のような宛先 (重複なし)
+    pub ports: Vec<String>,
+    pub count: u64,
+    pub bytes_out: i64,
+    pub bytes_in: i64,
+    pub captured: i64,
+    pub first: String,
+    pub last: String,
+    pub flow_ids: Vec<i64>,
+}
+
+pub fn protocol_name(p: i64) -> String {
+    match p {
+        6 => "TCP".into(),
+        17 => "UDP".into(),
+        1 => "ICMP".into(),
+        58 => "ICMPv6".into(),
+        _ => format!("proto {p}"),
+    }
+}
+
+/// 通信を相手ごとにまとめる (通信の多い順)
+pub fn group_hosts(flows: &[NetFlow]) -> Vec<Host> {
+    let mut index: HashMap<String, usize> = HashMap::new();
+    let mut hosts: Vec<Host> = Vec::new();
+    for f in flows {
+        let (key, unnamed) = match f.name() {
+            Some(n) => (n.to_owned(), false),
+            None => (f.remote_addr.clone(), true),
+        };
+        let i = *index.entry(key.clone()).or_insert_with(|| {
+            hosts.push(Host {
+                name: key,
+                unnamed,
+                addrs: Vec::new(),
+                ports: Vec::new(),
+                count: 0,
+                bytes_out: 0,
+                bytes_in: 0,
+                captured: 0,
+                first: f.time.clone(),
+                last: f.time.clone(),
+                flow_ids: Vec::new(),
+            });
+            hosts.len() - 1
+        });
+        let h = &mut hosts[i];
+        if !h.addrs.contains(&f.remote_addr) {
+            h.addrs.push(f.remote_addr.clone());
+        }
+        // ICMP の「ポート」は種類とコードなので出さない
+        let port = if f.protocol.starts_with("ICMP") {
+            if f.outbound {
+                f.protocol.clone()
+            } else {
+                format!("{} (受信)", f.protocol)
+            }
+        } else if f.outbound {
+            format!("{} {}", f.protocol, f.remote_port)
+        } else {
+            // 相手から来た通信は、こちらの待ち受けポート
+            format!(
+                "{} {} (受信)",
+                f.protocol,
+                f.local.rsplit(':').next().unwrap_or("")
+            )
+        };
+        if !h.ports.contains(&port) {
+            h.ports.push(port);
+        }
+        h.count += 1;
+        h.bytes_out += f.bytes_out.unwrap_or(0);
+        h.bytes_in += f.bytes_in.unwrap_or(0);
+        h.captured += f.captured;
+        h.last.clone_from(&f.time);
+        h.flow_ids.push(f.id);
+    }
+    hosts.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
+    hosts
 }
 
 /// 署名レベル (SE_SIGNING_LEVEL_*) の表示名
@@ -663,8 +811,15 @@ pub fn load_detail(
     file_ids: &[i64],
     reg_ids: &[i64],
     image_ids: &[i64],
+    net_ids: &[i64],
 ) -> Detail {
     let mut d = Detail::default();
+    if !net_ids.is_empty()
+        && let Err(e) =
+            open(&dir.join("network.db")).and_then(|c| net_detail(&c, from, net_ids, &mut d))
+    {
+        d.warnings.push(format!("network.db: {e}"));
+    }
     if !image_ids.is_empty()
         && let Err(e) =
             open(&dir.join("images.db")).and_then(|c| image_detail(&c, from, image_ids, &mut d))
@@ -969,6 +1124,56 @@ fn image_detail(c: &Connection, from: i64, ids: &[i64], d: &mut Detail) -> rusql
     Ok(())
 }
 
+fn net_detail(c: &Connection, from: i64, ids: &[i64], d: &mut Detail) -> rusqlite::Result<()> {
+    let ids = id_list(ids);
+    // length() は BLOB の中身を読まずに長さを返す
+    let sql = format!(
+        "SELECT f.id, {}, f.protocol, f.direction, f.flags, f.local_addr, f.local_port,
+                f.remote_addr, f.remote_port, f.remote_name, f.server_name,
+                e.bytes_out, e.bytes_in, {},
+                (SELECT coalesce(sum(length(x.data)), 0) FROM flow_data x WHERE x.flow_ref = f.id)
+         FROM flows f LEFT JOIN flow_ends e ON e.flow_ref = f.id
+         WHERE f.process_id IN ({ids}) AND f.timestamp >= ?1
+         ORDER BY f.timestamp LIMIT {}",
+        local_time("f.timestamp", true),
+        local_time("e.timestamp", true),
+        DETAIL_LIMIT + 1
+    );
+    d.flows = c
+        .prepare(&sql)?
+        .query_map([from], |r| {
+            let local_addr: String = r.get(5)?;
+            let local_port: i64 = r.get(6)?;
+            Ok(NetFlow {
+                id: r.get(0)?,
+                time: r.get(1)?,
+                protocol: protocol_name(r.get(2)?),
+                outbound: r.get::<_, i64>(3)? == 0,
+                loopback: r.get::<_, i64>(4)? & 1 != 0,
+                local: if local_addr.contains(':') {
+                    format!("[{local_addr}]:{local_port}")
+                } else {
+                    format!("{local_addr}:{local_port}")
+                },
+                remote_addr: r.get(7)?,
+                remote_port: r.get::<_, i64>(8)? as u16,
+                dns_name: r.get(9)?,
+                server_name: r.get(10)?,
+                bytes_out: r.get(11)?,
+                bytes_in: r.get(12)?,
+                ended: r.get(13)?,
+                captured: r.get(14)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    if d.flows.len() > DETAIL_LIMIT {
+        d.flows.truncate(DETAIL_LIMIT);
+        d.truncated = true;
+    }
+    d.hosts = group_hosts(&d.flows);
+    Ok(())
+}
+
 fn short(s: &str) -> String {
     let one_line = s.replace(['\r', '\n'], " ");
     if one_line.chars().count() > 80 {
@@ -1047,6 +1252,48 @@ mod tests {
         assert_eq!((pr[2].subtree, pr[0].subtree), (3, 2));
     }
 
+    #[test]
+    fn groups_flows_by_name() {
+        let f = |id, addr: &str, port, dns: Option<&str>, sni: Option<&str>| NetFlow {
+            id,
+            time: format!("t{id}"),
+            protocol: "TCP".into(),
+            outbound: true,
+            loopback: false,
+            local: "10.0.0.2:50000".into(),
+            remote_addr: addr.into(),
+            remote_port: port,
+            dns_name: dns.map(Into::into),
+            server_name: sni.map(Into::into),
+            bytes_out: Some(10),
+            bytes_in: Some(20),
+            captured: 30,
+            ended: None,
+        };
+        let flows = [
+            f(1, "1.2.3.4", 443, Some("example.com"), Some("example.com")),
+            f(2, "9.9.9.9", 443, None, None),
+            f(3, "1.2.3.5", 443, Some("cdn.example"), Some("example.com")),
+            f(4, "1.2.3.4", 80, Some("example.com"), None),
+        ];
+        let h = group_hosts(&flows);
+        assert_eq!(h.len(), 2);
+        assert_eq!(
+            (h[0].name.as_str(), h[0].count, &h[0].addrs, &h[0].ports),
+            (
+                "example.com",
+                3,
+                &vec!["1.2.3.4".to_owned(), "1.2.3.5".to_owned()],
+                &vec!["TCP 443".to_owned(), "TCP 80".to_owned()]
+            )
+        );
+        assert_eq!(
+            (h[0].bytes_in, h[0].flow_ids.len(), h[0].last.as_str()),
+            (60, 3, "t4")
+        );
+        assert!(h[1].unnamed && h[1].name == "9.9.9.9");
+    }
+
     /// 実 DB で読み込みを試す: `XTRACE_DB_DIR=<フォルダ> cargo test -p xtrace-viewer real_db -- --ignored --nocapture`
     #[test]
     #[ignore]
@@ -1071,7 +1318,14 @@ mod tests {
             // 一番ファイル操作の多いプロセスの詳細
             if let Some(p) = s.procs.iter().max_by_key(|p| p.files + p.regs) {
                 let t = Instant::now();
-                let d = load_detail(&dir, s.from, &p.file_ids, &p.reg_ids, &p.image_ids);
+                let d = load_detail(
+                    &dir,
+                    s.from,
+                    &p.file_ids,
+                    &p.reg_ids,
+                    &p.image_ids,
+                    &p.net_ids,
+                );
                 println!(
                     "  busiest {} files={} regs={}: {} targets, {} ops, {} keys, {} reg ops, {:?}, {:?}",
                     p.label(),
@@ -1093,7 +1347,7 @@ mod tests {
             }
             // 一番 DLL を読み込んだプロセス
             if let Some(p) = s.procs.iter().max_by_key(|p| p.images) {
-                let d = load_detail(&dir, s.from, &[], &[], &p.image_ids);
+                let d = load_detail(&dir, s.from, &[], &[], &p.image_ids, &[]);
                 let unsigned = d.modules.iter().filter(|m| m.sign_warn).count();
                 println!(
                     "  most images {} loads={}: {} modules, {unsigned} unsigned or untrusted, {:?}",
@@ -1104,6 +1358,24 @@ mod tests {
                 );
                 if let Some(m) = d.modules.first() {
                     println!("  first module: {m:?}");
+                }
+            }
+            let net_procs: Vec<&Proc> = s.procs.iter().filter(|p| p.nets > 0).collect();
+            println!("  processes with network flows: {}", net_procs.len());
+            for p in net_procs.iter().take(8) {
+                let d = load_detail(&dir, s.from, &[], &[], &[], &p.net_ids);
+                println!(
+                    "  {} flows={}: {} hosts {:?}",
+                    p.label(),
+                    p.nets,
+                    d.hosts.len(),
+                    d.warnings
+                );
+                for h in d.hosts.iter().take(4) {
+                    println!(
+                        "    {} {:?} {:?} n={} in={} saved={}",
+                        h.name, h.addrs, h.ports, h.count, h.bytes_in, h.captured
+                    );
                 }
             }
         }

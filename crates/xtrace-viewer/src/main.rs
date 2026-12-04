@@ -106,6 +106,8 @@ enum Tab {
     Registry,
     /// 読み込んだ DLL など
     Modules,
+    /// 通信
+    Network,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -164,6 +166,10 @@ struct App {
     find_rx: Option<(u64, Receiver<search::Results>)>,
     /// 結果を種類で絞る
     found_kind: Option<search::HitKind>,
+    /// pcapng の書き出し中
+    export_rx: Option<Receiver<Result<(PathBuf, xtrace_pcap::ExportStats), String>>>,
+    /// 書き出しの結果 (表示する文, 書いたファイル)
+    export_msg: Option<(String, Option<PathBuf>)>,
 }
 
 impl App {
@@ -201,6 +207,8 @@ impl App {
             found: None,
             find_rx: None,
             found_kind: None,
+            export_rx: None,
+            export_msg: None,
         };
         app.reload(None);
         app
@@ -245,17 +253,18 @@ impl App {
             return;
         }
         let proc_ = &snap.procs[i];
-        let (file_ids, reg_ids, image_ids) = (
+        let (file_ids, reg_ids, image_ids, net_ids) = (
             proc_.file_ids.clone(),
             proc_.reg_ids.clone(),
             proc_.image_ids.clone(),
+            proc_.net_ids.clone(),
         );
         let (dir, from) = (snap.dir.clone(), snap.from);
         let (tx, rx) = channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let _ = tx.send(data::load_detail(
-                &dir, from, &file_ids, &reg_ids, &image_ids,
+                &dir, from, &file_ids, &reg_ids, &image_ids, &net_ids,
             ));
             ctx.request_repaint();
         });
@@ -302,6 +311,23 @@ impl App {
             self.hist = Some((*g, Arc::new(h)));
             self.hist_rx = None;
         }
+        if let Some(rx) = &self.export_rx
+            && let Ok(r) = rx.try_recv()
+        {
+            self.export_rx = None;
+            self.export_msg = Some(match r {
+                Ok((path, s)) => (
+                    format!(
+                        "{} に書き出しました ({} 通信, {} パケット)",
+                        path.display(),
+                        s.flows,
+                        s.packets
+                    ),
+                    Some(path),
+                ),
+                Err(e) => (format!("書き出せませんでした: {e}"), None),
+            });
+        }
         if let Some((g, rx)) = &self.find_rx
             && let Ok(r) = rx.try_recv()
         {
@@ -312,6 +338,7 @@ impl App {
             || self.detail_rx.is_some()
             || self.hist_rx.is_some()
             || self.find_rx.is_some()
+            || self.export_rx.is_some()
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
@@ -557,6 +584,11 @@ impl App {
                     if f + r > 0 {
                         ui.label(RichText::new(format!("F{f} R{r}")).small().weak());
                     }
+                    // 通信 (このプロセスだけの数)
+                    if p.nets > 0 {
+                        ui.label(RichText::new(format!("N{}", p.nets)).small().weak())
+                            .on_hover_text(format!("通信 {} 件", p.nets));
+                    }
                 });
             }
         });
@@ -614,7 +646,7 @@ impl App {
         ui.horizontal(|ui| {
             let r = ui.add(
                 egui::TextEdit::singleline(&mut self.find)
-                    .hint_text("パス・キー・値・SHA-256・署名者・コマンドライン (部分一致)")
+                    .hint_text("パス・キー・値・SHA-256・署名者・コマンドライン・接続先 (部分一致)")
                     .desired_width(420.0),
             );
             go |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -630,6 +662,7 @@ impl App {
             ui.checkbox(&mut s.files, "ファイル");
             ui.checkbox(&mut s.registry, "レジストリ");
             ui.checkbox(&mut s.images, "DLL");
+            ui.checkbox(&mut s.network, "通信");
             if self.find_rx.is_some() {
                 ui.spinner();
                 ui.label("検索中…");
@@ -731,6 +764,7 @@ impl App {
             search::HitKind::File => Tab::Files,
             search::HitKind::Registry => Tab::Registry,
             search::HitKind::Image => Tab::Modules,
+            search::HitKind::Network => Tab::Network,
         };
         self.filter = if h.kind == search::HitKind::Process {
             String::new()
@@ -917,16 +951,28 @@ impl App {
                 Tab::Modules,
                 format!("DLL ({})", detail.as_ref().map_or(0, |d| d.modules.len())),
             );
-            if matches!(self.tab, Tab::Files | Tab::Registry) {
+            ui.selectable_value(
+                &mut self.tab,
+                Tab::Network,
+                format!("通信 ({})", detail.as_ref().map_or(0, |d| d.flows.len())),
+            );
+            if matches!(self.tab, Tab::Files | Tab::Registry | Tab::Network) {
                 ui.separator();
                 ui.selectable_value(&mut self.list_mode, ListMode::Grouped, "対象ごと");
                 ui.selectable_value(&mut self.list_mode, ListMode::Timeline, "時系列");
             }
-            if matches!(self.tab, Tab::Files | Tab::Registry | Tab::Modules) {
+            if matches!(
+                self.tab,
+                Tab::Files | Tab::Registry | Tab::Modules | Tab::Network
+            ) {
                 ui.separator();
                 ui.add(
                     egui::TextEdit::singleline(&mut self.filter)
-                        .hint_text("パス・キーで絞り込み")
+                        .hint_text(if self.tab == Tab::Network {
+                            "名前・IP で絞り込み"
+                        } else {
+                            "パス・キーで絞り込み"
+                        })
                         .desired_width(240.0),
                 );
                 if !self.filter.is_empty() && ui.small_button("×").clicked() {
@@ -942,7 +988,7 @@ impl App {
                 ui.colored_label(ui.visuals().warn_fg_color, w);
             }
             if d.truncated
-                && matches!(self.tab, Tab::Files | Tab::Registry)
+                && matches!(self.tab, Tab::Files | Tab::Registry | Tab::Network)
                 && self.list_mode == ListMode::Timeline
             {
                 ui.label(
@@ -986,6 +1032,11 @@ impl App {
                         self.list_mode = ListMode::Timeline;
                         self.filter = name;
                     }
+                }
+            }
+            Tab::Network => {
+                if let Some(d) = &detail {
+                    self.network_tab(ui, p, d);
                 }
             }
             Tab::Modules => {
@@ -1033,6 +1084,276 @@ impl App {
             }
         }
     }
+}
+
+impl App {
+    /// 通信タブ: 相手ごと / 時系列の一覧と、Wireshark 用の書き出し
+    fn network_tab(&mut self, ui: &mut Ui, p: &data::Proc, d: &Detail) {
+        let q = self.filter.to_lowercase();
+        let keep = |s: &str| s.to_lowercase().contains(&q);
+        let flows: Vec<&data::NetFlow> = d
+            .flows
+            .iter()
+            .filter(|f| {
+                q.is_empty()
+                    || f.name().is_some_and(keep)
+                    || f.dns_name.as_deref().is_some_and(keep)
+                    || keep(&f.remote())
+            })
+            .collect();
+        ui.horizontal(|ui| {
+            let ids: Vec<i64> = flows.iter().map(|f| f.id).collect();
+            let r = ui
+                .add_enabled(
+                    !ids.is_empty() && self.export_rx.is_none(),
+                    egui::Button::new(format!("Wireshark 用に書き出す ({} 通信)", ids.len())),
+                )
+                .on_hover_text(
+                    "表示している通信を pcapng に書き出す (ダウンロード フォルダ)。\n\
+                     IP / TCP / UDP のヘッダは記録から作ったもの。\n\
+                     各通信の最初のパケットのコメントにプロセスと名前を入れる",
+                );
+            if r.clicked() {
+                self.export_pcap(ui.ctx(), p, ids);
+            }
+            if self.export_rx.is_some() {
+                ui.spinner();
+            }
+            if let Some((msg, path)) = &self.export_msg {
+                ui.label(RichText::new(msg).small());
+                if let Some(path) = path
+                    && ui.small_button("フォルダを開く").clicked()
+                {
+                    let _ = std::process::Command::new("explorer.exe")
+                        .arg(format!("/select,{}", path.display()))
+                        .spawn();
+                }
+            }
+        });
+        match self.list_mode {
+            ListMode::Grouped => {
+                let hosts =
+                    data::group_hosts(&flows.iter().map(|f| (*f).clone()).collect::<Vec<_>>());
+                if let Some(name) = hosts_table(ui, &hosts) {
+                    // 相手をクリック → その相手との通信を時系列で
+                    self.list_mode = ListMode::Timeline;
+                    self.filter = name;
+                }
+            }
+            ListMode::Timeline => flows_table(ui, &flows),
+        }
+    }
+
+    fn export_pcap(&mut self, ctx: &egui::Context, p: &data::Proc, ids: Vec<i64>) {
+        let Some(snap) = &self.snap else { return };
+        let db = snap.dir.join("network.db");
+        let downloads = std::env::var_os("USERPROFILE")
+            .map(|h| PathBuf::from(h).join("Downloads"))
+            .filter(|d| d.is_dir())
+            .unwrap_or_else(std::env::temp_dir);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or_default();
+        let stem = p
+            .name
+            .trim_end_matches(".exe")
+            .replace(|c: char| !c.is_alphanumeric() && c != '-', "_");
+        let out = downloads.join(format!("xtrace-{stem}-{}-{stamp}.pcapng", p.pid));
+        let (tx, rx) = channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let r = (|| -> Result<_, String> {
+                let c = data::open(&db).map_err(|e| e.to_string())?;
+                let f =
+                    std::fs::File::create(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+                let mut w = std::io::BufWriter::new(f);
+                let s = xtrace_pcap::export(&c, &ids, &mut w).map_err(|e| e.to_string())?;
+                Ok((out, s))
+            })();
+            let _ = tx.send(r);
+            ctx.request_repaint();
+        });
+        self.export_msg = None;
+        self.export_rx = Some(rx);
+    }
+}
+
+/// 相手ごとの通信。相手をクリックしたらその名前を返す
+fn hosts_table(ui: &mut Ui, rows: &[data::Host]) -> Option<String> {
+    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+    ui.style_mut().interaction.selectable_labels = false;
+    if rows.is_empty() {
+        ui.label(RichText::new("表示期間内に通信の記録はありません").weak());
+        return None;
+    }
+    let mut picked = None;
+    TableBuilder::new(ui)
+        .striped(true)
+        .resizable(true)
+        .sense(egui::Sense::click())
+        .column(Column::initial(240.0).clip(true))
+        .column(Column::initial(150.0).clip(true))
+        .column(Column::initial(100.0).clip(true))
+        .column(Column::auto().at_least(36.0))
+        .column(Column::initial(70.0))
+        .column(Column::initial(70.0))
+        .column(Column::initial(70.0))
+        .column(Column::remainder().at_least(170.0))
+        .header(20.0, |mut h| {
+            for t in [
+                "相手 (名前)",
+                "IP",
+                "宛先",
+                "回数",
+                "送信",
+                "受信",
+                "保存",
+                "最初",
+            ] {
+                h.col(|ui| {
+                    ui.strong(t);
+                });
+            }
+        })
+        .body(|body| {
+            body.rows(18.0, rows.len(), |mut row| {
+                let h = &rows[row.index()];
+                row.col(|ui| {
+                    let t = RichText::new(&h.name).monospace();
+                    ui.label(if h.unnamed { t.weak() } else { t })
+                        .on_hover_text(if h.unnamed {
+                            format!("{}\n(名前が分からない相手)", h.name)
+                        } else {
+                            h.name.clone()
+                        });
+                });
+                row.col(|ui| {
+                    let a = h.addrs.join(", ");
+                    ui.label(RichText::new(&a).monospace())
+                        .on_hover_text(h.addrs.join("\n"));
+                });
+                row.col(|ui| {
+                    ui.label(h.ports.join(", "));
+                });
+                row.col(|ui| {
+                    ui.label(h.count.to_string());
+                });
+                for b in [h.bytes_out, h.bytes_in, h.captured] {
+                    row.col(|ui| {
+                        ui.label(data::bytes(b));
+                    });
+                }
+                row.col(|ui| {
+                    ui.label(&h.first)
+                        .on_hover_text(format!("最初 {}\n最後 {}", h.first, h.last));
+                });
+                if row.response().clicked() {
+                    picked = Some(h.name.clone());
+                }
+            });
+        });
+    picked
+}
+
+/// 通信を時系列で
+fn flows_table(ui: &mut Ui, rows: &[&data::NetFlow]) {
+    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+    if rows.is_empty() {
+        ui.label(RichText::new("ありません").weak());
+        return;
+    }
+    let weak = ui.visuals().weak_text_color();
+    TableBuilder::new(ui)
+        .striped(true)
+        .resizable(true)
+        .column(Column::exact(170.0))
+        .column(Column::exact(36.0))
+        .column(Column::exact(50.0))
+        .column(Column::initial(220.0).clip(true))
+        .column(Column::initial(180.0).clip(true))
+        .column(Column::initial(70.0))
+        .column(Column::initial(70.0))
+        .column(Column::initial(70.0))
+        .column(Column::remainder().clip(true))
+        .header(20.0, |mut h| {
+            for t in [
+                "開始",
+                "向き",
+                "",
+                "相手 (名前)",
+                "相手の IP:ポート",
+                "送信",
+                "受信",
+                "保存",
+                "自分 / 終了",
+            ] {
+                h.col(|ui| {
+                    ui.strong(t);
+                });
+            }
+        })
+        .body(|body| {
+            body.rows(18.0, rows.len(), |mut row| {
+                let f = rows[row.index()];
+                row.col(|ui| {
+                    ui.label(&f.time);
+                });
+                row.col(|ui| {
+                    ui.label(if f.outbound { "→" } else { "←" })
+                        .on_hover_text(if f.outbound {
+                            "このマシンから始めた"
+                        } else {
+                            "相手から来た"
+                        });
+                });
+                row.col(|ui| {
+                    ui.label(&f.protocol);
+                });
+                row.col(|ui| {
+                    let name = f.name().unwrap_or("");
+                    let mut tip = String::new();
+                    if let Some(s) = &f.server_name {
+                        tip += &format!("SNI / Host: {s}\n");
+                    }
+                    if let Some(n) = &f.dns_name {
+                        tip += &format!("DNS: {n}\n");
+                    }
+                    if tip.is_empty() {
+                        tip = "名前が分からない相手".into();
+                    }
+                    ui.label(RichText::new(name).monospace())
+                        .on_hover_text(tip.trim_end());
+                });
+                row.col(|ui| {
+                    let mut t = RichText::new(f.remote()).monospace();
+                    if f.loopback {
+                        t = t.color(weak);
+                    }
+                    ui.label(t);
+                });
+                for b in [f.bytes_out, f.bytes_in] {
+                    row.col(|ui| {
+                        ui.label(b.map_or_else(|| "—".into(), data::bytes))
+                            .on_hover_text(if b.is_some() {
+                                "通信全体のバイト数"
+                            } else {
+                                "まだ終わっていない (または終わりを記録できなかった)"
+                            });
+                    });
+                }
+                row.col(|ui| {
+                    ui.label(data::bytes(f.captured));
+                });
+                row.col(|ui| {
+                    let mut s = f.local.clone();
+                    if let Some(e) = &f.ended {
+                        s += &format!("  終了 {e}");
+                    }
+                    ui.label(&s).on_hover_text(&s);
+                });
+            });
+        });
 }
 
 /// 操作の種類ごとの件数を横棒で

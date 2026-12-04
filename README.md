@@ -10,7 +10,8 @@ Windows のプロセス起動/終了をカーネルドライバで捕捉し、SQ
 | `crates/xtrace-common` | ドライバとサービスで共有する `#[repr(C)]` 構造体・IOCTL 定義 (`no_std`) |
 | `crates/xtrace-driver` | WDM カーネルドライバ (windows-drivers-rs) |
 | `crates/xtrace-svc` | ユーザーモード側 (受信 → SQLite) |
-| `crates/xtrace-viewer` | DB のビューア (egui)。プロセスの親子ツリーと、各プロセスが操作したファイル・レジストリ・読み込んだ DLL |
+| `crates/xtrace-viewer` | DB のビューア (egui)。プロセスの親子ツリーと、各プロセスが操作したファイル・レジストリ・読み込んだ DLL・通信 |
+| `crates/xtrace-pcap` | network.db の通信を pcapng (Wireshark) に書き出す (xtrace-svc とビューアで共用) |
 | `scripts/` | ビルド・署名、配布パッケージ作成、テスト VM の初期設定 |
 | `packaging/` | インストーラー定義 (`xtrace.iss`) と、配布物に入れる PowerShell スクリプト |
 
@@ -55,6 +56,13 @@ Windows のプロセス起動/終了をカーネルドライバで捕捉し、SQ
   - 署名の確認を別スレッドにして、書き込みを待たせないようにした
 - [x] G3: ビューアの「横断検索」(4 つの DB をまとめて、パス・キー・値・SHA-256・署名者・コマンドラインで探し、
   結果からプロセスの詳細へ移る)
+- [x] N1: 通信の始まりを WFP (ALE_FLOW_ESTABLISHED V4/V6) のコールアウトで捕捉 (プロトコル v7)、`--net-events`
+- [x] N2: `network.db` に保存 (プロセスへの紐付け、保持期間 7 日、ハッシュチェーン)、`--show-net`
+- [x] N3: DNS の名前解決を ETW (Microsoft-Windows-DNS-Client) で受け取り、どのプロセスがどの名前を引いたかと、
+  通信の相手の名前 (FQDN) を記録
+- [x] N4: 通信の中身を STREAM / DATAGRAM_DATA のコールアウトで捕捉 (プロトコル v8、1 通信・片方向あたり既定 1MiB)、
+  終わり (送受信バイト数)、TLS の SNI / HTTP の Host。`--export-pcap` で pcapng (Wireshark) に書き出す
+- [x] N5: ビューアの「通信」タブ (相手の名前・IP ごと / 時系列、Wireshark 用の書き出し)、横断検索に通信を追加
 
 ## 配布パッケージを作る (ホスト)
 
@@ -121,18 +129,26 @@ $exe = 'C:\Program Files\xtrace\xtrace-svc.exe'
 & $exe --show-files 50            # fileops.db の直近 50 件のファイル操作を表示
 & $exe --show-reg 50              # registry.db の直近 50 件のレジストリ操作を表示
 & $exe --show-images 50          # images.db の直近 50 件のイメージ (exe / DLL / ドライバ) の読み込みを表示
-& $exe --verify                   # 4 つの DB のハッシュチェーンを検証 (改ざんがあれば BROKEN と終了コード 1)
+& $exe --show-net 50              # network.db の直近 50 件の通信 (プロセス・相手の名前・IP・ポート) と DNS の問い合わせを表示
+& $exe --export-pcap C:\work\cap.pcapng         # 直近 200 件の通信を pcapng (Wireshark) に書き出す
+& $exe --export-pcap C:\work\cap.pcapng 12,15   # flows.id を指定して書き出す
+& $exe --verify                   # 5 つの DB のハッシュチェーンを検証 (改ざんがあれば BROKEN と終了コード 1)
 & $exe --quiet --duration 10      # コンソールで 10 秒記録 (サービスを止めてから。Ctrl+C でも終了)
 & $exe --file-events work --duration 10   # パスに "work" を含むファイル操作も画面に出す
 & $exe --reg-events XtraceTest --duration 10   # キー/値の名前に "XtraceTest" を含むレジストリ操作も画面に出す
 & $exe --image-events amsi --duration 10   # パスに "amsi" を含むイメージの読み込みも画面に出す
+& $exe --net-events 443 --duration 10      # 行に "443" を含む通信 (と DNS の問い合わせ、中身の受信) も画面に出す
 ```
 
 既定の DB は `C:\ProgramData\xtrace\proclog.db` (プロセス)、`C:\ProgramData\xtrace\fileops.db` (ファイル操作)、
-`C:\ProgramData\xtrace\registry.db` (レジストリ操作)、`C:\ProgramData\xtrace\images.db` (イメージの読み込み)。
+`C:\ProgramData\xtrace\registry.db` (レジストリ操作)、`C:\ProgramData\xtrace\images.db` (イメージの読み込み)、
+`C:\ProgramData\xtrace\network.db` (通信と DNS)。
 `--db` / `--file-db PATH` / `--no-file-db` / `--file-retention-days N` (既定 7、0 で消さない) /
 `--reg-db PATH` / `--no-reg-db` / `--reg-retention-days N` (既定 7) /
-`--image-db PATH` / `--no-image-db` / `--image-retention-days N` (既定 7) で変更できる。
+`--image-db PATH` / `--no-image-db` / `--image-retention-days N` (既定 7) /
+`--net-db PATH` / `--no-net-db` / `--net-retention-days N` (既定 7) /
+`--net-capture-bytes N` (1 通信・片方向あたり保存する中身のバイト数。既定 1048576、0 で中身を保存しない、`all` で上限なし)
+で変更できる。
 `install` に付けるとサービスの起動引数に入る。
 
 ### ビューア (xtrace-viewer)
@@ -142,7 +158,7 @@ $exe = 'C:\Program Files\xtrace\xtrace-svc.exe'
 DB は読み取り専用で開くので、サービスが動いたままでよい。
 
 - 上: DB のフォルダ、表示期間 (直近 1 時間 / 24 時間 / 7 日 / 全期間)、検索 (名前・PID・コマンドライン)
-- 左「ツリー」: プロセスの親子ツリー。`F` はファイル操作、`R` はレジストリ操作の件数 (表示期間内)。
+- 左「ツリー」: プロセスの親子ツリー。`F` はファイル操作、`R` はレジストリ操作、`N` は通信の件数 (表示期間内)。
   灰色は実行中でないもの。親が表示期間より前に起動していても、ツリーがつながるよう親を読み足す。
   左「実行中」: まだ動いているプロセスだけの木 (親は一番近い実行中の先祖)。終了の記録が無く、
   OS の最後の起動以降に始まったものを実行中とみなす。起動時刻は、この PC の DB なら OS から、
@@ -159,19 +175,25 @@ DB は読み取り専用で開くので、サービスが動いたままでよ�
   署名者 (デジタル署名の証明書の名前。署名が無ければ橙の「なし」、署名はあるが信頼できなければ橙で「(信頼されていない)」付き、
   ファイルが消えていて調べられなければ「(ファイルを開けない)」)、回数、SHA-256。
   署名者にマウスを乗せると OS が読み込み時に確かめた署名レベルも出る。パスで絞り込める
+- 「プロセスの詳細」の「通信」: 対象ごと (相手の名前ごと。名前は TLS の SNI / HTTP の Host、無ければ DNS の応答から。
+  どちらも無ければ IP で、灰色) に IP・宛先 (プロトコルとポート。相手から来た通信は「(受信)」とこちらのポート)・回数・
+  送受信のバイト数・保存した中身のバイト数、時系列 (1 通信ずつ、向き → 外へ / ← 相手から) を切り替える。
+  名前・IP で絞り込める。相手の行をクリックすると、その相手との通信を時系列で出す。
+  「Wireshark 用に書き出す」は表示している通信を pcapng にしてダウンロード フォルダ (`xtrace-<名前>-<pid>-<時刻>.pcapng`) に置く
 - 右上「親子関係の全体図」: 表示中のすべてのプロセス (左が「実行中」なら実行中のものだけ) を親子関係だけで描く。
   Ctrl+ホイールで拡大・縮小、ドラッグで移動。子を持たない同名のプロセスが同じ親の下に 3 つ以上あれば
   「名前 ×個数」の 1 つの箱にまとめる。緑の点は実行中。箱をクリックするとそのプロセスを選ぶ
 - 右上「時間軸」: 左の一覧に出ているプロセスを、起動から終了までの横棒で並べる (緑 = 実行中、
   薄い灰色 = 終了の記録が無いが実行中でもないもの)。上は全プロセスのファイル・レジストリ操作の数
   (高さは平方根)。Ctrl+ホイールで拡大・縮小、ドラッグで移動、ダブルクリックで元に戻す
-- 右上「横断検索」: 4 つの DB から部分一致 (大文字・小文字は区別しない) で探し、プロセスと対象ごとにまとめて並べる。
+- 右上「横断検索」: 5 つの DB から部分一致 (大文字・小文字は区別しない) で探し、プロセスと対象ごとにまとめて並べる。
   探すもの: プロセスの実行ファイル・コマンドライン・SHA-256 / ファイルのパス (名前変更の行き先も) /
-  レジストリのキー・値の名前・書き込んだ値・上書きや削除の前の値 / DLL などのパス・SHA-256・署名者。
+  レジストリのキー・値の名前・書き込んだ値・上書きや削除の前の値 / DLL などのパス・SHA-256・署名者 /
+  通信の相手の名前 (SNI・Host・DNS)・IP (「example.com」で、どのプロセスがそこへつないだかが分かる)。
   `C:\...` の形のパスは `\Device\HarddiskVolumeN\...` に直しても探す。表示期間内の記録だけを探し、
   種類ごとに 2,000 件まで (回数の多い順)。種類で絞れる。行をクリックすると、そのプロセスの詳細の該当する一覧
-  (ファイル・レジストリ・DLL) をその対象で絞り込んで出す。VM の DB (fileops 1.26M 行、registry 0.7M 行) の全期間で 1 秒前後
-- 4 つの DB は (pid, 開始時刻) でつなぐ。サービスより前から動いていたプロセスは fileops.db / registry.db / images.db の
+  (ファイル・レジストリ・DLL・通信) をその対象で絞り込んで出す。VM の DB (fileops 1.26M 行、registry 0.7M 行) の全期間で 1 秒前後
+- 5 つの DB は (pid, 開始時刻) でつなぐ。サービスより前から動いていたプロセスは fileops.db / registry.db / images.db / network.db の
   記録から作るので親は分からない (ツリーの根に並ぶ)。OS に照会した開始時刻は起動通知の時刻と数ミリ秒ずれるので、
   同じ pid で 1 秒以内なら proclog.db のプロセスと同じものとみなす
 - 時刻はローカル時刻
@@ -314,12 +336,43 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
   `SELECT time_utc, process, coalesce(dos_path, path) FROM image_ops WHERE sign_status = 'none';`
 - `signature` 列 (署名レベル) は OS が読み込み時に確かめた結果で、HVCI などが無い環境ではユーザーモードの DLL の多くが unchecked (0) になる
 
+### network.db スキーマ
+
+`C:\ProgramData\xtrace\network.db` (スキーマ v1)。fileops.db と同じく別ファイル・別スレッドで書く。
+
+| テーブル/ビュー | 内容 |
+|---|---|
+| `flows` | 通信の始まり 1 つ 1 行 (TCP は接続の確立、UDP などは最初のパケット)。`process_id`、`flow_id` (WFP のフローハンドル)、`ip_version`、`protocol` (6 TCP / 17 UDP / 1 ICMP / 58 ICMPv6)、`direction` (0 このマシンから / 1 相手から)、`flags` (bit0 ループバック / bit1 PID なし)、`local_addr` / `local_port` / `remote_addr` / `remote_port`、`remote_name` (DNS の応答から付けた相手の名前)、`server_name` (最初の送信データの TLS SNI / HTTP Host)、`chain_hash` |
+| `flow_data` | 通信の中身。`flow_ref` → `flows.id`、`direction` (0 送信 / 1 受信)、`offset` (その向きで何バイト目からか。TCP はストリーム上の位置)、`flags` (bit0 データグラム = 1 行 1 パケット / bit1 切り詰め)、`original_length`、`data` (BLOB)、`chain_hash` |
+| `flow_ends` | 通信の終わり (WFP がフローを消した時)。`flow_ref`、`bytes_out` / `bytes_in` (TCP はストリーム、UDP などはペイロードのバイト数。保存の上限と関係なく全体)、`chain_hash` |
+| `dns_queries` | 名前解決 1 回 1 行。`process_id` (名前解決を呼んだアプリ)、`name`、`qtype` (1 A / 28 AAAA / 65 HTTPS など)、`status` (0 成功 / 9003 名前なし / 1460 タイムアウトなど)、`addresses` (応答の IP、カンマ区切り)、`results` (CNAME を含む OS の結果の文字列)、`chain_hash` |
+| `processes` / `sessions` / `drop_stats` | fileops.db と同じ |
+| `net_flows` (ビュー) | `time_utc`、`pid`、`process`、`protocol` 名、`direction` (out / in)、アドレス・ポート、`remote_name`、`server_name`、`loopback`、終わりの `ended_at` / `bytes_out` / `bytes_in` |
+| `net_dns` (ビュー) | `time_utc`、`pid`、`process`、`name`、`qtype` 名、`status`、`addresses`、`results` |
+
+- 例 (どのプロセスがどの名前・IP につないだか):
+  `SELECT time_utc, pid, process, protocol, coalesce(server_name, remote_name) AS name, remote_addr, remote_port FROM net_flows ORDER BY id DESC LIMIT 50;`
+- 例 (ある通信で送った HTTP のリクエスト): `SELECT CAST(data AS TEXT) FROM flow_data WHERE flow_ref = 12 AND direction = 0 ORDER BY offset;`
+- 通信のプロセスはドライバ (WFP) が渡す PID。DNS の問い合わせは Dnscache サービス (svchost) が送るので、パケットからはアプリが
+  分からない。そのため DNS-Client の ETW イベント 3008 (問い合わせ完了。名前解決を呼んだプロセスで記録される) を
+  リアルタイムの ETW セッション `xtrace-dns` で受け取り、どのアプリがどの名前を引いたかを `dns_queries` に入れる
+- 通信は 3 秒待ってから書き、その間に届いた DNS の応答のアドレスと突き合わせて `remote_name` を付ける
+  (同じプロセスの問い合わせを優先。名前は 24 時間・10 万アドレスまで覚える)。同じ間に最初の送信データが届けば SNI / Host も入れる
+- 中身は 1 通信・片方向あたり `--net-capture-bytes` (既定 1MiB) まで。それより後は保存しないが、`flow_ends` のバイト数は全体
+- TLS (HTTPS など) の中身は暗号化されたまま保存する (復号しない)。SNI は暗号化前の ClientHello から取る
+- 保持期間 (既定 7 日) で `flows` / `flow_data` / `flow_ends` / `dns_queries` を消す
+- `--export-pcap` とビューアの書き出しは IP / TCP / UDP のヘッダを記録から作って pcapng (LINKTYPE_RAW、時刻は 100ns 単位) にする。
+  TCP は始まりに 3 ウェイハンドシェイク、終わりが分かれば FIN を足し、シーケンス番号はストリーム上の位置。
+  保存の上限で切れた所は Wireshark で「前のセグメントが無い」と出る。各通信の最初のパケットのコメントに
+  `xtrace flow #<flows.id> pid=<pid> <実行ファイル> remote=<DNS の名前> server_name=<SNI>` を入れる
+  (Wireshark の `frame.comment contains "powershell"` で絞れる)。MAC アドレス・IP の ID や TTL・TCP のオプションやウィンドウは本物ではない
+
 ### 改ざん検出 (ハッシュチェーン)
 
-- `process_events` / `file_events` / `reg_events` / `image_loads` の各行に `chain_hash = SHA-256(前の行の chain_hash || 行の内容)` を持たせる。
+- `process_events` / `file_events` / `reg_events` / `image_loads` / `flows` / `flow_data` / `flow_ends` / `dns_queries` の各行に `chain_hash = SHA-256(前の行の chain_hash || 行の内容)` を持たせる。
   行の内容は id ではなく解決済みの値 (パス文字列、プロセスの pid・開始時刻・イメージパスなど) なので、
   `paths` / `keys` / `processes` 側を書き換えても検出できる
-- `xtrace-svc --verify` で 4 つの DB を検証する。値の書き換え・途中の行の削除・参照先の書き換えは `BROKEN` (終了コード 1)
+- `xtrace-svc --verify` で 5 つの DB を検証する。値の書き換え・途中の行の削除・参照先の書き換えは `BROKEN` (終了コード 1)
 - 保持期間で消すときは id の小さい順に消し、最後に消した行のハッシュを `chain_state` に残してそこから検証する
 - 末尾の行をまとめて消されるとチェーンだけでは分からないので、各チェーンの先頭 (最新の id とハッシュ) を
   1 時間ごとと停止時にログ (`chain head id=... hash=...`) に出す。`--verify` の `head` と照合する
@@ -359,6 +412,20 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 - `bool::then_some(x)` は条件が偽でも `x` を作ってから捨てる。Drop で解放する型 (プール・ハンドル) に使うと、
   空のまま作られた値が解放されて落ちる (値削除の post で 0x135 REGISTRY_FILTER_DRIVER_EXCEPTION になった)。
   そういう型には `then(|| ...)` を使い、Drop でも NULL を確かめる
+- 通信は WFP のコールアウト (`FwpsCalloutRegister3` + BFE に `FwpmCalloutAdd0` / `FwpmFilterAdd0`、BFE が後から起動しても
+  `FwpmBfeStateSubscribeChanges0` で登録する)。ALE_FLOW_ESTABLISHED V4/V6 で始まり (PID・5 タプル) を積み、
+  `FwpsFlowAssociateContext0` でフローに文脈を付けて、TCP は STREAM V4/V6、それ以外は DATAGRAM_DATA V4/V6 のコールアウト
+  (`FWP_CALLOUT_FLAG_CONDITIONAL_ON_FLOW`) で中身を見る。すべて許可するだけで、パケットは変えない (`FWP_ACTION_CONTINUE`)
+- STREAM は `FwpsCopyStreamDataToBuffer0` でコピー。DATAGRAM_DATA の NET_BUFFER は受信がデータの先頭、送信がトランスポート
+  ヘッダの先頭から始まるので、送信は `transportHeaderSize` を飛ばす。どちらも DISPATCH_LEVEL で呼ばれるので非ページプール +
+  スピンロック
+- 通信の始まり・終わりは固定長リング 16384 件 (あふれたら古い方を捨てる)、中身は 8MB の可変長レコードのリング
+  (`IOCTL_XTRACE_READ_NET_DATA`, METHOD_OUT_DIRECT。あふれたら新しい方を捨てて数える)。
+  保存の上限 (`IOCTL_XTRACE_SET_NET_CONFIG`) を超えた分はドライバで捨てる
+- フローが消える時 (`flowDeleteFn`) に終わりと送受信のバイト数を積む。アンロードは残っているフローの文脈を
+  `FwpsFlowRemoveContext0` で外してから、コールアウトの登録解除が通るまで待つ
+- 起動直後は WFP (BFE) がまだ動いていないので、BFE が動き出した時にフィルタを登録する (それまでの通信は捕捉しない)。
+  サービスがつながるまでの分はリングに溜まる
 
 ### テスト結果 (フェーズ 7, Win10 22H2 VM)
 
@@ -513,6 +580,21 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
   - images は SHA-256 の計算がほぼ全部 (1,000 件で 18 秒)。ハッシュのキャッシュはメモリだけなので、起動のたびに読み込まれた
     DLL を全部読み直している
   - 保持期間の処理が起動直後に走り、fileops 14.5 秒、registry 5.5 秒、images 5.6 秒かかって溜まった分の書き込みと重なっている
+
+### テスト結果 (N1〜N5: 通信, Win10 22H2 VM)
+
+- インストーラーで上書きすると、再起動なしでドライバがプロトコル v8 に入れ替わり、network.db が作られた
+- 通信の PID: PowerShell の `Invoke-WebRequest https://example.com` → powershell.exe から 172.66.147.243:443 (TCP)、
+  DNS は Dnscache の svchost.exe から 10.10.10.1:53 (UDP)、SSH の受信は sshd.exe (相手から、ローカル 22)、
+  ループバックは両側の 2 行になった
+- 名前: example.com・www.microsoft.com の通信に DNS の名前と SNI が付いた。存在しない名前の問い合わせは status 9003 で記録された
+- 中身: example.com の HTTPS 1 通信で 8 行 5.5KB (送信 451B / 受信 5.0KB、暗号化されたまま)、DNS は 1 問い合わせ 2 行 (問い合わせと応答)
+- `--verify` は flows / dns_queries / flow_data / flow_ends とも OK。`--export-pcap` で 13 通信 132 パケットの pcapng を書き、
+  ブロックの構造・時刻の順・各通信のコメント (`xtrace flow #4 pid=2908 ...\sshd.exe` など) を確かめた
+  (Wireshark では開いていない)
+- ビューア: powershell.exe の「通信」に example.com / 172.66.147.243 / TCP 443、sshd.exe に 192.168.100.10 / TCP 22 (受信) 7 回、
+  横断検索の「example.com」で powershell.exe が出た。書き出しボタンで 1 通信 14 パケットの pcapng ができた
+- 未確認: 再起動直後 (BFE より前) の通信、大量の通信での中身のリングのあふれ、Driver Verifier 下での WFP
 
 ### トラブルシュート
 

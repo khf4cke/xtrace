@@ -1,5 +1,6 @@
-//! 4 つの DB をまとめて検索する (横断検索)。
+//! 5 つの DB をまとめて検索する (横断検索)。
 //! ファイルのパス、レジストリのキー・値の名前・値、DLL などのパス・SHA-256・署名者、
+//! 通信の相手の名前 (DNS / SNI / Host)・IP、
 //! プロセスの実行ファイル・コマンドライン・SHA-256 から、部分一致 (大文字小文字は区別しない) で探す。
 //! 結果はプロセスと対象ごとにまとめる。
 
@@ -22,6 +23,7 @@ pub enum HitKind {
     File,
     Registry,
     Image,
+    Network,
 }
 
 impl HitKind {
@@ -31,6 +33,7 @@ impl HitKind {
             HitKind::File => "ファイル",
             HitKind::Registry => "レジストリ",
             HitKind::Image => "DLL",
+            HitKind::Network => "通信",
         }
     }
 }
@@ -70,6 +73,7 @@ pub struct Scope {
     pub files: bool,
     pub registry: bool,
     pub images: bool,
+    pub network: bool,
 }
 
 impl Default for Scope {
@@ -79,6 +83,7 @@ impl Default for Scope {
             files: true,
             registry: true,
             images: true,
+            network: true,
         }
     }
 }
@@ -102,6 +107,7 @@ struct ProcMap<'a> {
     files: HashMap<i64, usize>,
     regs: HashMap<i64, usize>,
     images: HashMap<i64, usize>,
+    nets: HashMap<i64, usize>,
 }
 
 impl<'a> ProcMap<'a> {
@@ -111,11 +117,13 @@ impl<'a> ProcMap<'a> {
             files: HashMap::new(),
             regs: HashMap::new(),
             images: HashMap::new(),
+            nets: HashMap::new(),
         };
         for (i, p) in snap.procs.iter().enumerate() {
             m.files.extend(p.file_ids.iter().map(|&id| (id, i)));
             m.regs.extend(p.reg_ids.iter().map(|&id| (id, i)));
             m.images.extend(p.image_ids.iter().map(|&id| (id, i)));
+            m.nets.extend(p.net_ids.iter().map(|&id| (id, i)));
         }
         m
     }
@@ -131,6 +139,7 @@ impl<'a> ProcMap<'a> {
         let map = match kind {
             HitKind::File => &self.files,
             HitKind::Registry => &self.regs,
+            HitKind::Network => &self.nets,
             _ => &self.images,
         };
         match map.get(&id) {
@@ -256,6 +265,9 @@ pub fn search(dir: &Path, snap: &Snapshot, query: &str, scope: Scope) -> Results
     }
     if scope.images {
         run("images.db", &|c, r| images(c, &map, from, q, r));
+    }
+    if scope.network {
+        run("network.db", &|c, r| network(c, &map, from, q, r));
     }
     res.elapsed = t.elapsed();
     res
@@ -536,6 +548,56 @@ fn images(
     Ok(())
 }
 
+/// 通信: 相手の名前 (DNS / SNI / Host) と IP。プロセスと相手 (名前、無ければ IP) ごとにまとめる
+fn network(
+    c: &Connection,
+    map: &ProcMap<'_>,
+    from: i64,
+    q: &str,
+    res: &mut Results,
+) -> rusqlite::Result<()> {
+    let sql = format!(
+        "SELECT f.process_id, p.pid, p.image_path,
+                coalesce(f.server_name, f.remote_name, f.remote_addr) AS host, count(*),
+                group_concat(DISTINCT f.remote_addr), group_concat(DISTINCT f.remote_port), {}, {}
+         FROM flows f JOIN processes p ON p.id = f.process_id
+         WHERE f.timestamp >= ?1
+           AND (f.server_name LIKE ?2 ESCAPE '\\' OR f.remote_name LIKE ?2 ESCAPE '\\'
+                OR f.remote_addr LIKE ?2 ESCAPE '\\')
+         GROUP BY f.process_id, host
+         ORDER BY count(*) DESC LIMIT {}",
+        local("min(f.timestamp)"),
+        local("max(f.timestamp)"),
+        HIT_LIMIT + 1
+    );
+    let hits = c
+        .prepare(&sql)?
+        .query_map(params![from, like(q)], |r| {
+            let (i, process) = map.get(
+                HitKind::Network,
+                r.get(0)?,
+                r.get(1)?,
+                r.get::<_, Option<String>>(2)?.as_deref(),
+            );
+            let addrs: String = r.get(5)?;
+            let ports: String = r.get::<_, Option<String>>(6)?.unwrap_or_default();
+            Ok(Hit {
+                kind: HitKind::Network,
+                proc_: i,
+                process,
+                target: r.get(3)?,
+                what: one_line(&format!("{addrs}  ポート {ports}")),
+                count: r.get::<_, i64>(4)? as u64,
+                first: r.get(7)?,
+                last: r.get(8)?,
+                failed: false,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    push_limited(res, HitKind::Network, hits);
+    Ok(())
+}
+
 /// images.sign_status と署名者 → 表示 (ビューアの DLL タブと同じ言い方)
 fn signer_text(status: Option<i64>, signer: Option<&str>) -> String {
     match status {
@@ -604,6 +666,7 @@ mod tests {
             HitKind::File,
             HitKind::Registry,
             HitKind::Image,
+            HitKind::Network,
         ] {
             let v: Vec<&Hit> = res.hits.iter().filter(|h| h.kind == k).collect();
             println!(
