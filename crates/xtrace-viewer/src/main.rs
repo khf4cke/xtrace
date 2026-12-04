@@ -1004,12 +1004,12 @@ fn modules_table(ui: &mut Ui, rows: &[&data::Module]) {
         .striped(true)
         .resizable(true)
         .column(Column::exact(180.0))
-        .column(Column::initial(560.0).clip(true))
-        .column(Column::auto().at_least(90.0))
+        .column(Column::initial(520.0).clip(true))
+        .column(Column::initial(220.0).clip(true))
         .column(Column::auto().at_least(40.0))
         .column(Column::remainder().clip(true))
         .header(20.0, |mut h| {
-            for t in ["最初の読み込み", "イメージ", "署名", "回数", "SHA-256"] {
+            for t in ["最初の読み込み", "イメージ", "署名者", "回数", "SHA-256"] {
                 h.col(|ui| {
                     ui.strong(t);
                 });
@@ -1029,8 +1029,12 @@ fn modules_table(ui: &mut Ui, rows: &[&data::Module]) {
                     ui.label(RichText::new(&t).monospace()).on_hover_text(&t);
                 });
                 row.col(|ui| {
-                    let t = RichText::new(m.signature);
-                    ui.label(if m.unsigned { t.color(warn) } else { t });
+                    let t = RichText::new(&m.signer);
+                    ui.label(if m.sign_warn { t.color(warn) } else { t })
+                        .on_hover_text(format!(
+                            "{}\nOS の読み込み時の署名レベル: {}",
+                            m.signer, m.signature
+                        ));
                 });
                 row.col(|ui| {
                     ui.label(m.count.to_string());

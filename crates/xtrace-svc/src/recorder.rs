@@ -278,7 +278,7 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
     if let Some(i) = image_db {
         match i.finish() {
             Ok(s) => log!(
-                "images: inserted {} in {} batches (session {}), app dropped={}, retention removed={}, sha256 computed={} failed={}, flush total={}ms max={}ms, checkpoint total={}ms max={}ms",
+                "images: inserted {} in {} batches (session {}), app dropped={}, retention removed={}, sha256 computed={} failed={}, signatures checked={}, flush total={}ms max={}ms, checkpoint total={}ms max={}ms",
                 s.inserted,
                 s.batches,
                 s.session_id,
@@ -286,6 +286,7 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
                 s.retention_deleted,
                 s.hashes_computed,
                 s.hash_failed,
+                s.signatures_checked,
                 s.flush_ms,
                 s.max_flush_ms,
                 s.checkpoint_ms,

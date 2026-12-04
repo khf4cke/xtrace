@@ -624,10 +624,12 @@ pub struct Module {
     pub path: String,
     pub first: String,
     pub count: u64,
-    /// 署名レベルの表示名
+    /// デジタル署名の署名者 (署名が無ければ「なし」)
+    pub signer: String,
+    /// 署名が無い・信頼できない
+    pub sign_warn: bool,
+    /// OS が読み込み時に確かめた署名レベルの表示名
     pub signature: &'static str,
-    /// 署名なし
-    pub unsigned: bool,
     pub kernel: bool,
     pub sha256: Option<String>,
 }
@@ -923,8 +925,16 @@ fn reg_detail(c: &Connection, from: i64, ids: &[i64], d: &mut Detail) -> rusqlit
 fn image_detail(c: &Connection, from: i64, ids: &[i64], d: &mut Detail) -> rusqlite::Result<()> {
     let ids = id_list(ids);
     let t = local_time("min(timestamp)", true);
+    // スキーマ v1 (署名の列が無い) の DB も読めるように
+    let version: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let sign_cols = if version >= 2 {
+        "signer, sign_status"
+    } else {
+        "NULL, NULL"
+    };
     let sql = format!(
-        "SELECT coalesce(dos_path, path), {t}, count(*), max(signature_level), max(kernel), sha256
+        "SELECT coalesce(dos_path, path), {t}, count(*), max(signature_level), max(kernel), sha256,
+                {sign_cols}
          FROM image_ops WHERE process_id IN ({ids}) AND timestamp >= ?1
          GROUP BY image_id ORDER BY min(timestamp) LIMIT {DETAIL_LIMIT}"
     );
@@ -932,12 +942,25 @@ fn image_detail(c: &Connection, from: i64, ids: &[i64], d: &mut Detail) -> rusql
         .prepare(&sql)?
         .query_map([from], |r| {
             let level: i64 = r.get(3)?;
+            let who: Option<String> = r.get(6)?;
+            let status: Option<String> = r.get(7)?;
+            let (signer, sign_warn) = match status.as_deref() {
+                Some("valid") => (who.unwrap_or_else(|| "(名前なし)".into()), false),
+                Some("untrusted") => (
+                    format!("{} (信頼されていない)", who.as_deref().unwrap_or("?")),
+                    true,
+                ),
+                Some("none") => ("なし".into(), true),
+                Some("unreadable") => ("(ファイルを開けない)".into(), false),
+                _ => ("(未確認)".into(), false),
+            };
             Ok(Module {
+                signer,
+                sign_warn,
                 path: r.get(0)?,
                 first: r.get(1)?,
                 count: r.get::<_, i64>(2)? as u64,
                 signature: signature_name(level),
-                unsigned: level == 1,
                 kernel: r.get::<_, i64>(4)? != 0,
                 sha256: r.get(5)?,
             })
@@ -1071,9 +1094,9 @@ mod tests {
             // 一番 DLL を読み込んだプロセス
             if let Some(p) = s.procs.iter().max_by_key(|p| p.images) {
                 let d = load_detail(&dir, s.from, &[], &[], &p.image_ids);
-                let unsigned = d.modules.iter().filter(|m| m.unsigned).count();
+                let unsigned = d.modules.iter().filter(|m| m.sign_warn).count();
                 println!(
-                    "  most images {} loads={}: {} modules, {unsigned} unsigned, {:?}",
+                    "  most images {} loads={}: {} modules, {unsigned} unsigned or untrusted, {:?}",
                     p.label(),
                     p.images,
                     d.modules.len(),

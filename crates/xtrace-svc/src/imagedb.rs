@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rusqlite::{Connection, params, types::Value};
+use rusqlite::{Connection, OptionalExtension, params, types::Value};
 use xtrace_common::{EventKind, IMAGE_PROP_SYSTEM_MODE, ImageEvent, ProcessEvent};
 
 use crate::{
@@ -18,6 +18,7 @@ use crate::{
     filedb::{
         Checkpointer, FILETIME_DAY, ProcTable, checkpoint_loop, open_configured, record_volumes,
     },
+    sign::{SignCache, SignInfo},
 };
 
 const BATCH_MAX: usize = 1000;
@@ -28,8 +29,16 @@ const DELETE_CHUNK: i64 = 20_000;
 /// カーネルのイメージ (ドライバ) を紐付けるプロセス
 const SYSTEM_PID: u32 = 4;
 
-/// 1: 初版
-pub const SCHEMA_VERSION: i64 = 1;
+/// 1: 初版 / 2: images にデジタル署名 (signer, sign_status, sign_kind, sign_error) を追加
+pub const SCHEMA_VERSION: i64 = 2;
+
+/// v1 → v2 で images に足す列
+const V2_COLUMNS: &[&str] = &[
+    "signer TEXT",
+    "sign_status INTEGER",
+    "sign_kind INTEGER",
+    "sign_error INTEGER",
+];
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
@@ -63,8 +72,14 @@ CREATE TABLE IF NOT EXISTS images (
     id      INTEGER PRIMARY KEY,
     path    TEXT NOT NULL,          -- OS が渡した名前 (\Device\HarddiskVolume3\... / \SystemRoot\...)
     sha256  TEXT NOT NULL,          -- 読めなかった時は ''
+    -- v2: デジタル署名 (サービスが WinVerifyTrust で調べる。失効は確認しない)
+    signer       TEXT,              -- 署名者 (証明書のサブジェクトの表示名)。署名なしは NULL
+    sign_status  INTEGER,           -- 1 有効 / 2 署名はあるが信頼できない / 0 なし / -1 ファイルを開けない / NULL 未確認
+    sign_kind    INTEGER,           -- 1 埋め込み / 2 カタログ
+    sign_error   INTEGER,           -- WinVerifyTrust の結果 (HRESULT)
     UNIQUE (path, sha256)
 );
+CREATE INDEX IF NOT EXISTS idx_images_sha ON images(sha256);
 
 -- ボリュームのデバイス名とドライブ文字の対応 (fileops.db と同じ)
 CREATE TABLE IF NOT EXISTS volumes (
@@ -111,6 +126,11 @@ SELECT
       WHERE substr(i.path, 1, length(v.device) + 1) = v.device || '\'
       ORDER BY length(v.device) DESC LIMIT 1) AS dos_path,
     nullif(i.sha256, '') AS sha256,
+    i.signer,
+    CASE i.sign_status WHEN 1 THEN 'valid' WHEN 2 THEN 'untrusted' WHEN 0 THEN 'none'
+                       WHEN -1 THEN 'unreadable' END AS sign_status,
+    CASE i.sign_kind WHEN 1 THEN 'embedded' WHEN 2 THEN 'catalog' END AS sign_kind,
+    i.sign_error,
     printf('0x%X', l.base) AS base, l.size,
     (l.properties & 256) != 0 AS kernel,
     (l.properties >> 12) & 15 AS signature_level,
@@ -177,6 +197,8 @@ pub struct ImageDbStats {
     pub max_flush_ms: u64,
     pub hashes_computed: u64,
     pub hash_failed: u64,
+    /// デジタル署名を調べたファイルの数
+    pub signatures_checked: u64,
     pub checkpoint_ms: u64,
     pub max_checkpoint_ms: u64,
 }
@@ -296,8 +318,18 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
             "images schema v{version} is newer than this app (v{SCHEMA_VERSION})"
         )));
     }
+    // v1: 列を足す (SCHEMA の新しいインデックスより先に)
+    let add_columns: String = if version == 1 {
+        crate::log!("images: schema v1 is upgraded to v{SCHEMA_VERSION}");
+        V2_COLUMNS
+            .iter()
+            .map(|c| format!("ALTER TABLE images ADD COLUMN {c};"))
+            .collect()
+    } else {
+        String::new()
+    };
     conn.execute_batch(&format!(
-        "BEGIN; {SCHEMA} {VIEWS} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+        "BEGIN; {add_columns} {SCHEMA} {VIEWS} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
     ))?;
     crate::chain::load(&conn, "image_loads")?;
     Ok(conn)
@@ -317,12 +349,23 @@ impl ImageStore {
         stmt: &mut rusqlite::CachedStatement<'_>,
         path: &str,
         sha256: &str,
+        sign: Option<&SignInfo>,
     ) -> rusqlite::Result<i64> {
         let key = (path.to_owned(), sha256.to_owned());
         if let Some(&id) = self.cache.get(&key) {
             return Ok(id);
         }
-        let id: i64 = stmt.query_row([path, sha256], |r| r.get(0))?;
+        let id: i64 = stmt.query_row(
+            params![
+                path,
+                sha256,
+                sign.and_then(|s| s.signer.as_deref()),
+                sign.map(|s| s.status),
+                sign.and_then(|s| s.kind),
+                sign.map(|s| s.error),
+            ],
+            |r| r.get(0),
+        )?;
         if self.cache.len() >= IMAGE_CACHE_MAX {
             self.cache.clear();
         }
@@ -344,7 +387,7 @@ fn writer_loop(
     let mut chain_prev = crate::chain::load(&conn, "image_loads")?;
     let mut procs = ProcTable::default();
     let mut images = ImageStore::default();
-    let mut hashes = HashCache::default();
+    let mut enrich = Enrich::default();
     let mut batch: Vec<Msg> = Vec::with_capacity(BATCH_MAX);
     let mut deadline: Option<Instant> = None;
     let mut last_dropped = 0u64;
@@ -365,6 +408,11 @@ fn writer_loop(
                 Err(e) => crate::log!("images: retention failed: {e}"),
             }
             procs.forget_rows();
+            match backfill_signatures(&conn, &mut enrich.signs) {
+                Ok(0) => {}
+                Ok(n) => crate::log!("images: checked signatures of {n} earlier images"),
+                Err(e) => crate::log!("images: checking signatures failed: {e}"),
+            }
             crate::chain::log_head(&conn, "image_loads", "images", &chain_prev);
             next_retention = Instant::now() + RETENTION_CHECK;
         }
@@ -394,7 +442,7 @@ fn writer_loop(
                 session_id,
                 &mut procs,
                 &mut images,
-                &mut hashes,
+                &mut enrich,
                 &batch,
                 &mut chain_prev,
             );
@@ -434,9 +482,17 @@ fn writer_loop(
             session_id
         ],
     )?;
-    stats.hashes_computed = hashes.computed;
-    stats.hash_failed = hashes.failed;
+    stats.hashes_computed = enrich.hashes.computed;
+    stats.hash_failed = enrich.hashes.failed;
+    stats.signatures_checked = enrich.signs.checked;
     Ok(stats)
+}
+
+/// 書き込みスレッドが持つキャッシュ (SHA-256 と署名)
+#[derive(Default)]
+struct Enrich {
+    hashes: HashCache,
+    signs: SignCache,
 }
 
 fn flush(
@@ -444,11 +500,12 @@ fn flush(
     session_id: i64,
     procs: &mut ProcTable,
     images: &mut ImageStore,
-    hashes: &mut HashCache,
+    enrich: &mut Enrich,
     batch: &[Msg],
     chain: &mut crate::chain::Hash,
 ) -> rusqlite::Result<u64> {
-    // ハッシュ計算はトランザクションの外で済ませておく
+    // ハッシュ計算と署名の確認はトランザクションの外で済ませておく
+    let Enrich { hashes, signs } = enrich;
     let sums: Vec<String> = batch
         .iter()
         .map(|m| match m {
@@ -456,6 +513,14 @@ fn flush(
             _ => String::new(),
         })
         .collect();
+    let sign_infos: Vec<Option<SignInfo>> = batch
+        .iter()
+        .zip(&sums)
+        .map(|(m, sha)| match m {
+            Msg::Image(r) => signature(conn, signs, &r.path, sha).map(Some),
+            _ => Ok(None),
+        })
+        .collect::<rusqlite::Result<_>>()?;
 
     let tx = conn.transaction()?;
     let mut inserted = 0;
@@ -467,9 +532,16 @@ fn flush(
                 session_id, process_id, image_id, chain_hash)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )?;
+        // 署名は前の版 (v1) で入れた行には無いので、あれば埋める
         let mut image_stmt = tx.prepare_cached(
-            "INSERT INTO images (path, sha256) VALUES (?1, ?2)
-             ON CONFLICT (path, sha256) DO UPDATE SET path = excluded.path RETURNING id",
+            "INSERT INTO images (path, sha256, signer, sign_status, sign_kind, sign_error)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (path, sha256) DO UPDATE SET
+                signer = CASE WHEN images.sign_status IS NULL THEN excluded.signer ELSE images.signer END,
+                sign_kind = CASE WHEN images.sign_status IS NULL THEN excluded.sign_kind ELSE images.sign_kind END,
+                sign_error = CASE WHEN images.sign_status IS NULL THEN excluded.sign_error ELSE images.sign_error END,
+                sign_status = coalesce(images.sign_status, excluded.sign_status)
+             RETURNING id",
         )?;
         let mut upsert_proc = tx.prepare_cached(
             "INSERT INTO processes (pid, start_time, start_utc, image_path, source, last_seen)
@@ -484,7 +556,7 @@ fn flush(
         )?;
         let mut touched: HashMap<i64, i64> = HashMap::new();
 
-        for (msg, sha256) in batch.iter().zip(&sums) {
+        for ((msg, sha256), sign) in batch.iter().zip(&sums).zip(&sign_infos) {
             match msg {
                 Msg::ProcessStart { pid, time, image } => procs.start(*pid, *time, image.clone()),
                 Msg::ProcessExit { pid, time } => procs.exit(*pid, *time),
@@ -517,7 +589,7 @@ fn flush(
                         }
                     };
                     let process = (r.pid, p.start, p.image.clone());
-                    let image_id = images.id(&mut image_stmt, &r.path, sha256)?;
+                    let image_id = images.id(&mut image_stmt, &r.path, sha256, sign.as_ref())?;
                     let mut values = canonical(r, &process, sha256);
                     let hash = crate::chain::link(&prev, &values);
                     values.truncate(CANONICAL_OWN);
@@ -540,6 +612,57 @@ fn flush(
     tx.commit()?;
     *chain = prev;
     Ok(inserted)
+}
+
+/// イメージのデジタル署名。同じ中身 (SHA-256) はキャッシュか DB の記録を使い、無ければファイルを調べる
+fn signature(
+    conn: &Connection,
+    signs: &mut SignCache,
+    path: &str,
+    sha256: &str,
+) -> rusqlite::Result<SignInfo> {
+    // 中身が分からない (読めなかった) ものはパスで覚える
+    let key = if sha256.is_empty() { path } else { sha256 };
+    if let Some(s) = signs.get(key) {
+        return Ok(s.clone());
+    }
+    let known = if sha256.is_empty() {
+        None
+    } else {
+        conn.prepare_cached(
+            "SELECT sign_status, sign_kind, signer, sign_error FROM images
+             WHERE sha256 = ?1 AND sign_status IS NOT NULL AND sign_status != -1 LIMIT 1",
+        )?
+        .query_row([sha256], |r| {
+            Ok(SignInfo {
+                status: r.get(0)?,
+                kind: r.get(1)?,
+                signer: r.get(2)?,
+                error: r.get::<_, Option<i32>>(3)?.unwrap_or(0),
+            })
+        })
+        .optional()?
+    };
+    let info = known.unwrap_or_else(|| signs.check(path));
+    signs.insert(key.to_owned(), info.clone());
+    Ok(info)
+}
+
+/// 署名をまだ調べていないイメージ (前の版で入れた行) を調べて埋める。埋めた数を返す
+fn backfill_signatures(conn: &Connection, signs: &mut SignCache) -> rusqlite::Result<u64> {
+    let rows: Vec<(i64, String, String)> = conn
+        .prepare("SELECT id, path, sha256 FROM images WHERE sign_status IS NULL")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut update = conn.prepare_cached(
+        "UPDATE images SET signer = ?2, sign_status = ?3, sign_kind = ?4, sign_error = ?5
+         WHERE id = ?1",
+    )?;
+    for (id, path, sha256) in &rows {
+        let s = signature(conn, signs, path, sha256)?;
+        update.execute(params![id, s.signer, s.status, s.kind, s.error])?;
+    }
+    Ok(rows.len() as u64)
 }
 
 /// canonical のうち image_loads 自身の列の数 (残りは参照先を解決した値)
@@ -618,7 +741,11 @@ pub fn show_recent(path: &Path, n: u32) -> rusqlite::Result<()> {
         path.display()
     );
     let mut stmt = conn.prepare(
-        "SELECT time_utc, pid, process, coalesce(dos_path, path), signature, kernel, sha256
+        "SELECT time_utc, pid, process, coalesce(dos_path, path),
+                CASE sign_status WHEN 'valid' THEN signer
+                                 WHEN 'untrusted' THEN coalesce(signer, '?') || ' (untrusted)'
+                                 WHEN 'none' THEN 'unsigned' ELSE coalesce(sign_status, '-') END,
+                kernel, sha256
          FROM image_ops ORDER BY id DESC LIMIT ?1",
     )?;
     type Row = (
@@ -687,7 +814,12 @@ mod tests {
         .unwrap();
         let mut procs = ProcTable::default();
         let mut images = ImageStore::default();
-        let mut hashes = HashCache::default();
+        let mut enrich = Enrich::default();
+        // 本物の DLL (署名者が取れる) を 1 つ混ぜる
+        let real = crate::sign::tests::nt(&format!(
+            r"{}\System32\kernel32.dll",
+            std::env::var("SystemRoot").unwrap()
+        ));
         // 署名レベル 12 (windows), 種類 2 (カタログ)
         let props = (12 << 12) | (2 << 16);
         let batch = vec![
@@ -699,6 +831,7 @@ mod tests {
             rec(7, 110, r"\Device\Nowhere\a.dll", props),
             rec(7, 120, r"\Device\Nowhere\a.dll", props),
             rec(7, 130, r"\Device\Nowhere\b.dll", 1 << 12),
+            rec(7, 140, &real, props),
         ];
         let mut chain = crate::chain::load(&conn, "image_loads").unwrap();
         assert_eq!(
@@ -707,15 +840,15 @@ mod tests {
                 1,
                 &mut procs,
                 &mut images,
-                &mut hashes,
+                &mut enrich,
                 &batch,
                 &mut chain
             )
             .unwrap(),
-            3
+            4
         );
         let v = crate::chain::verify(&conn, "image_loads", VERIFY_SELECT).unwrap();
-        assert_eq!((v.checked, v.broken.is_none(), v.head), (3, true, chain));
+        assert_eq!((v.checked, v.broken.is_none(), v.head), (4, true, chain));
         let (n, imgs, sig): (i64, i64, String) = conn
             .query_row(
                 "SELECT count(*), count(DISTINCT image_id),
@@ -725,9 +858,60 @@ mod tests {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .unwrap();
-        assert_eq!((n, imgs, sig.as_str()), (3, 2, "unsigned"));
+        assert_eq!((n, imgs, sig.as_str()), (4, 3, "unsigned"));
+        // 署名: 本物の DLL は Microsoft のカタログ署名、存在しないファイルは開けない
+        let signs: Vec<(String, Option<String>, Option<String>)> = conn
+            .prepare("SELECT path, sign_status, signer FROM image_ops ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(signs[0].1.as_deref(), Some("unreadable"));
+        assert_eq!(signs[3].1.as_deref(), Some("valid"), "{signs:?}");
+        assert!(signs[3].2.as_deref().unwrap_or("").contains("Microsoft"));
+        // v1 の行 (署名の列が NULL) は、次に同じイメージが来た時に埋める
+        conn.execute(
+            "UPDATE images SET signer = NULL, sign_status = NULL WHERE path = ?1",
+            [&real],
+        )
+        .unwrap();
+        images.cache.clear();
+        let again = vec![rec(7, 150, &real, props)];
+        flush(
+            &mut conn,
+            1,
+            &mut procs,
+            &mut images,
+            &mut Enrich::default(),
+            &again,
+            &mut chain,
+        )
+        .unwrap();
+        let st: (Option<String>, i64) = conn
+            .query_row(
+                "SELECT sign_status, (SELECT count(*) FROM images) FROM image_ops WHERE id = 5",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(st, (Some("valid".into()), 3));
+        // 起動時の見直しでも埋まる (存在しないファイルは「開けない」として埋め、二度と調べない)
+        conn.execute("UPDATE images SET sign_status = NULL", [])
+            .unwrap();
+        let mut signs = SignCache::default();
+        assert_eq!(backfill_signatures(&conn, &mut signs).unwrap(), 3);
+        assert_eq!(backfill_signatures(&conn, &mut signs).unwrap(), 0);
+        let valid: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM images WHERE sign_status = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(valid, 1);
         // 1601 年の時刻なので保持期間で消える (最新の 1 行は残す)
-        assert_eq!(apply_retention(&conn, 7).unwrap(), 2);
+        assert_eq!(apply_retention(&conn, 7).unwrap(), 4);
         let left: i64 = conn
             .query_row("SELECT count(*) FROM images", [], |r| r.get(0))
             .unwrap();

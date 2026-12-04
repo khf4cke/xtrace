@@ -12,6 +12,7 @@ mod recorder;
 mod regdb;
 mod regval;
 mod service;
+mod sign;
 
 use std::{
     ffi::OsString,

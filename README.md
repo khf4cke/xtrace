@@ -49,6 +49,8 @@ Windows のプロセス起動/終了をカーネルドライバで捕捉し、SQ
 - [x] I1: イメージ (exe / DLL / ドライバ) の読み込みを `PsSetLoadImageNotifyRoutineEx` で捕捉し、`images.db` に保存
   (プロトコル v6、プロセスへの紐付け、SHA-256、署名レベル、保持期間 7 日)、`--show-images`、ビューアの「DLL」タブ
   - 保留: OS 起動直後の取りこぼしの確認 (再起動が要る)
+- [x] I2: イメージのデジタル署名 (署名者・有効か・埋め込みかカタログか) を調べて images.db に保存 (スキーマ v2)。
+  ビューアの「DLL」タブに署名者を出す (署名が無ければ「なし」)
 
 ## 配布パッケージを作る (ホスト)
 
@@ -150,8 +152,9 @@ DB は読み取り専用で開くので、サービスが動いたままでよ�
 - 「プロセスの詳細」の「ファイル」「レジストリ」: 対象ごと (操作回数の多い順、使った操作の種類、最初・最後の時刻) と
   時系列 (1 件ずつ、値・前の値などの詳細付き、先頭 20000 件まで) を切り替える。パス・キーで絞り込める。失敗した操作は赤
 - 「プロセスの詳細」の「DLL」: 読み込んだイメージ (exe 本体・DLL。System はドライバ) を最初の読み込みの順に。
-  署名レベル (OS が読み込み時に確かめた結果。「未確認」は OS が確かめていないもので、署名が無いという意味ではない。
-  「署名なし」は橙)、回数、SHA-256。パスで絞り込める
+  署名者 (デジタル署名の証明書の名前。署名が無ければ橙の「なし」、署名はあるが信頼できなければ橙で「(信頼されていない)」付き、
+  ファイルが消えていて調べられなければ「(ファイルを開けない)」)、回数、SHA-256。
+  署名者にマウスを乗せると OS が読み込み時に確かめた署名レベルも出る。パスで絞り込める
 - 右上「親子関係の全体図」: 表示中のすべてのプロセス (左が「実行中」なら実行中のものだけ) を親子関係だけで描く。
   Ctrl+ホイールで拡大・縮小、ドラッグで移動。子を持たない同名のプロセスが同じ親の下に 3 つ以上あれば
   「名前 ×個数」の 1 つの箱にまとめる。緑の点は実行中。箱をクリックするとそのプロセスを選ぶ
@@ -274,20 +277,26 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 
 ### images.db スキーマ
 
-`C:\ProgramData\xtrace\images.db` (スキーマ v1)。fileops.db と同じく別ファイル・別スレッドで書く。
+`C:\ProgramData\xtrace\images.db` (スキーマ v2。v1 は起動時に列を足して移行)。fileops.db と同じく別ファイル・別スレッドで書く。
 
 | テーブル/ビュー | 内容 |
 |---|---|
 | `image_loads` | 1 読み込み 1 行。`process_id`、`image_id`、`base` (読み込んだアドレス)、`size`、`properties` (IMAGE_INFO.Properties: bit8 カーネル / bit11 別アーキテクチャ / bit12-15 署名レベル / bit16-18 署名の種類 / bit19 一部だけのマップ)、`flags` (bit0 パスの切り詰め / bit1 名前なし)、`chain_hash` |
-| `images` | イメージのパス (OS が渡した名前のまま。`\Device\HarddiskVolume2\...` や `\SystemRoot\...`) と SHA-256 (読めなければ空文字)。同じパスでも中身が変われば別の行 |
+| `images` | イメージのパス (OS が渡した名前のまま。`\Device\HarddiskVolume2\...` や `\SystemRoot\...`) と SHA-256 (読めなければ空文字)。同じパスでも中身が変われば別の行。v2: デジタル署名 `signer` (署名者)、`sign_status` (1 有効 / 2 署名はあるが信頼できない / 0 なし / -1 ファイルを開けない)、`sign_kind` (1 埋め込み / 2 カタログ)、`sign_error` (WinVerifyTrust の結果) |
 | `processes` / `volumes` / `sessions` / `drop_stats` | fileops.db と同じ |
-| `image_ops` (ビュー) | `time_utc`、`process`、`path`、`dos_path`、`sha256`、`kernel`、`signature` (unchecked / unsigned / authenticode / microsoft / windows など)、`signature_type` |
+| `image_ops` (ビュー) | `time_utc`、`process`、`path`、`dos_path`、`sha256`、`signer`、`sign_status` (valid / untrusted / none / unreadable)、`sign_kind`、`kernel`、`signature` (unchecked / unsigned / authenticode / microsoft / windows など)、`signature_type` |
 
 - カーネルのイメージ (ドライバ) は pid 0 で届くので System (pid 4) に紐付ける
 - SHA-256 はサイズと更新時刻が同じならキャッシュを使う (proclog.db の実行ファイルのハッシュと同じ仕組み)
-- 例 (署名なしの DLL を読み込んだプロセス):
-  `SELECT time_utc, process, coalesce(dos_path, path) FROM image_ops WHERE signature = 'unsigned';`
-- 署名レベルは OS が読み込み時に確かめた結果で、HVCI などが無い環境ではユーザーモードの DLL の多くが unchecked (0) になる
+- デジタル署名はサービスが `WinVerifyTrust` で調べる。埋め込みの署名 (Authenticode) を先に見て、無ければ Windows のカタログ
+  (`CryptCATAdmin*`、SHA-256 → SHA-1 の順) から探す。Windows 付属の DLL の多くはカタログ署名。失効は確かめない (ネットワークに出ないため)。
+  署名者は署名に使った証明書のサブジェクトの表示名 (`Microsoft Windows`、`Microsoft Corporation` など)
+- 同じ中身 (SHA-256) は 1 回だけ調べる (メモリのキャッシュと DB の記録を使う)。調べていない行 (v1 で入れた行など) は
+  サービスの起動時と 1 時間ごとに調べて埋める。読み込みからすぐ消されたファイルは調べられず -1 になる
+- 署名の列はハッシュチェーンに含めない (後から埋めるため)
+- 例 (署名の無い DLL を読み込んだプロセス):
+  `SELECT time_utc, process, coalesce(dos_path, path) FROM image_ops WHERE sign_status = 'none';`
+- `signature` 列 (署名レベル) は OS が読み込み時に確かめた結果で、HVCI などが無い環境ではユーザーモードの DLL の多くが unchecked (0) になる
 
 ### 改ざん検出 (ハッシュチェーン)
 
@@ -454,6 +463,13 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
   ドライバ・アプリとも取りこぼし 0。SHA-256 が取れなかったイメージ 0
 - 署名レベルは windows (12) と unchecked (0) がほぼ半々。`--verify` は 4 つの DB とも OK
 - ビューアでコピーした DB を開き、powershell.exe の「DLL」タブに 93 個 (powershell.exe → ntdll.dll → kernel32.dll …) が出た
+
+### テスト結果 (I2: デジタル署名, Win10 22H2 VM)
+
+- v1 の images.db が v2 に移行され、前から記録していたイメージ 165 件も起動時に調べて埋まった
+- イメージ 551 件: Microsoft Windows 481、Microsoft Corporation 31、XTrace Test Cert 2 (VM はテスト証明書を信頼している) など。
+  署名なし 26 (.NET のネイティブイメージ `*.ni.dll`、xtrace-svc.exe など)、ファイルを開けない 6 (DISM が一時フォルダに置いて消した DLL)
+- 新しいイメージ 380 件の署名確認を含むバッチの書き込みは合計 27 秒 (最大 15 秒)。キューは 50,000 件あるので取りこぼしは 0
 
 ### トラブルシュート
 
