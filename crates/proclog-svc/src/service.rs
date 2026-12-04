@@ -78,7 +78,11 @@ fn run_service() -> windows_service::Result<()> {
         })
     };
 
-    set(ServiceState::Running, ServiceExitCode::Win32(0), Duration::ZERO)?;
+    set(
+        ServiceState::Running,
+        ServiceExitCode::Win32(0),
+        Duration::ZERO,
+    )?;
     log!("service started");
 
     let opts = OPTIONS.get().expect("options set in run_dispatcher");
@@ -89,7 +93,10 @@ fn run_service() -> windows_service::Result<()> {
         // 0 以外の終了コードで止まると SCM の回復動作 (再起動) が働く
         Err(_) => ServiceExitCode::ServiceSpecific(1),
     };
-    log!("service stopping ({})", if result.is_ok() { "ok" } else { "error" });
+    log!(
+        "service stopping ({})",
+        if result.is_ok() { "ok" } else { "error" }
+    );
     set(ServiceState::Stopped, exit_code, Duration::ZERO)?;
     Ok(())
 }
@@ -99,19 +106,25 @@ fn run_service() -> windows_service::Result<()> {
 pub fn secure_data_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     // フォルダは継承を外し SYSTEM (S-1-5-18) と Administrators (S-1-5-32-544) だけにする
-    icacls(dir.as_os_str(), &[
-        "/inheritance:r",
-        "/grant:r",
-        "*S-1-5-18:(OI)(CI)F",
-        "*S-1-5-32-544:(OI)(CI)F",
-        "/C",
-        "/Q",
-    ])?;
+    icacls(
+        dir.as_os_str(),
+        &[
+            "/inheritance:r",
+            "/grant:r",
+            "*S-1-5-18:(OI)(CI)F",
+            "*S-1-5-32-544:(OI)(CI)F",
+            "/C",
+            "/Q",
+        ],
+    )?;
     // 既存のファイルはフォルダの ACL を継承し直す (/T で直接付与すると DACL が空になる)
     if std::fs::read_dir(dir)?.next().is_some() {
         icacls(dir.join("*").as_os_str(), &["/reset", "/T", "/C", "/Q"])?;
     }
-    log!("restricted ACL of {} to SYSTEM and Administrators", dir.display());
+    log!(
+        "restricted ACL of {} to SYSTEM and Administrators",
+        dir.display()
+    );
     Ok(())
 }
 

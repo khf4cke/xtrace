@@ -8,8 +8,8 @@ use std::time::Instant;
 
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_QUERY_VALUE, REG_BINARY, REG_DWORD,
-    REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW,
-    RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW,
+    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 
 const ROOT: &str = r"SOFTWARE\ProclogBench";
@@ -49,7 +49,12 @@ fn main() {
     let queries: usize = args.next().map_or(100_000, |s| s.parse().unwrap());
     unsafe { RegDeleteTreeW(HKEY_LOCAL_MACHINE, w(ROOT).as_ptr()) };
 
-    let text: Vec<u8> = "x".repeat(64).encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+    let text: Vec<u8> = "x"
+        .repeat(64)
+        .encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect();
     let blob = vec![0x5au8; 4096];
     let t = Instant::now();
     std::thread::scope(|s| {
@@ -79,14 +84,32 @@ fn main() {
     set(h, "q", REG_DWORD, &7u32.to_le_bytes());
     unsafe { RegCloseKey(h) };
     let mut q: HKEY = std::ptr::null_mut();
-    assert_eq!(unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, w(ROOT).as_ptr(), 0, KEY_QUERY_VALUE, &mut q) }, 0);
+    assert_eq!(
+        unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                w(ROOT).as_ptr(),
+                0,
+                KEY_QUERY_VALUE,
+                &mut q,
+            )
+        },
+        0
+    );
     let name = w("q");
     let t = Instant::now();
     for _ in 0..queries {
         let mut buf = [0u8; 4];
         let mut len = 4u32;
         unsafe {
-            RegQueryValueExW(q, name.as_ptr(), std::ptr::null(), std::ptr::null_mut(), buf.as_mut_ptr(), &mut len)
+            RegQueryValueExW(
+                q,
+                name.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                buf.as_mut_ptr(),
+                &mut len,
+            )
         };
     }
     let q_secs = t.elapsed().as_secs_f64();

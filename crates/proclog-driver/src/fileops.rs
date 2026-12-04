@@ -8,16 +8,17 @@ use core::{
 };
 
 use proclog_common::{
-    FILE_FLAG_DELETE_CLEARED, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_DIRECTORY, FILE_FLAG_HAS_FILE_ID,
-    FILE_FLAG_MAPPED_WRITE, FILE_FLAG_NEW_PATH_TRUNCATED, FILE_FLAG_PATH_TRUNCATED,
-    FILE_FLAG_RAW_NAME, FileEvent, FileOp, PROTOCOL_VERSION, ReadEventsHeader,
+    FILE_FLAG_DELETE_CLEARED, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_DIRECTORY,
+    FILE_FLAG_HAS_FILE_ID, FILE_FLAG_MAPPED_WRITE, FILE_FLAG_NEW_PATH_TRUNCATED,
+    FILE_FLAG_PATH_TRUNCATED, FILE_FLAG_RAW_NAME, FileEvent, FileOp, PROTOCOL_VERSION,
+    ReadEventsHeader,
 };
 use wdk_sys::{
     _FILE_INFORMATION_CLASS, _FS_FILTER_SECTION_SYNC_TYPE, _POOL_TYPE, BOOLEAN,
     FILE_BASIC_INFORMATION, FILE_DISPOSITION_INFORMATION, FILE_DISPOSITION_INFORMATION_EX,
     FILE_END_OF_FILE_INFORMATION, FILE_ID_INFORMATION, IRP_MJ_CLEANUP, IRP_MJ_CREATE,
-    IRP_MJ_SET_INFORMATION, IRP_MJ_SET_SECURITY, IRP_MJ_WRITE, PAGE_EXECUTE_READWRITE,
-    PAGE_READWRITE, KGUARDED_MUTEX, NTSTATUS, POOL_FLAG_PAGED, PVOID, STATUS_BUFFER_TOO_SMALL,
+    IRP_MJ_SET_INFORMATION, IRP_MJ_SET_SECURITY, IRP_MJ_WRITE, KGUARDED_MUTEX, NTSTATUS,
+    PAGE_EXECUTE_READWRITE, PAGE_READWRITE, POOL_FLAG_PAGED, PVOID, STATUS_BUFFER_TOO_SMALL,
     STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_DEVICE_REQUEST, STATUS_SUCCESS, UNICODE_STRING,
     ntddk::{
         ExAllocatePool2, ExFreePoolWithTag, KeAcquireGuardedMutex, KeInitializeGuardedMutex,
@@ -282,7 +283,6 @@ impl Drop for Name {
     }
 }
 
-
 // ---- ファイル ID ---------------------------------------------------------------
 
 /// (ボリュームシリアル番号, 128 ビットのファイル ID)
@@ -334,7 +334,9 @@ unsafe fn volume_prefixed(volume: flt::PFLT_VOLUME, name: &UNICODE_STRING) -> Op
         }
         let mut need = 0u32;
         let mut probe: UNICODE_STRING = core::mem::zeroed();
-        if flt::FltGetVolumeName(volume, &mut probe, &mut need) != STATUS_BUFFER_TOO_SMALL || need == 0 {
+        if flt::FltGetVolumeName(volume, &mut probe, &mut need) != STATUS_BUFFER_TOO_SMALL
+            || need == 0
+        {
             return None;
         }
         let total = need as usize + name.Length as usize;
@@ -346,7 +348,11 @@ unsafe fn volume_prefixed(volume: flt::PFLT_VOLUME, name: &UNICODE_STRING) -> Op
             return None;
         }
         let mut owned = OwnedName {
-            us: UNICODE_STRING { Length: 0, MaximumLength: total as u16, Buffer: buf },
+            us: UNICODE_STRING {
+                Length: 0,
+                MaximumLength: total as u16,
+                Buffer: buf,
+            },
         };
         if flt::FltGetVolumeName(volume, &mut owned.us, &mut need) != STATUS_SUCCESS {
             return None;
@@ -565,7 +571,10 @@ unsafe extern "C" fn pre_acquire_section(
     _completion: *mut PVOID,
 ) -> PreStatus {
     unsafe {
-        let p = (*(*data).Iopb).Parameters.AcquireForSectionSynchronization.as_ref();
+        let p = (*(*data).Iopb)
+            .Parameters
+            .AcquireForSectionSynchronization
+            .as_ref();
         if p.SyncType != _FS_FILTER_SECTION_SYNC_TYPE::SyncTypeCreateSection
             || p.PageProtection & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE) == 0
         {
@@ -603,7 +612,11 @@ unsafe extern "C" fn pre_cleanup(
         if count == 0 && mapped == 0 {
             return PRE_NO_CALLBACK;
         }
-        let pid = if ctx_pid != 0 { ctx_pid } else { flt::FltGetRequestorProcessId(data) };
+        let pid = if ctx_pid != 0 {
+            ctx_pid
+        } else {
+            flt::FltGetRequestorProcessId(data)
+        };
         let name = Name::query(data);
         let mut rec = Record::new(FileOp::Write, pid);
         rec.write_count = count;
@@ -842,8 +855,18 @@ pub(crate) static mut OPERATIONS: [flt::FLT_OPERATION_REGISTRATION; 7] = [
         Some(pre_set_info),
         Some(post_set_info),
     ),
-    op_reg(IRP_MJ_SET_SECURITY, 0, Some(pre_set_security), Some(post_set_info)),
-    op_reg(IRP_MJ_ACQUIRE_FOR_SECTION_SYNCHRONIZATION as u32, 0, Some(pre_acquire_section), None),
+    op_reg(
+        IRP_MJ_SET_SECURITY,
+        0,
+        Some(pre_set_security),
+        Some(post_set_info),
+    ),
+    op_reg(
+        IRP_MJ_ACQUIRE_FOR_SECTION_SYNCHRONIZATION as u32,
+        0,
+        Some(pre_acquire_section),
+        None,
+    ),
     op_reg(IRP_MJ_OPERATION_END as u32, 0, None, None),
 ];
 

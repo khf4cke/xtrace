@@ -64,43 +64,47 @@ pub fn hex(h: &[u8]) -> String {
 
 /// チェーンの状態を用意して、最後の行のハッシュを返す。chain_state が無ければ「今ある行の次から」始める。
 pub fn load(conn: &Connection, table: &str) -> rusqlite::Result<Hash> {
-        conn.execute_batch(STATE_SCHEMA)?;
-        conn.execute(
-            &format!(
-                "INSERT OR IGNORE INTO chain_state (tbl, anchor_id, anchor_hash)
+    conn.execute_batch(STATE_SCHEMA)?;
+    conn.execute(
+        &format!(
+            "INSERT OR IGNORE INTO chain_state (tbl, anchor_id, anchor_hash)
                  SELECT ?1, coalesce(max(id), 0), zeroblob(32) FROM {table}"
+        ),
+        [table],
+    )?;
+    let last: Option<Vec<u8>> = conn
+        .query_row(
+            &format!(
+                "SELECT chain_hash FROM {table} WHERE id = (SELECT max(id) FROM {table})
+                       AND id > (SELECT anchor_id FROM chain_state WHERE tbl = ?1)"
             ),
             [table],
-        )?;
-        let last: Option<Vec<u8>> = conn
-            .query_row(
-                &format!(
-                    "SELECT chain_hash FROM {table} WHERE id = (SELECT max(id) FROM {table})
-                       AND id > (SELECT anchor_id FROM chain_state WHERE tbl = ?1)"
-                ),
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let prev = match last {
+        Some(h) if h.len() == 32 => h.try_into().unwrap(),
+        _ => {
+            let a: Vec<u8> = conn.query_row(
+                "SELECT anchor_hash FROM chain_state WHERE tbl = ?1",
                 [table],
                 |r| r.get(0),
-            )
-            .optional()?
-            .flatten();
-        let prev = match last {
-            Some(h) if h.len() == 32 => h.try_into().unwrap(),
-            _ => {
-                let a: Vec<u8> = conn.query_row(
-                    "SELECT anchor_hash FROM chain_state WHERE tbl = ?1",
-                    [table],
-                    |r| r.get(0),
-                )?;
-                a.try_into().unwrap_or([0; 32])
-            }
-        };
+            )?;
+            a.try_into().unwrap_or([0; 32])
+        }
+    };
     Ok(prev)
 }
 
 /// id が `upto` 以下の行を消す前に、アンカーをその行へ進める (同じトランザクション内で呼ぶ)
 pub fn move_anchor(conn: &Connection, table: &str, upto: i64) -> rusqlite::Result<()> {
     let h: Option<Option<Vec<u8>>> = conn
-        .query_row(&format!("SELECT chain_hash FROM {table} WHERE id = ?1"), [upto], |r| r.get(0))
+        .query_row(
+            &format!("SELECT chain_hash FROM {table} WHERE id = ?1"),
+            [upto],
+            |r| r.get(0),
+        )
         .optional()?;
     if let Some(Some(h)) = h {
         conn.execute(
@@ -128,7 +132,9 @@ pub fn delete_expired_prefix(
     let mut total = 0u64;
     loop {
         let rows: Vec<(i64, i64)> = conn
-            .prepare_cached(&format!("SELECT id, timestamp FROM {table} ORDER BY id LIMIT ?1"))?
+            .prepare_cached(&format!(
+                "SELECT id, timestamp FROM {table} ORDER BY id LIMIT ?1"
+            ))?
             .query_map([chunk], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_, _>>()?;
         let expired = rows.iter().take_while(|(_, ts)| *ts < cutoff).count();
@@ -149,8 +155,11 @@ pub fn delete_expired_prefix(
 
 /// 末尾 (最新) の行の id とハッシュをログに残す。末尾をまとめて消された時の照合用。
 pub fn log_head(conn: &Connection, table: &str, tag: &str, head: &Hash) {
-    let id: rusqlite::Result<i64> =
-        conn.query_row(&format!("SELECT coalesce(max(id), 0) FROM {table}"), [], |r| r.get(0));
+    let id: rusqlite::Result<i64> = conn.query_row(
+        &format!("SELECT coalesce(max(id), 0) FROM {table}"),
+        [],
+        |r| r.get(0),
+    );
     match id {
         Ok(id) => crate::log!("{tag}: chain head id={id} hash={}", hex(head)),
         Err(e) => crate::log!("{tag}: chain head unavailable: {e}"),
@@ -176,7 +185,12 @@ pub fn verify(conn: &Connection, table: &str, select: &str) -> rusqlite::Result<
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let mut prev: Hash = anchor.try_into().unwrap_or([0; 32]);
-    let mut report = VerifyReport { anchor_id, head_id: anchor_id, head: prev, ..Default::default() };
+    let mut report = VerifyReport {
+        anchor_id,
+        head_id: anchor_id,
+        head: prev,
+        ..Default::default()
+    };
     let mut stmt = conn.prepare(select)?;
     let ncols = stmt.column_count();
     let mut rows = stmt.query([anchor_id])?;
@@ -191,10 +205,14 @@ pub fn verify(conn: &Connection, table: &str, select: &str) -> rusqlite::Result<
             && id != e
         {
             // id は連番で振られる (途中の行を消すと抜ける)
-            report.broken.get_or_insert((id, format!("rows {e}..{} are missing", id - 1)));
+            report
+                .broken
+                .get_or_insert((id, format!("rows {e}..{} are missing", id - 1)));
         }
         if stored.as_deref() != Some(&h[..]) {
-            report.broken.get_or_insert((id, "hash mismatch (row changed or chain broken)".into()));
+            report
+                .broken
+                .get_or_insert((id, "hash mismatch (row changed or chain broken)".into()));
             // 以降は保存値でつなぎ直して、壊れた箇所を 1 つだけ報告する
             prev = stored.and_then(|s| s.try_into().ok()).unwrap_or(h);
         } else {
@@ -213,8 +231,14 @@ mod tests {
 
     #[test]
     fn encoding_is_unambiguous() {
-        let a = link(&[0; 32], &[Value::Text("ab".into()), Value::Text("c".into())]);
-        let b = link(&[0; 32], &[Value::Text("a".into()), Value::Text("bc".into())]);
+        let a = link(
+            &[0; 32],
+            &[Value::Text("ab".into()), Value::Text("c".into())],
+        );
+        let b = link(
+            &[0; 32],
+            &[Value::Text("a".into()), Value::Text("bc".into())],
+        );
         let c = link(&[0; 32], &[Value::Null, Value::Integer(0)]);
         let d = link(&[0; 32], &[Value::Integer(0), Value::Null]);
         assert_ne!(a, b);

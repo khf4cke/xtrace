@@ -4,8 +4,8 @@
 mod chain;
 mod db;
 mod device;
-mod filedb;
 mod enrich;
+mod filedb;
 mod log;
 mod recorder;
 mod regdb;
@@ -61,138 +61,167 @@ struct Args {
 fn main() {
     let args = parse_args();
     let db = args.db.clone().unwrap_or_else(|| PathBuf::from(DEFAULT_DB));
-    let file_db = (!args.no_file_db)
-        .then(|| args.file_db.clone().unwrap_or_else(|| PathBuf::from(DEFAULT_FILE_DB)));
-    let file_retention_days = args.file_retention_days.unwrap_or(DEFAULT_FILE_RETENTION_DAYS);
-    let reg_db = (!args.no_reg_db)
-        .then(|| args.reg_db.clone().unwrap_or_else(|| PathBuf::from(DEFAULT_REG_DB)));
-    let reg_retention_days = args.reg_retention_days.unwrap_or(DEFAULT_REG_RETENTION_DAYS);
+    let file_db = (!args.no_file_db).then(|| {
+        args.file_db
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_FILE_DB))
+    });
+    let file_retention_days = args
+        .file_retention_days
+        .unwrap_or(DEFAULT_FILE_RETENTION_DAYS);
+    let reg_db = (!args.no_reg_db).then(|| {
+        args.reg_db
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_REG_DB))
+    });
+    let reg_retention_days = args
+        .reg_retention_days
+        .unwrap_or(DEFAULT_REG_RETENTION_DAYS);
 
-    let code = match args.command {
-        Command::Show(n) => match db::show_recent(&db, n) {
-            Ok(()) => 0,
-            Err(e) => {
-                eprintln!("failed to read {}: {e}", db.display());
-                1
-            }
-        },
-        Command::ShowFiles(n) => {
-            let path = args.file_db.clone().unwrap_or_else(|| PathBuf::from(DEFAULT_FILE_DB));
-            match filedb::show_recent(&path, n) {
+    let code =
+        match args.command {
+            Command::Show(n) => match db::show_recent(&db, n) {
                 Ok(()) => 0,
                 Err(e) => {
-                    eprintln!("failed to read {}: {e}", path.display());
+                    eprintln!("failed to read {}: {e}", db.display());
                     1
                 }
-            }
-        }
-        Command::ShowReg(n) => {
-            let path = args.reg_db.clone().unwrap_or_else(|| PathBuf::from(DEFAULT_REG_DB));
-            match regdb::show_recent(&path, n) {
-                Ok(()) => 0,
-                Err(e) => {
-                    eprintln!("failed to read {}: {e}", path.display());
-                    1
+            },
+            Command::ShowFiles(n) => {
+                let path = args
+                    .file_db
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from(DEFAULT_FILE_DB));
+                match filedb::show_recent(&path, n) {
+                    Ok(()) => 0,
+                    Err(e) => {
+                        eprintln!("failed to read {}: {e}", path.display());
+                        1
+                    }
                 }
             }
-        }
-        Command::Verify => verify_all(&[
-            (db.clone(), "process_events", db::VERIFY_SELECT),
-            (
-                args.file_db.clone().unwrap_or_else(|| PathBuf::from(DEFAULT_FILE_DB)),
-                "file_events",
-                filedb::VERIFY_SELECT,
-            ),
-            (
-                args.reg_db.clone().unwrap_or_else(|| PathBuf::from(DEFAULT_REG_DB)),
-                "reg_events",
-                regdb::VERIFY_SELECT,
-            ),
-        ]),
-        Command::Install => {
-            // DB とログの置き場所を先に作ってアクセス権を絞る
-            let mut dirs = vec![PathBuf::from(DATA_DIR)];
-            for parent in [Some(db.as_path()), file_db.as_deref(), reg_db.as_deref()]
-                .into_iter()
-                .flatten()
-                .filter_map(std::path::Path::parent)
-            {
-                if !dirs.iter().any(|d| d == parent) {
-                    dirs.push(parent.to_path_buf());
+            Command::ShowReg(n) => {
+                let path = args
+                    .reg_db
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from(DEFAULT_REG_DB));
+                match regdb::show_recent(&path, n) {
+                    Ok(()) => 0,
+                    Err(e) => {
+                        eprintln!("failed to read {}: {e}", path.display());
+                        1
+                    }
                 }
             }
-            for dir in &dirs {
-                if let Err(e) = service::secure_data_dir(dir) {
-                    eprintln!("error: cannot secure {}: {e}", dir.display());
-                    std::process::exit(1);
+            Command::Verify => verify_all(&[
+                (db.clone(), "process_events", db::VERIFY_SELECT),
+                (
+                    args.file_db
+                        .clone()
+                        .unwrap_or_else(|| PathBuf::from(DEFAULT_FILE_DB)),
+                    "file_events",
+                    filedb::VERIFY_SELECT,
+                ),
+                (
+                    args.reg_db
+                        .clone()
+                        .unwrap_or_else(|| PathBuf::from(DEFAULT_REG_DB)),
+                    "reg_events",
+                    regdb::VERIFY_SELECT,
+                ),
+            ]),
+            Command::Install => {
+                // DB とログの置き場所を先に作ってアクセス権を絞る
+                let mut dirs = vec![PathBuf::from(DATA_DIR)];
+                for parent in [Some(db.as_path()), file_db.as_deref(), reg_db.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(std::path::Path::parent)
+                {
+                    if !dirs.iter().any(|d| d == parent) {
+                        dirs.push(parent.to_path_buf());
+                    }
+                }
+                for dir in &dirs {
+                    if let Err(e) = service::secure_data_dir(dir) {
+                        eprintln!("error: cannot secure {}: {e}", dir.display());
+                        std::process::exit(1);
+                    }
+                }
+                // --db を指定した場合だけ SCM の起動引数に入れる
+                let launch: Vec<OsString> =
+                    args.db
+                        .iter()
+                        .flat_map(|p| [OsString::from("--db"), p.clone().into_os_string()])
+                        .chain(args.file_db.iter().flat_map(|p| {
+                            [OsString::from("--file-db"), p.clone().into_os_string()]
+                        }))
+                        .chain(args.no_file_db.then(|| OsString::from("--no-file-db")))
+                        .chain(args.file_retention_days.iter().flat_map(|d| {
+                            [
+                                OsString::from("--file-retention-days"),
+                                OsString::from(d.to_string()),
+                            ]
+                        }))
+                        .chain(
+                            args.reg_db.iter().flat_map(|p| {
+                                [OsString::from("--reg-db"), p.clone().into_os_string()]
+                            }),
+                        )
+                        .chain(args.no_reg_db.then(|| OsString::from("--no-reg-db")))
+                        .chain(args.reg_retention_days.iter().flat_map(|d| {
+                            [
+                                OsString::from("--reg-retention-days"),
+                                OsString::from(d.to_string()),
+                            ]
+                        }))
+                        .collect();
+                report(service::install(launch))
+            }
+            Command::Uninstall => report(service::uninstall()),
+            Command::Service => {
+                if let Err(e) = log::init_file(std::path::Path::new(SERVICE_LOG)) {
+                    eprintln!("cannot open log {SERVICE_LOG}: {e}");
+                }
+                let opts = recorder::RunOptions {
+                    db,
+                    duration: None,
+                    print: false,
+                    file_events: None,
+                    file_db,
+                    file_retention_days,
+                    reg_events: None,
+                    reg_db: reg_db.clone(),
+                    reg_retention_days,
+                };
+                match service::run_dispatcher(opts) {
+                    Ok(()) => 0,
+                    Err(e) => {
+                        // SCM 以外から --service で起動した場合などはここに来る
+                        log!("failed to start service dispatcher: {e}");
+                        1
+                    }
                 }
             }
-            // --db を指定した場合だけ SCM の起動引数に入れる
-            let launch: Vec<OsString> = args
-                .db
-                .iter()
-                .flat_map(|p| [OsString::from("--db"), p.clone().into_os_string()])
-                .chain(args.file_db.iter().flat_map(|p| {
-                    [OsString::from("--file-db"), p.clone().into_os_string()]
-                }))
-                .chain(args.no_file_db.then(|| OsString::from("--no-file-db")))
-                .chain(args.file_retention_days.iter().flat_map(|d| {
-                    [OsString::from("--file-retention-days"), OsString::from(d.to_string())]
-                }))
-                .chain(args.reg_db.iter().flat_map(|p| {
-                    [OsString::from("--reg-db"), p.clone().into_os_string()]
-                }))
-                .chain(args.no_reg_db.then(|| OsString::from("--no-reg-db")))
-                .chain(args.reg_retention_days.iter().flat_map(|d| {
-                    [OsString::from("--reg-retention-days"), OsString::from(d.to_string())]
-                }))
-                .collect();
-            report(service::install(launch))
-        }
-        Command::Uninstall => report(service::uninstall()),
-        Command::Service => {
-            if let Err(e) = log::init_file(std::path::Path::new(SERVICE_LOG)) {
-                eprintln!("cannot open log {SERVICE_LOG}: {e}");
-            }
-            let opts = recorder::RunOptions {
-                db,
-                duration: None,
-                print: false,
-                file_events: None,
-                file_db,
-                file_retention_days,
-                reg_events: None,
-                reg_db: reg_db.clone(),
-                reg_retention_days,
-            };
-            match service::run_dispatcher(opts) {
-                Ok(()) => 0,
-                Err(e) => {
-                    // SCM 以外から --service で起動した場合などはここに来る
-                    log!("failed to start service dispatcher: {e}");
-                    1
+            Command::Console => {
+                install_ctrl_handler();
+                let opts = recorder::RunOptions {
+                    db,
+                    duration: args.duration,
+                    print: !args.quiet,
+                    file_events: args.file_events.clone(),
+                    file_db,
+                    file_retention_days,
+                    reg_events: args.reg_events.clone(),
+                    reg_db,
+                    reg_retention_days,
+                };
+                match recorder::run(&opts, &CONSOLE_STOP) {
+                    Ok(()) => 0,
+                    Err(_) => 1, // 内容は recorder がログ済み
                 }
             }
-        }
-        Command::Console => {
-            install_ctrl_handler();
-            let opts = recorder::RunOptions {
-                db,
-                duration: args.duration,
-                print: !args.quiet,
-                file_events: args.file_events.clone(),
-                file_db,
-                file_retention_days,
-                reg_events: args.reg_events.clone(),
-                reg_db,
-                reg_retention_days,
-            };
-            match recorder::run(&opts, &CONSOLE_STOP) {
-                Ok(()) => 0,
-                Err(_) => 1, // 内容は recorder がログ済み
-            }
-        }
-    };
+        };
     std::process::exit(code);
 }
 
@@ -201,11 +230,9 @@ fn verify_all(targets: &[(PathBuf, &str, &str)]) -> i32 {
     let mut code = 0;
     for (path, table, select) in targets {
         let name = path.display();
-        let result = rusqlite::Connection::open_with_flags(
-            path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .and_then(|c| chain::verify(&c, table, select));
+        let result =
+            rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .and_then(|c| chain::verify(&c, table, select));
         match result {
             Ok(r) => {
                 let head = format!("head id={} hash={}", r.head_id, chain::hex(&r.head));
@@ -215,7 +242,10 @@ fn verify_all(targets: &[(PathBuf, &str, &str)]) -> i32 {
                         r.checked, r.anchor_id
                     ),
                     Some((id, why)) => {
-                        println!("BROKEN  {name} ({table}): at id {id}: {why}; {} rows read, {head}", r.checked);
+                        println!(
+                            "BROKEN  {name} ({table}): at id {id}: {why}; {} rows read, {head}",
+                            r.checked
+                        );
                         code = code.max(1);
                     }
                 }
@@ -226,7 +256,9 @@ fn verify_all(targets: &[(PathBuf, &str, &str)]) -> i32 {
             }
         }
     }
-    println!("compare the head with the last \"chain head\" line in {SERVICE_LOG} to detect removed tail rows");
+    println!(
+        "compare the head with the last \"chain head\" line in {SERVICE_LOG} to detect removed tail rows"
+    );
     code
 }
 
@@ -371,20 +403,36 @@ fn usage(msg: &str) -> ! {
     }
     eprintln!("usage: proclog-svc [OPTIONS] [--duration SECONDS] [--quiet]  record in console");
     eprintln!("       proclog-svc --show N [--db PATH]                     show recent processes");
-    eprintln!("       proclog-svc --show-files N [--file-db PATH]          show recent file operations");
-    eprintln!("       proclog-svc --show-reg N [--reg-db PATH]             show recent registry operations");
-    eprintln!("       proclog-svc --verify [--db P] [--file-db P] [--reg-db P] check hash chains of all DBs");
-    eprintln!("       proclog-svc install [OPTIONS]                        register Windows service");
+    eprintln!(
+        "       proclog-svc --show-files N [--file-db PATH]          show recent file operations"
+    );
+    eprintln!(
+        "       proclog-svc --show-reg N [--reg-db PATH]             show recent registry operations"
+    );
+    eprintln!(
+        "       proclog-svc --verify [--db P] [--file-db P] [--reg-db P] check hash chains of all DBs"
+    );
+    eprintln!(
+        "       proclog-svc install [OPTIONS]                        register Windows service"
+    );
     eprintln!("       proclog-svc uninstall                                remove Windows service");
     eprintln!("options: --db PATH                 process DB");
     eprintln!("         --file-db PATH            file operation DB");
     eprintln!("         --no-file-db              do not record file operations");
-    eprintln!("         --file-retention-days N   delete file operations older than N days (default {DEFAULT_FILE_RETENTION_DAYS}, 0 = keep)");
+    eprintln!(
+        "         --file-retention-days N   delete file operations older than N days (default {DEFAULT_FILE_RETENTION_DAYS}, 0 = keep)"
+    );
     eprintln!("         --reg-db PATH             registry operation DB");
     eprintln!("         --no-reg-db               do not record registry operations");
-    eprintln!("         --reg-retention-days N    delete registry operations older than N days (default {DEFAULT_REG_RETENTION_DAYS}, 0 = keep)");
-    eprintln!("         --file-events [FILTER]    also print file operations whose path contains FILTER");
-    eprintln!("         --reg-events [FILTER]     also print registry operations whose key/value name contains FILTER");
+    eprintln!(
+        "         --reg-retention-days N    delete registry operations older than N days (default {DEFAULT_REG_RETENTION_DAYS}, 0 = keep)"
+    );
+    eprintln!(
+        "         --file-events [FILTER]    also print file operations whose path contains FILTER"
+    );
+    eprintln!(
+        "         --reg-events [FILTER]     also print registry operations whose key/value name contains FILTER"
+    );
     eprintln!("data dir: {DATA_DIR} (proclog.db, fileops.db, registry.db, proclog-svc.log)");
     std::process::exit(2);
 }

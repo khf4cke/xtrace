@@ -5,7 +5,10 @@ use std::{fs, io::Write, path::PathBuf, process::Command, time::Instant};
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let dir = PathBuf::from(args.next().expect("usage: fsbench DIR [files] [threads] [procs]"));
+    let dir = PathBuf::from(
+        args.next()
+            .expect("usage: fsbench DIR [files] [threads] [procs]"),
+    );
     let files: usize = args.next().map_or(5000, |s| s.parse().unwrap());
     let threads: usize = args.next().map_or(4, |s| s.parse().unwrap());
     let procs: usize = args.next().map_or(200, |s| s.parse().unwrap());
@@ -27,7 +30,12 @@ fn main() {
                         f.write_all(&buf).unwrap();
                     }
                     drop(f);
-                    fs::OpenOptions::new().append(true).open(&a).unwrap().write_all(b"x").unwrap();
+                    fs::OpenOptions::new()
+                        .append(true)
+                        .open(&a)
+                        .unwrap()
+                        .write_all(b"x")
+                        .unwrap();
                     fs::rename(&a, &b).unwrap();
                     let _ = fs::read(&b).unwrap();
                     fs::remove_file(&b).unwrap();
@@ -55,8 +63,11 @@ fn main() {
                     p.set_readonly(false);
                     fs::set_permissions(&a, p).unwrap();
                     let f = fs::OpenOptions::new().write(true).open(&a).unwrap();
-                    f.set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(i as u64))
-                        .unwrap();
+                    f.set_modified(
+                        std::time::SystemTime::UNIX_EPOCH
+                            + std::time::Duration::from_secs(i as u64),
+                    )
+                    .unwrap();
                     f.set_len(100 + (i % 100) as u64).unwrap();
                     drop(f);
                     fs::hard_link(&a, &l).unwrap();
@@ -69,7 +80,10 @@ fn main() {
 
     let t = Instant::now();
     for _ in 0..procs {
-        Command::new("cmd.exe").args(["/c", "exit 0"]).status().unwrap();
+        Command::new("cmd.exe")
+            .args(["/c", "exit 0"])
+            .status()
+            .unwrap();
     }
     let proc_secs = t.elapsed().as_secs_f64();
     let _ = fs::remove_dir_all(&dir);

@@ -20,7 +20,11 @@ pub fn type_name(t: u32) -> String {
 }
 
 fn utf16(data: &[u8]) -> Vec<u16> {
-    data.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect()
+    data.as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .collect()
 }
 
 /// 値を人が読める形にする。文字列は末尾の NUL を除き、バイナリは先頭 `max_hex` バイトを 16 進で。
@@ -83,7 +87,12 @@ pub fn decode_text(t: u32, data: &[u8]) -> Option<String> {
 
 /// 先頭 `max` バイトを 16 進で
 pub fn hex(data: &[u8], max: usize) -> String {
-    let mut s: String = data.iter().take(max).map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ");
+    let mut s: String = data
+        .iter()
+        .take(max)
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ");
     if data.len() > max {
         s.push_str(" ...");
     }
@@ -103,7 +112,10 @@ mod tests {
         assert_eq!(format_value(1, &w("abc\0"), 16), "\"abc\"");
         assert_eq!(format_value(7, &w("a\0bc\0\0"), 16), "[\"a\", \"bc\"]");
         assert_eq!(format_value(4, &1u32.to_le_bytes(), 16), "0x00000001 (1)");
-        assert_eq!(format_value(11, &2u64.to_le_bytes(), 16), "0x0000000000000002 (2)");
+        assert_eq!(
+            format_value(11, &2u64.to_le_bytes(), 16),
+            "0x0000000000000002 (2)"
+        );
         assert_eq!(format_value(3, &[1, 2, 3], 2), "01 02 ...");
         assert_eq!(format_value(4, &[1, 2], 16), "01 02");
     }

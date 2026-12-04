@@ -37,21 +37,37 @@ pub const fn ctl_code(device_type: u32, function: u32, method: u32, access: u32)
 }
 
 /// 入力: `u64` (ユーザーモードの Event HANDLE)。新着イベントがあるとドライバがシグナルする。
-pub const IOCTL_PROCLOG_REGISTER_EVENT: u32 =
-    ctl_code(FILE_DEVICE_UNKNOWN, 0x800, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS);
+pub const IOCTL_PROCLOG_REGISTER_EVENT: u32 = ctl_code(
+    FILE_DEVICE_UNKNOWN,
+    0x800,
+    METHOD_BUFFERED,
+    FILE_READ_ACCESS | FILE_WRITE_ACCESS,
+);
 
 /// 出力: `ReadEventsHeader` に続けて `ProcessEvent` が `count` 個。
-pub const IOCTL_PROCLOG_READ_EVENTS: u32 =
-    ctl_code(FILE_DEVICE_UNKNOWN, 0x801, METHOD_BUFFERED, FILE_READ_ACCESS);
+pub const IOCTL_PROCLOG_READ_EVENTS: u32 = ctl_code(
+    FILE_DEVICE_UNKNOWN,
+    0x801,
+    METHOD_BUFFERED,
+    FILE_READ_ACCESS,
+);
 
 /// 出力: `ReadEventsHeader` に続けて `FileEvent` が `count` 個。通知は REGISTER_EVENT と同じ Event。
-pub const IOCTL_PROCLOG_READ_FILE_EVENTS: u32 =
-    ctl_code(FILE_DEVICE_UNKNOWN, 0x802, METHOD_BUFFERED, FILE_READ_ACCESS);
+pub const IOCTL_PROCLOG_READ_FILE_EVENTS: u32 = ctl_code(
+    FILE_DEVICE_UNKNOWN,
+    0x802,
+    METHOD_BUFFERED,
+    FILE_READ_ACCESS,
+);
 
 /// 出力: `ReadEventsHeader` に続けて可変長の `RegEventHeader` レコードが `count` 個。
 /// 出力バッファは `REG_MAX_RECORD` 以上にすること。大きいので METHOD_OUT_DIRECT (MDL) で受け渡す。
-pub const IOCTL_PROCLOG_READ_REG_EVENTS: u32 =
-    ctl_code(FILE_DEVICE_UNKNOWN, 0x803, METHOD_OUT_DIRECT, FILE_READ_ACCESS);
+pub const IOCTL_PROCLOG_READ_REG_EVENTS: u32 = ctl_code(
+    FILE_DEVICE_UNKNOWN,
+    0x803,
+    METHOD_OUT_DIRECT,
+    FILE_READ_ACCESS,
+);
 
 // ---- イベント --------------------------------------------------------------
 
@@ -343,9 +359,8 @@ const _: () = assert!(core::mem::offset_of!(RegEventHeader, timestamp) == 16);
 
 // レイアウトが意図せず変わったらコンパイルエラーにする
 const _: () = assert!(core::mem::size_of::<ReadEventsHeader>() == 16);
-const _: () = assert!(
-    core::mem::size_of::<ProcessEvent>() == 136 + (MAX_IMAGE_PATH + MAX_COMMAND_LINE) * 2
-);
+const _: () =
+    assert!(core::mem::size_of::<ProcessEvent>() == 136 + (MAX_IMAGE_PATH + MAX_COMMAND_LINE) * 2);
 const _: () = assert!(core::mem::offset_of!(ProcessEvent, user_sid) == 64);
 const _: () = assert!(core::mem::offset_of!(ProcessEvent, image_path) == 136);
 const _: () = assert!(core::mem::offset_of!(ProcessEvent, timestamp) == 32);

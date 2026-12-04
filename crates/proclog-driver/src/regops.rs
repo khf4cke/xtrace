@@ -23,8 +23,7 @@ use wdk_sys::{
     PUNICODE_STRING, PVOID, REG_CREATE_KEY_INFORMATION, REG_CREATED_NEW_KEY,
     REG_DELETE_KEY_INFORMATION, REG_DELETE_VALUE_KEY_INFORMATION, REG_POST_OPERATION_INFORMATION,
     REG_RENAME_KEY_INFORMATION, REG_SET_VALUE_KEY_INFORMATION, STATUS_BUFFER_TOO_SMALL,
-    STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_DEVICE_REQUEST, STATUS_SUCCESS,
-    UNICODE_STRING,
+    STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_DEVICE_REQUEST, STATUS_SUCCESS, UNICODE_STRING,
     ntddk::{
         CmCallbackGetKeyObjectIDEx, CmCallbackReleaseKeyObjectIDEx, CmRegisterCallbackEx,
         CmUnRegisterCallback, ExAllocatePool2, ExFreePoolWithTag, KeAcquireGuardedMutex,
@@ -105,7 +104,14 @@ unsafe fn ring_write(buf: *mut u8, pos: usize, src: *const u8, len: usize) {
 /// 先頭レコードのサイズ (ロック中に呼ぶ)
 unsafe fn head_size(r: *const RegRing) -> usize {
     let mut size = 0u32;
-    unsafe { ring_read((*r).buf, (*r).head, (&raw mut size).cast(), size_of::<u32>()) };
+    unsafe {
+        ring_read(
+            (*r).buf,
+            (*r).head,
+            (&raw mut size).cast(),
+            size_of::<u32>(),
+        )
+    };
     size as usize
 }
 
@@ -265,7 +271,13 @@ unsafe fn safe_copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
     addr.__bindgen_anon_1.VirtualAddress = src.cast_mut().cast();
     let mut done = 0;
     let status = unsafe {
-        MmCopyMemory(dst.cast(), addr, len as _, MM_COPY_MEMORY_VIRTUAL, &mut done)
+        MmCopyMemory(
+            dst.cast(),
+            addr,
+            len as _,
+            MM_COPY_MEMORY_VIRTUAL,
+            &mut done,
+        )
     };
     status == STATUS_SUCCESS && done as usize == len
 }
@@ -355,8 +367,11 @@ impl WStr {
         let chars = (s.Length / 2) as usize;
         let len = chars.min(max);
         let buf = unsafe { Pool::alloc(POOL_FLAG_NON_PAGED, len * 2) }?;
-        unsafe { safe_copy(buf.p, s.Buffer.cast(), len * 2) }
-            .then_some(Self { buf: Some(buf), len, truncated: chars > len })
+        unsafe { safe_copy(buf.p, s.Buffer.cast(), len * 2) }.then_some(Self {
+            buf: Some(buf),
+            len,
+            truncated: chars > len,
+        })
     }
 
     /// キーオブジェクトの名前 (取れなければ None)
@@ -368,7 +383,11 @@ impl WStr {
         if len > 0 {
             unsafe { ptr::copy_nonoverlapping(src, buf.p.cast::<u16>(), len) };
         }
-        Some(Self { buf: Some(buf), len, truncated: chars > len })
+        Some(Self {
+            buf: Some(buf),
+            len,
+            truncated: chars > len,
+        })
     }
 
     /// `root` キーからの相対名 `rel` (呼び出し元のメモリ) をつないだフルパス。`rel` が `\` で始まればそのまま。
@@ -384,13 +403,19 @@ impl WStr {
         let len = total.min(REG_MAX_KEY);
         let buf = unsafe { Pool::alloc(POOL_FLAG_PAGED, len * 2) }?;
         let out = unsafe { core::slice::from_raw_parts_mut(buf.p.cast::<u16>(), len) };
-        for (o, c) in out
-            .iter_mut()
-            .zip(root_s.iter().chain([b'\\' as u16].iter()).chain(rel_s.iter()))
-        {
+        for (o, c) in out.iter_mut().zip(
+            root_s
+                .iter()
+                .chain([b'\\' as u16].iter())
+                .chain(rel_s.iter()),
+        ) {
             *o = *c;
         }
-        Some(Self { buf: Some(buf), len, truncated: total > len || rel.truncated })
+        Some(Self {
+            buf: Some(buf),
+            len,
+            truncated: total > len || rel.truncated,
+        })
     }
 }
 
@@ -450,7 +475,9 @@ impl Drop for KeyHandle {
 }
 
 /// サイズを聞いてから確保して読む Zw* 照会の共通部分。(バッファ, 長さ) を返す。
-unsafe fn query_sized(mut call: impl FnMut(PVOID, u32, &mut u32) -> NTSTATUS) -> Option<(Pool, usize)> {
+unsafe fn query_sized(
+    mut call: impl FnMut(PVOID, u32, &mut u32) -> NTSTATUS,
+) -> Option<(Pool, usize)> {
     let mut needed = 0u32;
     let status = call(ptr::null_mut(), 0, &mut needed);
     if status != STATUS_BUFFER_TOO_SMALL && status != STATUS_BUFFER_OVERFLOW {
@@ -472,7 +499,11 @@ unsafe fn query_value(key: &KeyHandle, name: &[u16]) -> Option<OldValue> {
         MaximumLength: (name.len() * 2) as u16,
         // 既定値 (名前が空) のとき空スライスのポインタはダミー (0x2) なので NULL にする。
         // そのまま渡すと Verifier にユーザーモードのアドレスとみなされる (0xC4/0xE3)
-        Buffer: if name.is_empty() { ptr::null_mut() } else { name.as_ptr().cast_mut() },
+        Buffer: if name.is_empty() {
+            ptr::null_mut()
+        } else {
+            name.as_ptr().cast_mut()
+        },
     };
     let class = _KEY_VALUE_INFORMATION_CLASS::KeyValuePartialInformation;
     // 先に固定部分だけ読んで型とサイズを知る
@@ -493,17 +524,28 @@ unsafe fn query_value(key: &KeyHandle, name: &[u16]) -> Option<OldValue> {
     }
     let original = head.DataLength as usize;
     let data_offset = core::mem::offset_of!(KEY_VALUE_PARTIAL_INFORMATION, Data);
-    let full = unsafe {
-        query_sized(|p, len, ret| ZwQueryValueKey(key.0, &mut us, class, p, len, ret))
-    };
+    let full =
+        unsafe { query_sized(|p, len, ret| ZwQueryValueKey(key.0, &mut us, class, p, len, ret)) };
     Some(match full {
         Some((buf, ret)) if ret >= data_offset => {
             let info = unsafe { &*buf.p.cast::<KEY_VALUE_PARTIAL_INFORMATION>() };
             let ty = info.Type;
             let have = (info.DataLength as usize).min(ret - data_offset);
-            OldValue { ty, buf: Some(buf), offset: data_offset, len: have, original }
+            OldValue {
+                ty,
+                buf: Some(buf),
+                offset: data_offset,
+                len: have,
+                original,
+            }
         }
-        _ => OldValue { ty: head.Type, buf: None, offset: 0, len: 0, original },
+        _ => OldValue {
+            ty: head.Type,
+            buf: None,
+            offset: 0,
+            len: 0,
+            original,
+        },
     })
 }
 
@@ -680,13 +722,14 @@ unsafe fn snapshot_values(object: PVOID, key: Option<&WStr>) -> (Option<Record>,
     let name_offset = core::mem::offset_of!(KEY_VALUE_FULL_INFORMATION, Name);
     for index in 0..SNAPSHOT_MAX_VALUES {
         let mut needed = 0u32;
-        let status = unsafe { ZwEnumerateValueKey(h.0, index, class, ptr::null_mut(), 0, &mut needed) };
+        let status =
+            unsafe { ZwEnumerateValueKey(h.0, index, class, ptr::null_mut(), 0, &mut needed) };
         if status == STATUS_NO_MORE_ENTRIES {
             return (head, false);
         }
-        let Some((buf, ret)) = (unsafe {
-            query_sized(|p, len, r| ZwEnumerateValueKey(h.0, index, class, p, len, r))
-        }) else {
+        let Some((buf, ret)) =
+            (unsafe { query_sized(|p, len, r| ZwEnumerateValueKey(h.0, index, class, p, len, r)) })
+        else {
             continue;
         };
         let info = unsafe { &*buf.p.cast::<KEY_VALUE_FULL_INFORMATION>() };
@@ -699,13 +742,31 @@ unsafe fn snapshot_values(object: PVOID, key: Option<&WStr>) -> (Option<Record>,
         unsafe {
             ptr::copy_nonoverlapping(buf.p.add(name_offset), name_buf.p, name_chars * 2);
         }
-        let name = WStr { buf: Some(name_buf), len: name_chars, truncated: name_bytes / 2 > name_chars };
+        let name = WStr {
+            buf: Some(name_buf),
+            len: name_chars,
+            truncated: name_bytes / 2 > name_chars,
+        };
         let ty = info.Type;
         let original = info.DataLength as usize;
         total += data_len.min(REG_MAX_DATA);
-        let old = OldValue { ty, buf: Some(buf), offset: off, len: data_len, original };
+        let old = OldValue {
+            ty,
+            buf: Some(buf),
+            offset: off,
+            len: data_len,
+            original,
+        };
         if let Some(mut rec) = unsafe {
-            build(RegOp::DeleteValue, key, Some(&name), 0, None, Some(&old), REG_FLAG_WITH_KEY)
+            build(
+                RegOp::DeleteValue,
+                key,
+                Some(&name),
+                0,
+                None,
+                Some(&old),
+                REG_FLAG_WITH_KEY,
+            )
         } {
             rec.set_next(head.take());
             head = Some(rec);
@@ -717,7 +778,14 @@ unsafe fn snapshot_values(object: PVOID, key: Option<&WStr>) -> (Option<Record>,
     // 件数の上限まで来た: まだ残っていれば打ち切り
     let mut needed = 0u32;
     let more = unsafe {
-        ZwEnumerateValueKey(h.0, SNAPSHOT_MAX_VALUES, class, ptr::null_mut(), 0, &mut needed)
+        ZwEnumerateValueKey(
+            h.0,
+            SNAPSHOT_MAX_VALUES,
+            class,
+            ptr::null_mut(),
+            0,
+            &mut needed,
+        )
     } != STATUS_NO_MORE_ENTRIES;
     (head, more)
 }
@@ -743,7 +811,17 @@ unsafe fn build_value_op(
             None
         }
     };
-    unsafe { build(op, key.as_ref(), name.as_ref(), value_type, data, old.as_ref(), flags) }
+    unsafe {
+        build(
+            op,
+            key.as_ref(),
+            name.as_ref(),
+            value_type,
+            data,
+            old.as_ref(),
+            flags,
+        )
+    }
 }
 
 // ---- コールバック ------------------------------------------------------------
@@ -783,7 +861,11 @@ unsafe extern "C" fn on_registry(_context: PVOID, arg1: PVOID, arg2: PVOID) -> N
                 let info = &mut *arg2.cast::<REG_DELETE_KEY_INFORMATION>();
                 let key = WStr::key_name(info.Object);
                 let (values, incomplete) = snapshot_values(info.Object, key.as_ref());
-                let flags = if incomplete { REG_FLAG_SNAPSHOT_INCOMPLETE } else { 0 };
+                let flags = if incomplete {
+                    REG_FLAG_SNAPSHOT_INCOMPLETE
+                } else {
+                    0
+                };
                 info.CallContext =
                     match build(RegOp::DeleteKey, key.as_ref(), None, 0, None, None, flags) {
                         Some(mut rec) => {
@@ -797,10 +879,21 @@ unsafe extern "C" fn on_registry(_context: PVOID, arg1: PVOID, arg2: PVOID) -> N
                 let info = &mut *arg2.cast::<REG_RENAME_KEY_INFORMATION>();
                 let key = WStr::key_name(info.Object);
                 let new_name = WStr::from_caller(info.NewName, REG_MAX_VALUE_NAME);
-                let flags = if new_name.is_none() { REG_FLAG_UNREADABLE } else { 0 };
-                info.CallContext =
-                    build(RegOp::RenameKey, key.as_ref(), new_name.as_ref(), 0, None, None, flags)
-                        .map_or(ptr::null_mut(), Record::into_raw);
+                let flags = if new_name.is_none() {
+                    REG_FLAG_UNREADABLE
+                } else {
+                    0
+                };
+                info.CallContext = build(
+                    RegOp::RenameKey,
+                    key.as_ref(),
+                    new_name.as_ref(),
+                    0,
+                    None,
+                    None,
+                    flags,
+                )
+                .map_or(ptr::null_mut(), Record::into_raw);
             }
             _REG_NOTIFY_CLASS::RegNtPostSetValueKey
             | _REG_NOTIFY_CLASS::RegNtPostDeleteValueKey
@@ -824,8 +917,7 @@ unsafe extern "C" fn on_registry(_context: PVOID, arg1: PVOID, arg2: PVOID) -> N
                 if post.Status == STATUS_ACCESS_DENIED {
                     // 作れなかった (開けなかった) キー。名前は親キー + 相対名から作る
                     let key = WStr::joined(pre.RootObject, pre.CompleteName);
-                    if let Some(rec) =
-                        build(RegOp::CreateKey, key.as_ref(), None, 0, None, None, 0)
+                    if let Some(rec) = build(RegOp::CreateKey, key.as_ref(), None, 0, None, None, 0)
                     {
                         rec.commit(post.Status, false);
                     }

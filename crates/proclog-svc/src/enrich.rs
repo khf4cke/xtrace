@@ -133,7 +133,8 @@ impl HashCache {
         match hash_file(&path) {
             Ok(h) => {
                 self.computed += 1;
-                self.map.insert(nt_path.to_string(), (size, mtime, h.clone()));
+                self.map
+                    .insert(nt_path.to_string(), (size, mtime, h.clone()));
                 Some(h)
             }
             Err(_) => {

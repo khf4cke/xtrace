@@ -20,9 +20,9 @@ static GLOBAL_ALLOCATOR: WdkAllocator = WdkAllocator;
 use core::{mem::size_of, ptr};
 
 use proclog_common::{
-    EventKind, IOCTL_PROCLOG_READ_EVENTS, IOCTL_PROCLOG_READ_FILE_EVENTS, IOCTL_PROCLOG_READ_REG_EVENTS, IOCTL_PROCLOG_REGISTER_EVENT, MAX_COMMAND_LINE,
-    MAX_IMAGE_PATH, MAX_SID, PROTOCOL_VERSION, ProcessEvent, ReadEventsHeader, TOKEN_ELEVATED,
-    TOKEN_INFO_VALID,
+    EventKind, IOCTL_PROCLOG_READ_EVENTS, IOCTL_PROCLOG_READ_FILE_EVENTS,
+    IOCTL_PROCLOG_READ_REG_EVENTS, IOCTL_PROCLOG_REGISTER_EVENT, MAX_COMMAND_LINE, MAX_IMAGE_PATH,
+    MAX_SID, PROTOCOL_VERSION, ProcessEvent, ReadEventsHeader, TOKEN_ELEVATED, TOKEN_INFO_VALID,
 };
 use wdk_sys::{
     _MODE, _TOKEN_INFORMATION_CLASS, BOOLEAN, DEVICE_OBJECT, DRIVER_OBJECT, EVENT_MODIFY_STATE,
@@ -34,11 +34,11 @@ use wdk_sys::{
     STATUS_INVALID_PARAMETER, STATUS_SUCCESS, SeTokenObjectType, TOKEN_ELEVATION,
     TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, UNICODE_STRING,
     ntddk::{
-        DbgPrint, ExAllocatePool2, ExFreePoolWithTag, IoCreateSymbolicLink,
-        IoDeleteDevice, IoDeleteSymbolicLink, IofCompleteRequest, KeAcquireGuardedMutex,
-        KeInitializeGuardedMutex, KeQuerySystemTimePrecise, KeReleaseGuardedMutex, KeSetEvent,
-        ObOpenObjectByPointer, ObReferenceObjectByHandle, ObfDereferenceObject,
-        PsGetCurrentProcessId, PsGetProcessExitStatus, PsReferencePrimaryToken, PsSetCreateProcessNotifyRoutineEx,
+        DbgPrint, ExAllocatePool2, ExFreePoolWithTag, IoCreateSymbolicLink, IoDeleteDevice,
+        IoDeleteSymbolicLink, IofCompleteRequest, KeAcquireGuardedMutex, KeInitializeGuardedMutex,
+        KeQuerySystemTimePrecise, KeReleaseGuardedMutex, KeSetEvent, ObOpenObjectByPointer,
+        ObReferenceObjectByHandle, ObfDereferenceObject, PsGetCurrentProcessId,
+        PsGetProcessExitStatus, PsReferencePrimaryToken, PsSetCreateProcessNotifyRoutineEx,
         RtlLengthSid, RtlSubAuthorityCountSid, RtlSubAuthoritySid, ZwClose,
         ZwQueryInformationToken,
     },
@@ -55,7 +55,8 @@ const POOL_TAG: u32 = u32::from_le_bytes(*b"PLog");
 /// デバイスの ACL: SYSTEM と (昇格済みの) Administrators だけがフルアクセス。
 /// 一般ユーザーや UAC で昇格していない管理者は `\\.\ProcLog` を開けない。
 const DEVICE_SDDL_STR: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
-static DEVICE_SDDL_W: [u16; DEVICE_SDDL_STR.len()] = proclog_common::ascii_to_utf16(DEVICE_SDDL_STR);
+static DEVICE_SDDL_W: [u16; DEVICE_SDDL_STR.len()] =
+    proclog_common::ascii_to_utf16(DEVICE_SDDL_STR);
 
 /// このドライバ固有のデバイスクラス GUID {6b1f3c8e-4d2a-4f7b-9a51-2c7e8d0f1a37}
 static DEVICE_CLASS_GUID: GUID = GUID {
@@ -327,8 +328,7 @@ unsafe fn query_token_info(process: PEPROCESS) -> TokenInfo {
         {
             info.flags |= TOKEN_ELEVATED;
         }
-        if let Some(s) =
-            query_token_fixed::<u32>(handle, _TOKEN_INFORMATION_CLASS::TokenSessionId)
+        if let Some(s) = query_token_fixed::<u32>(handle, _TOKEN_INFORMATION_CLASS::TokenSessionId)
         {
             info.session_id = s;
         }
@@ -439,10 +439,7 @@ fn notify_reader() {
     }
 }
 
-unsafe extern "C" fn dispatch_device_control(
-    _dev: *mut DEVICE_OBJECT,
-    irp: *mut IRP,
-) -> NTSTATUS {
+unsafe extern "C" fn dispatch_device_control(_dev: *mut DEVICE_OBJECT, irp: *mut IRP) -> NTSTATUS {
     let stack = unsafe { &*current_stack(irp) };
     let params = unsafe { stack.Parameters.DeviceIoControl };
     let in_len = params.InputBufferLength as usize;

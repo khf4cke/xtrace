@@ -4,7 +4,9 @@
 use std::{
     collections::HashMap,
     path::Path,
-    sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError, channel, sync_channel},
+    sync::mpsc::{
+        Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError, channel, sync_channel,
+    },
     thread::JoinHandle,
     time::{Duration, Instant},
 };
@@ -15,8 +17,9 @@ use windows_sys::Win32::{
     Foundation::{CloseHandle, FILETIME},
     Storage::FileSystem::{GetLogicalDrives, QueryDosDeviceW},
     System::Threading::{
-        GetCurrentThread, GetProcessTimes, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, OpenProcess, PROCESS_NAME_NATIVE, PROCESS_QUERY_LIMITED_INFORMATION,
-        QueryFullProcessImageNameW,
+        GetCurrentThread, GetProcessTimes, OpenProcess, PROCESS_NAME_NATIVE,
+        PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SetThreadPriority,
+        THREAD_PRIORITY_ABOVE_NORMAL,
     },
 };
 
@@ -209,7 +212,8 @@ impl From<&FileEvent> for FileRecord {
             write_bytes: ev.write_bytes,
             path: String::from_utf16_lossy(ev.path()),
             new_path: (ev.new_path_len > 0).then(|| String::from_utf16_lossy(ev.new_path())),
-            file_id: (ev.flags & FILE_FLAG_HAS_FILE_ID != 0).then_some((ev.volume_serial, ev.file_id)),
+            file_id: (ev.flags & FILE_FLAG_HAS_FILE_ID != 0)
+                .then_some((ev.volume_serial, ev.file_id)),
             info: ev.info,
             times: ev.times,
         }
@@ -306,7 +310,10 @@ impl FileDbWriter {
                 image: String::from_utf16_lossy(ev.image_path()),
             }
         } else {
-            Msg::ProcessExit { pid: ev.pid, time: ev.timestamp }
+            Msg::ProcessExit {
+                pid: ev.pid,
+                time: ev.timestamp,
+            }
         };
         // 満杯で捨てた場合は、後でファイルイベントが来た時に OS へ照会して補う
         self.send(msg);
@@ -357,7 +364,9 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     }
     let old = (1..3).contains(&version);
     let reset = if old {
-        crate::log!("fileops: schema v{version} is replaced by v{SCHEMA_VERSION} (old file events are discarded)");
+        crate::log!(
+            "fileops: schema v{version} is replaced by v{SCHEMA_VERSION} (old file events are discarded)"
+        );
         "DROP VIEW IF EXISTS file_ops; DROP TABLE IF EXISTS file_events; DROP TABLE IF EXISTS paths;
          DROP TABLE IF EXISTS volumes; DROP TABLE IF EXISTS drop_stats; DROP TABLE IF EXISTS processes; DROP TABLE IF EXISTS sessions;"
     } else {
@@ -430,7 +439,13 @@ impl ProcTable {
         {
             prev.end = Some(time);
         }
-        list.push(ProcEntry { start: time, end: None, image: Some(image), source: 1, row: None });
+        list.push(ProcEntry {
+            start: time,
+            end: None,
+            image: Some(image),
+            source: 1,
+            row: None,
+        });
     }
 
     pub(crate) fn exit(&mut self, pid: u32, time: i64) {
@@ -453,7 +468,16 @@ impl ProcTable {
                     // 照会できない/既に別プロセス: 時刻 0 の「不明」として扱う
                     _ => (0, None, 0),
                 };
-                list.insert(0, ProcEntry { start, end: None, image, source, row: None });
+                list.insert(
+                    0,
+                    ProcEntry {
+                        start,
+                        end: None,
+                        image,
+                        source,
+                        row: None,
+                    },
+                );
                 0
             }
         };
@@ -484,9 +508,9 @@ fn query_process(pid: u32) -> Option<(i64, Option<String>)> {
         let ok = GetProcessTimes(h, c, e, k, u);
         let mut buf = [0u16; 1024];
         let mut len = buf.len() as u32;
-        let image = (QueryFullProcessImageNameW(h, PROCESS_NAME_NATIVE, buf.as_mut_ptr(), &mut len)
-            != 0)
-            .then(|| String::from_utf16_lossy(&buf[..len as usize]));
+        let image =
+            (QueryFullProcessImageNameW(h, PROCESS_NAME_NATIVE, buf.as_mut_ptr(), &mut len) != 0)
+                .then(|| String::from_utf16_lossy(&buf[..len as usize]));
         CloseHandle(h);
         if ok == 0 {
             return None;
@@ -568,7 +592,10 @@ fn writer_loop(
     rx: Receiver<Msg>,
 ) -> rusqlite::Result<FileDbStats> {
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
-    let mut stats = FileDbStats { session_id, ..Default::default() };
+    let mut stats = FileDbStats {
+        session_id,
+        ..Default::default()
+    };
     let mut chain_prev = crate::chain::load(&conn, "file_events")?;
     let mut procs = ProcTable::default();
     let mut paths = PathStore::default();
@@ -615,7 +642,14 @@ fn writer_loop(
         let due = deadline.is_some_and(|d| Instant::now() >= d);
         if !batch.is_empty() && (batch.len() >= BATCH_MAX || due || closed) {
             let t = Instant::now();
-            let r = flush(&mut conn, session_id, &mut procs, &mut paths, &batch, &mut chain_prev);
+            let r = flush(
+                &mut conn,
+                session_id,
+                &mut procs,
+                &mut paths,
+                &batch,
+                &mut chain_prev,
+            );
             let ms = t.elapsed().as_millis() as u64;
             stats.flush_ms += ms;
             stats.max_flush_ms = stats.max_flush_ms.max(ms);
@@ -640,7 +674,13 @@ fn writer_loop(
     conn.execute(
         "UPDATE sessions SET ended_at = ?1, ended_at_utc = ?2, events_received = ?3,
                 dropped_total = ?4 WHERE id = ?5",
-        params![now, format_filetime(now), stats.inserted as i64, last_dropped as i64, session_id],
+        params![
+            now,
+            format_filetime(now),
+            stats.inserted as i64,
+            last_dropped as i64,
+            session_id
+        ],
     )?;
     Ok(stats)
 }
@@ -728,7 +768,9 @@ fn flush(
                     };
                     let file_ref = match &r.file_id {
                         Some((serial, id)) => Some(
-                            file_stmt.query_row(params![*serial as i64, &id[..]], |row| row.get::<_, i64>(0))?,
+                            file_stmt.query_row(params![*serial as i64, &id[..]], |row| {
+                                row.get::<_, i64>(0)
+                            })?,
                         ),
                         None => None,
                     };
@@ -789,8 +831,10 @@ fn canonical(r: &FileRecord, process: &(u32, i64, Option<String>)) -> Vec<Value>
         process.2.clone().map_or(Value::Null, Value::Text),
         Value::Text(r.path.clone()),
         r.new_path.clone().map_or(Value::Null, Value::Text),
-        r.file_id.map_or(Value::Null, |(s, _)| Value::Integer(s as i64)),
-        r.file_id.map_or(Value::Null, |(_, id)| Value::Blob(id.to_vec())),
+        r.file_id
+            .map_or(Value::Null, |(s, _)| Value::Integer(s as i64)),
+        r.file_id
+            .map_or(Value::Null, |(_, id)| Value::Blob(id.to_vec())),
     ]
 }
 
@@ -912,7 +956,11 @@ pub fn show_recent(path: &Path, n: u32) -> rusqlite::Result<()> {
     let mut list: Vec<Row> = rows.collect::<Result<_, _>>()?;
     list.reverse();
     for r in list {
-        let exe = r.process.as_deref().and_then(|p| p.rsplit('\\').next()).unwrap_or("?");
+        let exe = r
+            .process
+            .as_deref()
+            .and_then(|p| p.rsplit('\\').next())
+            .unwrap_or("?");
         let mut detail = match r.op.as_str() {
             "create" => r.result.unwrap_or_default(),
             // マップだけで書いた場合は WriteFile の回数が 0 なので回数を出さない
@@ -935,7 +983,10 @@ pub fn show_recent(path: &Path, n: u32) -> rusqlite::Result<()> {
         if let Some(f) = r.file_ref {
             detail += &format!(" file#{f}");
         }
-        println!("{} {:<12} pid={:<6} {exe:<20} {} {detail}", r.time, r.op, r.pid, r.path);
+        println!(
+            "{} {:<12} pid={:<6} {exe:<20} {} {detail}",
+            r.time, r.op, r.pid, r.path
+        );
     }
     Ok(())
 }
@@ -1052,15 +1103,28 @@ mod tests {
             })
         };
         let batch = vec![
-            Msg::ProcessStart { pid: 7, time: 100, image: "x.exe".into() },
+            Msg::ProcessStart {
+                pid: 7,
+                time: 100,
+                image: "x.exe".into(),
+            },
             rec(1, 7, 110, r"\Device\Nowhere\a.txt"),
             rec(2, 7, 120, r"\Device\Mup\srv\share\b.txt"),
         ];
         let mut chain = crate::chain::load(&conn, "file_events").unwrap();
-        assert_eq!(flush(&mut conn, 1, &mut procs, &mut paths, &batch, &mut chain).unwrap(), 2);
+        assert_eq!(
+            flush(&mut conn, 1, &mut procs, &mut paths, &batch, &mut chain).unwrap(),
+            2
+        );
         let v = crate::chain::verify(&conn, "file_events", VERIFY_SELECT).unwrap();
         assert_eq!((v.checked, v.broken.is_none(), v.head), (2, true, chain));
-        let file_key: i64 = conn.query_row("SELECT count(DISTINCT file_ref) FROM file_events", [], |r| r.get(0)).unwrap();
+        let file_key: i64 = conn
+            .query_row(
+                "SELECT count(DISTINCT file_ref) FROM file_events",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
         assert_eq!(file_key, 1);
         let (n, img, last): (i64, String, i64) = conn
             .query_row(
@@ -1079,26 +1143,43 @@ mod tests {
         )
         .unwrap();
         let row = |op: &str| -> (String, Option<String>) {
-            conn.query_row("SELECT path, dos_path FROM file_ops WHERE op = ?1", [op], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
+            conn.query_row(
+                "SELECT path, dos_path FROM file_ops WHERE op = ?1",
+                [op],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .unwrap()
         };
         assert_eq!(
             row("write"),
-            (r"\Device\Mup\srv\share\b.txt".into(), Some(r"\\srv\share\b.txt".into()))
+            (
+                r"\Device\Mup\srv\share\b.txt".into(),
+                Some(r"\\srv\share\b.txt".into())
+            )
         );
         // 対応が無いボリュームは dos_path が NULL
         assert_eq!(row("create"), (r"\Device\Nowhere\a.txt".into(), None));
-        conn.execute(r"UPDATE paths SET path = '\Device\TestVol1\x\a.txt' WHERE path LIKE '%Nowhere%'", [])
-            .unwrap();
+        conn.execute(
+            r"UPDATE paths SET path = '\Device\TestVol1\x\a.txt' WHERE path LIKE '%Nowhere%'",
+            [],
+        )
+        .unwrap();
         assert_eq!(row("create").1.as_deref(), Some(r"T:\x\a.txt"));
         // 名前が前方一致するだけの別ボリューム (TestVol10) は対応させない
-        conn.execute(r"UPDATE paths SET path = '\Device\TestVol10\a.txt' WHERE path LIKE '%TestVol1\x%'", [])
-            .unwrap();
+        conn.execute(
+            r"UPDATE paths SET path = '\Device\TestVol10\a.txt' WHERE path LIKE '%TestVol1\x%'",
+            [],
+        )
+        .unwrap();
         assert_eq!(row("create").1, None);
         // 参照先のパスを書き換えたのでチェーンの検証で見つかる
-        assert_eq!(crate::chain::verify(&conn, "file_events", VERIFY_SELECT).unwrap().broken.map(|b| b.0), Some(1));
+        assert_eq!(
+            crate::chain::verify(&conn, "file_events", VERIFY_SELECT)
+                .unwrap()
+                .broken
+                .map(|b| b.0),
+            Some(1)
+        );
 
         // timestamp 110/120 は 1601 年なので保持期間 7 日で全部消え、参照のなくなったプロセスも消える
         assert_eq!(apply_retention(&conn, 7).unwrap(), 2);
@@ -1106,7 +1187,9 @@ mod tests {
             .query_row("SELECT (SELECT count(*) FROM file_events) + (SELECT count(*) FROM processes) + (SELECT count(*) FROM paths) + (SELECT count(*) FROM files)", [], |r| r.get(0))
             .unwrap();
         assert_eq!(left, 0);
-        let free: i64 = conn.pragma_query_value(None, "freelist_count", |r| r.get(0)).unwrap();
+        let free: i64 = conn
+            .pragma_query_value(None, "freelist_count", |r| r.get(0))
+            .unwrap();
         assert_eq!(free, 0, "incremental_vacuum should return all free pages");
         drop(conn);
         let _ = std::fs::remove_dir_all(&dir);

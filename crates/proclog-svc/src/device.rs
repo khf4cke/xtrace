@@ -219,9 +219,7 @@ impl<T> EventBuffer<T> {
                 "invalid count {count} for {returned} bytes"
             )));
         }
-        let events = unsafe {
-            std::slice::from_raw_parts(base.add(Self::HDR).cast::<T>(), count)
-        };
+        let events = unsafe { std::slice::from_raw_parts(base.add(Self::HDR).cast::<T>(), count) };
         Ok((header, events))
     }
 }
@@ -260,7 +258,9 @@ impl RegBuffer {
     /// `bytes` は 1 レコードの最大サイズより小さくても、その分まで広げる
     pub fn new(bytes: usize) -> Self {
         let bytes = bytes.max(Self::HDR + REG_MAX_RECORD);
-        Self { storage: vec![0u64; bytes.div_ceil(8)] }
+        Self {
+            storage: vec![0u64; bytes.div_ceil(8)],
+        }
     }
 
     fn parse(&self, returned: usize) -> io::Result<(ReadEventsHeader, RegRecords<'_>)> {
@@ -279,7 +279,10 @@ impl RegBuffer {
         }
         Ok((
             header,
-            RegRecords { rest: &bytes[Self::HDR..returned], remaining: header.count },
+            RegRecords {
+                rest: &bytes[Self::HDR..returned],
+                remaining: header.count,
+            },
         ))
     }
 }
@@ -314,7 +317,10 @@ impl<'a> Iterator for RegRecords<'a> {
             Some(Err(io::Error::other(msg)))
         };
         if self.rest.len() < RegEventHeader::SIZE {
-            return fail(self, format!("truncated record header ({} bytes left)", self.rest.len()));
+            return fail(
+                self,
+                format!("truncated record header ({} bytes left)", self.rest.len()),
+            );
         }
         // SAFETY: レコードは 8 バイト境界に並ぶ
         let header = unsafe { self.rest.as_ptr().cast::<RegEventHeader>().read() };
@@ -338,7 +344,8 @@ impl<'a> Iterator for RegRecords<'a> {
             key: u16s(&body[..key_bytes]),
             value_name: u16s(&body[key_bytes..key_bytes + name_bytes]),
             data: &body[key_bytes + name_bytes..key_bytes + name_bytes + data_len],
-            old_data: &body[key_bytes + name_bytes + data_len..key_bytes + name_bytes + data_len + old_len],
+            old_data: &body
+                [key_bytes + name_bytes + data_len..key_bytes + name_bytes + data_len + old_len],
         };
         self.rest = &self.rest[size..];
         Some(Ok(rec))

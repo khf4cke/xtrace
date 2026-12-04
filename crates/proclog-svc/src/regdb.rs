@@ -329,7 +329,10 @@ impl RegDbWriter {
                 image: String::from_utf16_lossy(ev.image_path()),
             }
         } else {
-            Msg::ProcessExit { pid: ev.pid, time: ev.timestamp }
+            Msg::ProcessExit {
+                pid: ev.pid,
+                time: ev.timestamp,
+            }
         };
         self.send(msg);
     }
@@ -380,7 +383,10 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     // v1: 列を足す (CREATE TABLE IF NOT EXISTS は既存の表を変えないため)
     let add_columns: String = if version == 1 {
         crate::log!("registry: schema v1 is upgraded to v{SCHEMA_VERSION}");
-        V2_COLUMNS.iter().map(|c| format!("ALTER TABLE reg_events ADD COLUMN {c};")).collect()
+        V2_COLUMNS
+            .iter()
+            .map(|c| format!("ALTER TABLE reg_events ADD COLUMN {c};"))
+            .collect()
     } else {
         String::new()
     };
@@ -421,7 +427,10 @@ fn writer_loop(
     queued_data: &std::sync::atomic::AtomicUsize,
 ) -> rusqlite::Result<RegDbStats> {
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
-    let mut stats = RegDbStats { session_id, ..Default::default() };
+    let mut stats = RegDbStats {
+        session_id,
+        ..Default::default()
+    };
     let mut procs = ProcTable::default();
     let mut keys = KeyStore::default();
     let mut batch: Vec<Msg> = Vec::with_capacity(BATCH_MAX);
@@ -465,7 +474,14 @@ fn writer_loop(
         let due = deadline.is_some_and(|d| Instant::now() >= d);
         if !batch.is_empty() && (batch.len() >= BATCH_MAX || due || closed) {
             let t = Instant::now();
-            let r = flush(&mut conn, session_id, &mut procs, &mut keys, &batch, &mut chain_prev);
+            let r = flush(
+                &mut conn,
+                session_id,
+                &mut procs,
+                &mut keys,
+                &batch,
+                &mut chain_prev,
+            );
             let ms = t.elapsed().as_millis() as u64;
             stats.flush_ms += ms;
             stats.max_flush_ms = stats.max_flush_ms.max(ms);
@@ -498,7 +514,13 @@ fn writer_loop(
     conn.execute(
         "UPDATE sessions SET ended_at = ?1, ended_at_utc = ?2, events_received = ?3,
                 dropped_total = ?4 WHERE id = ?5",
-        params![now, format_filetime(now), stats.inserted as i64, last_dropped as i64, session_id],
+        params![
+            now,
+            format_filetime(now),
+            stats.inserted as i64,
+            last_dropped as i64,
+            session_id
+        ],
     )?;
     Ok(stats)
 }
@@ -743,8 +765,18 @@ pub fn show_recent(path: &Path, n: u32) -> rusqlite::Result<()> {
     let mut list: Vec<Row> = rows.collect::<Result<_, _>>()?;
     list.reverse();
     for r in list {
-        let exe = r.process.as_deref().and_then(|p| p.rsplit('\\').next()).unwrap_or("?");
-        let name = r.name.map(|n| if n.is_empty() { "(default)".to_owned() } else { n });
+        let exe = r
+            .process
+            .as_deref()
+            .and_then(|p| p.rsplit('\\').next())
+            .unwrap_or("?");
+        let name = r.name.map(|n| {
+            if n.is_empty() {
+                "(default)".to_owned()
+            } else {
+                n
+            }
+        });
         let mut detail = match (r.op.as_str(), name, r.vtype, r.data) {
             ("set_value", Some(n), Some(t), Some(d)) => format!(
                 " : {n} = {} {}{}",
@@ -777,7 +809,10 @@ pub fn show_recent(path: &Path, n: u32) -> rusqlite::Result<()> {
         if r.status < 0 {
             detail += &format!(" [status 0x{:08X}]", r.status as u32);
         }
-        println!("{} {:<12} pid={:<6} {exe:<20} {}{detail}", r.time, r.op, r.pid, r.key);
+        println!(
+            "{} {:<12} pid={:<6} {exe:<20} {}{detail}",
+            r.time, r.op, r.pid, r.key
+        );
     }
     Ok(())
 }
@@ -787,7 +822,15 @@ mod tests {
     use super::*;
     use proclog_common::RegEventHeader;
 
-    fn row(op: RegOp, pid: u32, ts: i64, key: &str, name: Option<&str>, t: u32, data: &[u8]) -> Msg {
+    fn row(
+        op: RegOp,
+        pid: u32,
+        ts: i64,
+        key: &str,
+        name: Option<&str>,
+        t: u32,
+        data: &[u8],
+    ) -> Msg {
         let set = op == RegOp::SetValue;
         Msg::Reg(RegRow {
             op: op as u32,
@@ -815,34 +858,93 @@ mod tests {
     fn row_from_record_keeps_only_relevant_fields() {
         let key: Vec<u16> = r"\REGISTRY\MACHINE\SOFTWARE\X".encode_utf16().collect();
         let name: Vec<u16> = "v".encode_utf16().collect();
-        let mut header = RegEventHeader { op: RegOp::DeleteKey as u32, pid: 5, ..Default::default() };
-        let rec = RegRecord { header, key: &key, value_name: &[], data: &[], old_data: &[] };
+        let mut header = RegEventHeader {
+            op: RegOp::DeleteKey as u32,
+            pid: 5,
+            ..Default::default()
+        };
+        let rec = RegRecord {
+            header,
+            key: &key,
+            value_name: &[],
+            data: &[],
+            old_data: &[],
+        };
         let r = RegRow::from(&rec);
-        assert_eq!((r.key.as_str(), r.value_name, r.data), (r"\REGISTRY\MACHINE\SOFTWARE\X", None, None));
+        assert_eq!(
+            (r.key.as_str(), r.value_name, r.data),
+            (r"\REGISTRY\MACHINE\SOFTWARE\X", None, None)
+        );
         header.op = RegOp::SetValue as u32;
         header.value_type = 4;
         header.data_original_len = 4;
         header.flags = REG_FLAG_HAS_OLD;
         header.old_value_type = 4;
         header.old_data_original_len = 4;
-        let rec = RegRecord { header, key: &key, value_name: &name, data: &[7, 0, 0, 0], old_data: &[1, 0, 0, 0] };
+        let rec = RegRecord {
+            header,
+            key: &key,
+            value_name: &name,
+            data: &[7, 0, 0, 0],
+            old_data: &[1, 0, 0, 0],
+        };
         let r = RegRow::from(&rec);
-        assert_eq!((r.value_name.as_deref(), r.value_type, r.data_size), (Some("v"), Some(4), Some(4)));
-        assert_eq!((r.old_type, r.old_data.as_deref(), r.old_size), (Some(4), Some(&[1u8, 0, 0, 0][..]), Some(4)));
+        assert_eq!(
+            (r.value_name.as_deref(), r.value_type, r.data_size),
+            (Some("v"), Some(4), Some(4))
+        );
+        assert_eq!(
+            (r.old_type, r.old_data.as_deref(), r.old_size),
+            (Some(4), Some(&[1u8, 0, 0, 0][..]), Some(4))
+        );
         assert_eq!(r.flags & FLAG_UNCHANGED, 0);
         // 同じ値の書き直し: 前の値は持たず、印だけ付ける
-        let rec = RegRecord { header, key: &key, value_name: &name, data: &[7, 0, 0, 0], old_data: &[7, 0, 0, 0] };
+        let rec = RegRecord {
+            header,
+            key: &key,
+            value_name: &name,
+            data: &[7, 0, 0, 0],
+            old_data: &[7, 0, 0, 0],
+        };
         let r = RegRow::from(&rec);
-        assert_eq!((r.old_type, r.old_data, r.flags & (FLAG_UNCHANGED | REG_FLAG_HAS_OLD)), (None, None, FLAG_UNCHANGED));
+        assert_eq!(
+            (
+                r.old_type,
+                r.old_data,
+                r.flags & (FLAG_UNCHANGED | REG_FLAG_HAS_OLD)
+            ),
+            (None, None, FLAG_UNCHANGED)
+        );
         // 型が違えば変化あり
-        let rec = RegRecord { header: RegEventHeader { old_value_type: 3, ..header }, key: &key, value_name: &name, data: &[7, 0, 0, 0], old_data: &[7, 0, 0, 0] };
+        let rec = RegRecord {
+            header: RegEventHeader {
+                old_value_type: 3,
+                ..header
+            },
+            key: &key,
+            value_name: &name,
+            data: &[7, 0, 0, 0],
+            old_data: &[7, 0, 0, 0],
+        };
         assert_eq!(RegRow::from(&rec).old_type, Some(3));
         // キー名変更: value_name の新しい名前を親キーにつなげる
         let new: Vec<u16> = "Y".encode_utf16().collect();
-        let header = RegEventHeader { op: RegOp::RenameKey as u32, ..Default::default() };
-        let rec = RegRecord { header, key: &key, value_name: &new, data: &[], old_data: &[] };
+        let header = RegEventHeader {
+            op: RegOp::RenameKey as u32,
+            ..Default::default()
+        };
+        let rec = RegRecord {
+            header,
+            key: &key,
+            value_name: &new,
+            data: &[],
+            old_data: &[],
+        };
         let r = RegRow::from(&rec);
-        assert_eq!((r.new_key.as_deref(), r.value_name), (Some(r"\REGISTRY\MACHINE\SOFTWARE\Y"), None));
+        assert_eq!(
+            (r.new_key.as_deref(), r.value_name),
+            (Some(r"\REGISTRY\MACHINE\SOFTWARE\Y"), None)
+        );
     }
 
     #[test]
@@ -861,23 +963,54 @@ mod tests {
         let k = r"\REGISTRY\USER\S-1-5-21-1\SOFTWARE\T";
         let sz: Vec<u8> = "hi\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
         let batch = vec![
-            Msg::ProcessStart { pid: 9, time: 100, image: "reg.exe".into() },
+            Msg::ProcessStart {
+                pid: 9,
+                time: 100,
+                image: "reg.exe".into(),
+            },
             row(RegOp::CreateKey, 9, 110, k, None, 0, &[]),
             row(RegOp::SetValue, 9, 120, k, Some("s"), 1, &sz),
-            row(RegOp::SetValue, 9, 130, k, Some(""), 4, &42u32.to_le_bytes()),
+            row(
+                RegOp::SetValue,
+                9,
+                130,
+                k,
+                Some(""),
+                4,
+                &42u32.to_le_bytes(),
+            ),
             row(RegOp::SetValue, 9, 140, k, Some("b"), 3, &[1, 2, 3]),
             row(RegOp::DeleteValue, 9, 150, k, Some("s"), 0, &[]),
             row(RegOp::DeleteKey, 9, 160, k, None, 0, &[]),
         ];
         let mut chain = crate::chain::load(&conn, "reg_events").unwrap();
-        assert_eq!(flush(&mut conn, 1, &mut procs, &mut keys, &batch, &mut chain).unwrap(), 6);
+        assert_eq!(
+            flush(&mut conn, 1, &mut procs, &mut keys, &batch, &mut chain).unwrap(),
+            6
+        );
         let v = verify(&conn);
         assert_eq!((v.checked, v.broken.is_none(), v.head), (6, true, chain));
-        type Op = (String, String, Option<String>, Option<String>, Option<String>, Option<Vec<u8>>);
+        type Op = (
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<Vec<u8>>,
+        );
         let ops: Vec<Op> = conn
             .prepare("SELECT op, key, value_name, value_type, value, data FROM reg_ops ORDER BY id")
             .unwrap()
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
@@ -885,25 +1018,62 @@ mod tests {
         assert!(ops.iter().all(|o| o.1 == k));
         assert_eq!(ops[0].0, "create_key");
         assert_eq!(
-            (ops[1].3.as_deref(), ops[1].4.as_deref(), ops[1].5.as_deref()),
+            (
+                ops[1].3.as_deref(),
+                ops[1].4.as_deref(),
+                ops[1].5.as_deref()
+            ),
             (Some("REG_SZ"), Some("hi"), Some(&sz[..]))
         );
-        assert_eq!((ops[2].2.as_deref(), ops[2].4.as_deref()), (Some(""), Some("42")));
-        assert_eq!((ops[3].3.as_deref(), ops[3].4.as_deref()), (Some("REG_BINARY"), None));
-        assert_eq!((ops[4].0.as_str(), ops[4].2.as_deref(), ops[4].5.as_ref()), ("delete_value", Some("s"), None));
+        assert_eq!(
+            (ops[2].2.as_deref(), ops[2].4.as_deref()),
+            (Some(""), Some("42"))
+        );
+        assert_eq!(
+            (ops[3].3.as_deref(), ops[3].4.as_deref()),
+            (Some("REG_BINARY"), None)
+        );
+        assert_eq!(
+            (ops[4].0.as_str(), ops[4].2.as_deref(), ops[4].5.as_ref()),
+            ("delete_value", Some("s"), None)
+        );
         assert_eq!(ops[5].0, "delete_key");
-        let keys_n: i64 = conn.query_row("SELECT count(*) FROM keys", [], |r| r.get(0)).unwrap();
+        let keys_n: i64 = conn
+            .query_row("SELECT count(*) FROM keys", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(keys_n, 1);
 
         // 変更前の値とキー名変更 (次のバッチ、チェーンは続く)
-        let Msg::Reg(mut over) = row(RegOp::SetValue, 9, 170, k, Some("n"), 4, &2u32.to_le_bytes()) else {
+        let Msg::Reg(mut over) = row(
+            RegOp::SetValue,
+            9,
+            170,
+            k,
+            Some("n"),
+            4,
+            &2u32.to_le_bytes(),
+        ) else {
             unreachable!()
         };
         over.flags = REG_FLAG_HAS_OLD;
-        (over.old_type, over.old_data, over.old_size) = (Some(4), Some(1u32.to_le_bytes().to_vec()), Some(4));
-        let Msg::Reg(mut ren) = row(RegOp::RenameKey, 9, 180, k, None, 0, &[]) else { unreachable!() };
+        (over.old_type, over.old_data, over.old_size) =
+            (Some(4), Some(1u32.to_le_bytes().to_vec()), Some(4));
+        let Msg::Reg(mut ren) = row(RegOp::RenameKey, 9, 180, k, None, 0, &[]) else {
+            unreachable!()
+        };
         ren.new_key = Some(format!("{k}2"));
-        assert_eq!(flush(&mut conn, 1, &mut procs, &mut keys, &[Msg::Reg(over), Msg::Reg(ren)], &mut chain).unwrap(), 2);
+        assert_eq!(
+            flush(
+                &mut conn,
+                1,
+                &mut procs,
+                &mut keys,
+                &[Msg::Reg(over), Msg::Reg(ren)],
+                &mut chain
+            )
+            .unwrap(),
+            2
+        );
         let (old_value, new_key): (Option<String>, Option<String>) = conn
             .query_row(
                 "SELECT (SELECT old_value FROM reg_ops WHERE id = 7), (SELECT new_key FROM reg_ops WHERE id = 8)",
@@ -911,21 +1081,27 @@ mod tests {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!((old_value.as_deref(), new_key), (Some("1"), Some(format!("{k}2"))));
+        assert_eq!(
+            (old_value.as_deref(), new_key),
+            (Some("1"), Some(format!("{k}2")))
+        );
         let v = verify(&conn);
         assert_eq!((v.checked, v.broken.is_none(), v.head), (8, true, chain));
 
         // 改ざん: 値・参照先のキー名・行の削除をそれぞれ検出する
-        conn.execute("UPDATE reg_events SET value = '43' WHERE id = 3", []).unwrap();
+        conn.execute("UPDATE reg_events SET value = '43' WHERE id = 3", [])
+            .unwrap();
         assert_eq!(verify(&conn).broken.map(|b| b.0), Some(3));
-        conn.execute("UPDATE reg_events SET value = '42' WHERE id = 3", []).unwrap();
+        conn.execute("UPDATE reg_events SET value = '42' WHERE id = 3", [])
+            .unwrap();
         assert!(verify(&conn).broken.is_none());
         conn.execute("UPDATE keys SET path = path || 'x' WHERE id = (SELECT new_key_id FROM reg_events WHERE id = 8)", [])
             .unwrap();
         assert_eq!(verify(&conn).broken.map(|b| b.0), Some(8));
         conn.execute("UPDATE keys SET path = substr(path, 1, length(path) - 1) WHERE id = (SELECT new_key_id FROM reg_events WHERE id = 8)", [])
             .unwrap();
-        conn.execute("DELETE FROM reg_events WHERE id = 4", []).unwrap();
+        conn.execute("DELETE FROM reg_events WHERE id = 4", [])
+            .unwrap();
         assert_eq!(verify(&conn).broken.map(|b| b.0), Some(5));
 
         // timestamp は 1601 年なので保持期間 7 日で全部消え、アンカーが最後の行まで進む

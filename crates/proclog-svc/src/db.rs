@@ -335,7 +335,14 @@ fn writer_loop(
 
         let due = deadline.is_some_and(|d| Instant::now() >= d);
         if !batch.is_empty() && (batch.len() >= BATCH_MAX || due || closed) {
-            match flush(&mut conn, session_id, &mut live, &mut enricher, &batch, &mut chain_prev) {
+            match flush(
+                &mut conn,
+                session_id,
+                &mut live,
+                &mut enricher,
+                &batch,
+                &mut chain_prev,
+            ) {
                 Ok(n) => {
                     stats.inserted += n;
                     stats.batches += 1;
@@ -472,7 +479,13 @@ fn canonical(r: &Record, x: Option<&Extra>) -> Vec<Value> {
     let opt_text = |v: Option<&String>| v.map_or(Value::Null, |s| Value::Text(s.clone()));
     let create = r.kind == EventKind::Create as u32;
     let token_valid = create && r.token_flags & TOKEN_INFO_VALID != 0;
-    let c = |v: i64| if create { Value::Integer(v) } else { Value::Null };
+    let c = |v: i64| {
+        if create {
+            Value::Integer(v)
+        } else {
+            Value::Null
+        }
+    };
     vec![
         int(r.kind as i64),
         int(r.timestamp),
@@ -482,10 +495,22 @@ fn canonical(r: &Record, x: Option<&Extra>) -> Vec<Value> {
         c(r.creator_pid as i64),
         c(r.creator_tid as i64),
         c(r.creation_status as i64),
-        if create { Value::Text(r.image_path.clone()) } else { Value::Null },
-        if create { Value::Text(r.command_line.clone()) } else { Value::Null },
+        if create {
+            Value::Text(r.image_path.clone())
+        } else {
+            Value::Null
+        },
+        if create {
+            Value::Text(r.command_line.clone())
+        } else {
+            Value::Null
+        },
         int(if create { r.truncated as i64 } else { 0 }),
-        if create { Value::Null } else { int(r.exit_status as i64) },
+        if create {
+            Value::Null
+        } else {
+            int(r.exit_status as i64)
+        },
         opt_text(x.and_then(|x| x.user_sid.as_ref())),
         opt_text(x.and_then(|x| x.user_name.as_ref())),
         opt_int(token_valid.then_some(r.integrity_rid as i64)),
@@ -559,7 +584,10 @@ pub fn show_recent(path: &PathBuf, n: u32) -> rusqlite::Result<()> {
     list.reverse();
     let indent = " ".repeat(25);
     for r in list {
-        let dur = r.dur.map(|d| format!("{d}ms")).unwrap_or_else(|| "running".into());
+        let dur = r
+            .dur
+            .map(|d| format!("{d}ms"))
+            .unwrap_or_else(|| "running".into());
         let exit = r
             .exit
             .map(|e| format!("0x{:08X}", e as u32))
@@ -575,8 +603,14 @@ pub fn show_recent(path: &PathBuf, n: u32) -> rusqlite::Result<()> {
             "{indent}user={} integrity={}{} session={}",
             r.user.as_deref().unwrap_or("?"),
             r.integrity.as_deref().unwrap_or("?"),
-            if r.elevated == Some(1) { " (elevated)" } else { "" },
-            r.session.map(|s| s.to_string()).unwrap_or_else(|| "?".into()),
+            if r.elevated == Some(1) {
+                " (elevated)"
+            } else {
+                ""
+            },
+            r.session
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "?".into()),
         );
         if let Some(cmd) = r.cmd.filter(|c| !c.is_empty()) {
             println!("{indent}cmd={cmd}");

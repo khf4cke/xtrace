@@ -16,7 +16,11 @@ fn main() -> rusqlite::Result<()> {
     };
     let conn = Connection::open_with_flags(path, flags)?;
     // "ATTACH ...; SELECT ..." のように ; で区切った場合は最後の文の結果だけ出す
-    let parts: Vec<&str> = sql.split(';').map(str::trim).filter(|s| !s.is_empty()).collect();
+    let parts: Vec<&str> = sql
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
     let (last, before) = parts.split_last().expect("empty SQL");
     for s in before {
         conn.execute_batch(s)?;

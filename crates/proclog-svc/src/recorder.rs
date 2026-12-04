@@ -14,14 +14,18 @@ use proclog_common::{
     TOKEN_ELEVATED,
 };
 
-use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+};
 
 use crate::{
     db::DbWriter,
     device::{self, Device},
+    enrich,
     filedb::FileDbWriter,
+    log,
     regdb::RegDbWriter,
-    enrich, log, regval,
+    regval,
 };
 
 pub struct RunOptions {
@@ -58,7 +62,8 @@ impl RunOptions {
 pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
     // 負荷が高い時もドライバのリングを先に空けられるよう、受信スレッドは優先度を上げる
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
-    let (device, writer, mut file_db, mut reg_db) = open(opts).inspect_err(|e| log!("proclog-svc: {e}"))?;
+    let (device, writer, mut file_db, mut reg_db) =
+        open(opts).inspect_err(|e| log!("proclog-svc: {e}"))?;
     log!(
         "proclog-svc {}: connected to {} (protocol v{}), db={}{}{}{}",
         env!("CARGO_PKG_VERSION"),
@@ -67,11 +72,19 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
         opts.db.display(),
         opts.file_db
             .as_ref()
-            .map(|p| format!(", file db={} (keep {} days)", p.display(), opts.file_retention_days))
+            .map(|p| format!(
+                ", file db={} (keep {} days)",
+                p.display(),
+                opts.file_retention_days
+            ))
             .unwrap_or_default(),
         opts.reg_db
             .as_ref()
-            .map(|p| format!(", registry db={} (keep {} days)", p.display(), opts.reg_retention_days))
+            .map(|p| format!(
+                ", registry db={} (keep {} days)",
+                p.display(),
+                opts.reg_retention_days
+            ))
             .unwrap_or_default(),
         opts.duration
             .map(|d| format!(", exit after {}s", d.as_secs()))
@@ -98,7 +111,10 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
         }
         // 1 秒ごとに起きて停止要求を確認する。ファイル側の読み残しがあれば待たない
         // (ドライバはリングが空→非空になった時しかシグナルしないため)
-        if !file_pending && !reg_pending && let Err(e) = device.wait(Duration::from_secs(1)) {
+        if !file_pending
+            && !reg_pending
+            && let Err(e) = device.wait(Duration::from_secs(1))
+        {
             result = Err(format!("wait failed: {e}"));
             break;
         }
@@ -144,8 +160,13 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
 
         if opts.reads_files() {
             let print = opts.file_events.as_deref().filter(|_| opts.print);
-            match drain_file_events(&device, &mut file_buf, print, file_db.as_mut(), &mut file_stats)
-            {
+            match drain_file_events(
+                &device,
+                &mut file_buf,
+                print,
+                file_db.as_mut(),
+                &mut file_stats,
+            ) {
                 Ok(pending) => file_pending = pending,
                 Err(e) => {
                     result = Err(format!("read file events failed: {e}"));
@@ -155,7 +176,13 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
         }
         if opts.reads_registry() {
             let print = opts.reg_events.as_deref().filter(|_| opts.print);
-            match drain_reg_events(&device, &mut reg_buf, print, reg_db.as_mut(), &mut reg_stats) {
+            match drain_reg_events(
+                &device,
+                &mut reg_buf,
+                print,
+                reg_db.as_mut(),
+                &mut reg_stats,
+            ) {
                 Ok(pending) => reg_pending = pending,
                 Err(e) => {
                     result = Err(format!("read registry events failed: {e}"));
@@ -359,7 +386,11 @@ fn print_file_event(
     new_path: &str,
 ) -> std::io::Result<()> {
     let time = device::format_filetime(ev.timestamp);
-    let dir = if ev.flags & FILE_FLAG_DIRECTORY != 0 { " [dir]" } else { "" };
+    let dir = if ev.flags & FILE_FLAG_DIRECTORY != 0 {
+        " [dir]"
+    } else {
+        ""
+    };
     let detail = match ev.op {
         x if x == FileOp::Create as u32 => {
             let result = match ev.create_result {
@@ -369,7 +400,11 @@ fn print_file_event(
                 3 => "overwritten",
                 _ => "?",
             };
-            let doc = if ev.flags & FILE_FLAG_DELETE_ON_CLOSE != 0 { " delete-on-close" } else { "" };
+            let doc = if ev.flags & FILE_FLAG_DELETE_ON_CLOSE != 0 {
+                " delete-on-close"
+            } else {
+                ""
+            };
             format!("CREATE  {result} access=0x{:08X}{doc}", ev.desired_access)
         }
         x if x == FileOp::Write as u32 => {
@@ -378,11 +413,18 @@ fn print_file_event(
                 "WRITE   via memory map".to_owned()
             } else {
                 let m = if mapped { " +memory map" } else { "" };
-                format!("WRITE   {} times, {} bytes{m}", ev.write_count, ev.write_bytes)
+                format!(
+                    "WRITE   {} times, {} bytes{m}",
+                    ev.write_count, ev.write_bytes
+                )
             }
         }
         x if x == FileOp::Delete as u32 => {
-            if ev.flags & FILE_FLAG_DELETE_CLEARED != 0 { "UNDELETE".into() } else { "DELETE ".into() }
+            if ev.flags & FILE_FLAG_DELETE_CLEARED != 0 {
+                "UNDELETE".into()
+            } else {
+                "DELETE ".into()
+            }
         }
         x if x == FileOp::Rename as u32 => format!("RENAME  -> {new_path}"),
         x if x == FileOp::HardLink as u32 => format!("LINK    -> {new_path}"),
@@ -405,13 +447,29 @@ fn print_file_event(
         }
         other => format!("op={other}"),
     };
-    let status = if ev.status < 0 { format!(" [status 0x{:08X}]", ev.status as u32) } else { String::new() };
-    let id = if ev.flags & FILE_FLAG_HAS_FILE_ID != 0 {
-        format!(" id={:016X}:{}", ev.volume_serial, ev.file_id.iter().rev().map(|b| format!("{b:02X}")).collect::<String>())
+    let status = if ev.status < 0 {
+        format!(" [status 0x{:08X}]", ev.status as u32)
     } else {
         String::new()
     };
-    writeln!(out, "{time} pid={:<6} {detail} {path}{dir}{status}{id}", ev.pid)
+    let id = if ev.flags & FILE_FLAG_HAS_FILE_ID != 0 {
+        format!(
+            " id={:016X}:{}",
+            ev.volume_serial,
+            ev.file_id
+                .iter()
+                .rev()
+                .map(|b| format!("{b:02X}"))
+                .collect::<String>()
+        )
+    } else {
+        String::new()
+    };
+    writeln!(
+        out,
+        "{time} pid={:<6} {detail} {path}{dir}{status}{id}",
+        ev.pid
+    )
 }
 
 fn print_event(ev: &ProcessEvent) {
@@ -419,7 +477,11 @@ fn print_event(ev: &ProcessEvent) {
     if ev.kind == EventKind::Create as u32 {
         let image = String::from_utf16_lossy(ev.image_path());
         let cmdline = String::from_utf16_lossy(ev.command_line());
-        let trunc = if ev.truncated != 0 { " (truncated)" } else { "" };
+        let trunc = if ev.truncated != 0 {
+            " (truncated)"
+        } else {
+            ""
+        };
         let user = enrich::sid_to_string(ev.user_sid()).unwrap_or_else(|| "?".into());
         let elevated = if ev.token_flags & TOKEN_ELEVATED != 0 {
             " elevated"
@@ -527,7 +589,11 @@ fn print_reg_event(
     let h = &rec.header;
     let time = device::format_filetime(h.timestamp);
     let name = if name.is_empty() { "(default)" } else { name };
-    let unreadable = if h.flags & REG_FLAG_UNREADABLE != 0 { " (unreadable)" } else { "" };
+    let unreadable = if h.flags & REG_FLAG_UNREADABLE != 0 {
+        " (unreadable)"
+    } else {
+        ""
+    };
     let old = if h.flags & REG_FLAG_HAS_OLD != 0 {
         format!(
             " (was {} {})",
@@ -537,12 +603,20 @@ fn print_reg_event(
     } else {
         String::new()
     };
-    let status = if h.status < 0 { format!(" [status 0x{:08X}]", h.status as u32) } else { String::new() };
+    let status = if h.status < 0 {
+        format!(" [status 0x{:08X}]", h.status as u32)
+    } else {
+        String::new()
+    };
     let detail = match h.op {
         x if x == RegOp::CreateKey as u32 => format!("CREATEKEY {key}"),
         x if x == RegOp::DeleteKey as u32 => format!("DELETEKEY {key}"),
         x if x == RegOp::DeleteValue as u32 => {
-            let with_key = if h.flags & REG_FLAG_WITH_KEY != 0 { " (with key)" } else { "" };
+            let with_key = if h.flags & REG_FLAG_WITH_KEY != 0 {
+                " (with key)"
+            } else {
+                ""
+            };
             format!("DELVALUE  {key} : {name}{old}{with_key}{unreadable}")
         }
         x if x == RegOp::RenameKey as u32 => format!("RENAMEKEY {key} -> {name}{unreadable}"),
