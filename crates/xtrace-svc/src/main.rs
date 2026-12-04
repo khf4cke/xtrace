@@ -4,6 +4,7 @@
 mod chain;
 mod db;
 mod device;
+mod dns;
 mod enrich;
 mod filedb;
 mod imagedb;
@@ -202,6 +203,13 @@ fn main() {
                         .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB)),
                     "flows",
                     netdb::VERIFY_SELECT,
+                ),
+                (
+                    args.net_db
+                        .clone()
+                        .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB)),
+                    "dns_queries",
+                    netdb::DNS_VERIFY_SELECT,
                 ),
             ]),
             Command::Install => {

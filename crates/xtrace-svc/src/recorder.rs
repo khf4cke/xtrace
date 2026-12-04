@@ -22,6 +22,7 @@ use windows_sys::Win32::System::Threading::{
 use crate::{
     db::DbWriter,
     device::{self, Device},
+    dns::DnsWatcher,
     enrich,
     filedb::FileDbWriter,
     imagedb::ImageDbWriter,
@@ -144,6 +145,34 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
     let mut net_stats = NetStats::default();
     // 古いドライバなどで読めなければ以後は読まない
     let mut net_enabled = opts.reads_net();
+    // 名前解決 (ETW)。通信の相手の名前に使う。始められなくても通信の記録は続ける
+    let dns = if opts.reads_net() {
+        let print = opts
+            .net_events
+            .as_deref()
+            .filter(|_| opts.print)
+            .map(str::to_lowercase);
+        let sink = net_db.as_ref().and_then(NetDbWriter::dns_sink);
+        match DnsWatcher::start(move |q| {
+            if let Some(filter) = &print {
+                let line = format_dns_query(&q);
+                if filter.is_empty() || line.to_lowercase().contains(filter.as_str()) {
+                    println!("{line}");
+                }
+            }
+            if let Some(sink) = &sink {
+                sink(q);
+            }
+        }) {
+            Ok(w) => Some(w),
+            Err(e) => {
+                log!("dns: {e} (names of network peers are not recorded)");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let mut last_dropped = None::<u64>;
     let mut total = 0u64;
     let mut result = Ok(());
@@ -324,11 +353,17 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
 
     // デバイスを先に閉じてから DB を閉じる
     drop(device);
+    // 名前解決の受信を止める (network.db への送り口を閉じる)
+    if let Some(w) = dns {
+        w.stop();
+    }
     if let Some(n) = net_db {
         match n.finish() {
             Ok(s) => log!(
-                "network: inserted {} in {} batches (session {}), app dropped={}, retention removed={}, flush total={}ms max={}ms, checkpoint total={}ms max={}ms",
+                "network: inserted {} flows ({} named) and {} dns queries in {} batches (session {}), app dropped={}, retention removed={}, flush total={}ms max={}ms, checkpoint total={}ms max={}ms",
                 s.inserted,
+                s.named,
+                s.dns_inserted,
                 s.batches,
                 s.session_id,
                 s.app_dropped,
@@ -989,5 +1024,22 @@ fn format_net_event(ev: &NetEvent) -> String {
         } else {
             ""
         },
+    )
+}
+
+fn format_dns_query(q: &crate::dns::DnsQuery) -> String {
+    let addrs: Vec<String> = q.addresses.iter().map(ToString::to_string).collect();
+    format!(
+        "{} pid={:<6} DNS     {} type={} status={} -> {}",
+        device::format_filetime(q.timestamp),
+        q.pid,
+        q.name,
+        q.qtype,
+        q.status,
+        if addrs.is_empty() {
+            q.results.clone()
+        } else {
+            addrs.join(", ")
+        }
     )
 }

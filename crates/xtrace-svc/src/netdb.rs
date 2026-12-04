@@ -3,7 +3,8 @@
 //! `processes` (pid + 開始時刻) に紐付ける (images.db などと同じ作り)。
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
+    net::IpAddr,
     path::Path,
     sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, channel, sync_channel},
     thread::JoinHandle,
@@ -15,6 +16,7 @@ use xtrace_common::{EventKind, NetEvent, ProcessEvent};
 
 use crate::{
     device::{filetime_now, format_filetime},
+    dns::DnsQuery,
     filedb::{Checkpointer, FILETIME_DAY, ProcTable, checkpoint_loop, open_configured},
     recorder::format_addr,
 };
@@ -24,6 +26,13 @@ const BATCH_INTERVAL: Duration = Duration::from_secs(1);
 const QUEUE_MAX: usize = 50_000;
 const RETENTION_CHECK: Duration = Duration::from_secs(3600);
 const DELETE_CHUNK: i64 = 20_000;
+/// 通信を書く前に名前 (DNS の応答) の到着を待つ時間 (FILETIME の単位)。
+/// ETW は 1 秒ごとにまとめて届くのと、ドライバのリングも 1 秒ごとに読むため
+const NAME_WAIT: i64 = 3 * 10_000_000;
+/// 名前を覚えておく時間 (DNS の TTL は見ていない。長く使う接続先もあるので長め)
+const NAME_TTL: i64 = 24 * 3600 * 10_000_000;
+/// 覚えておくアドレスの数の上限
+const NAME_CACHE_MAX: usize = 100_000;
 
 /// 1: 初版
 pub const SCHEMA_VERSION: i64 = 1;
@@ -77,6 +86,23 @@ CREATE INDEX IF NOT EXISTS idx_flows_time ON flows(timestamp);
 CREATE INDEX IF NOT EXISTS idx_flows_proc ON flows(process_id);
 CREATE INDEX IF NOT EXISTS idx_flows_remote ON flows(remote_addr);
 
+-- 名前解決 (ETW の Microsoft-Windows-DNS-Client。プロセスは名前解決を呼んだアプリ)
+CREATE TABLE IF NOT EXISTS dns_queries (
+    id          INTEGER PRIMARY KEY,
+    session_id  INTEGER NOT NULL REFERENCES sessions(id),
+    timestamp   INTEGER NOT NULL,   -- FILETIME (UTC, 100ns)
+    process_id  INTEGER NOT NULL REFERENCES processes(id),
+    name        TEXT    NOT NULL,   -- 問い合わせた名前
+    qtype       INTEGER NOT NULL,   -- 1 A / 28 AAAA / 5 CNAME / 12 PTR / 65 HTTPS など
+    status      INTEGER NOT NULL,   -- 0 成功 / 9003 名前なし / 1460 タイムアウトなど
+    addresses   TEXT    NOT NULL,   -- 応答の IP アドレス (カンマ区切り)
+    results     TEXT    NOT NULL,   -- OS の書いた結果の文字列 (CNAME を含む)
+    chain_hash  BLOB
+);
+CREATE INDEX IF NOT EXISTS idx_dns_time ON dns_queries(timestamp);
+CREATE INDEX IF NOT EXISTS idx_dns_proc ON dns_queries(process_id);
+CREATE INDEX IF NOT EXISTS idx_dns_name ON dns_queries(name);
+
 CREATE TABLE IF NOT EXISTS drop_stats (
     id             INTEGER PRIMARY KEY,
     session_id     INTEGER NOT NULL REFERENCES sessions(id),
@@ -101,6 +127,20 @@ SELECT
     f.ip_version, f.flow_id, f.session_id
 FROM flows f
 JOIN processes p ON p.id = f.process_id;
+
+DROP VIEW IF EXISTS net_dns;
+CREATE VIEW net_dns AS
+SELECT
+    d.id, d.timestamp,
+    strftime('%Y-%m-%d %H:%M:%f', (d.timestamp - 116444736000000000) / 10000000.0, 'unixepoch')
+        || 'Z' AS time_utc,
+    p.pid, p.image_path AS process, p.start_utc AS process_start, d.process_id,
+    d.name,
+    CASE d.qtype WHEN 1 THEN 'A' WHEN 28 THEN 'AAAA' WHEN 5 THEN 'CNAME' WHEN 12 THEN 'PTR'
+                 WHEN 33 THEN 'SRV' WHEN 65 THEN 'HTTPS' WHEN 16 THEN 'TXT' ELSE 'type' || d.qtype END AS qtype,
+    d.status, d.addresses, d.results, d.session_id
+FROM dns_queries d
+JOIN processes p ON p.id = d.process_id;
 "#;
 
 /// DB に書く 1 件
@@ -140,6 +180,7 @@ impl From<&NetEvent> for FlowRecord {
 
 enum Msg {
     Flow(FlowRecord),
+    Dns(DnsQuery),
     ProcessStart { pid: u32, time: i64, image: String },
     ProcessExit { pid: u32, time: i64 },
     Dropped(u64),
@@ -149,6 +190,9 @@ enum Msg {
 pub struct NetDbStats {
     pub session_id: i64,
     pub inserted: u64,
+    /// 名前を付けられた通信の数
+    pub named: u64,
+    pub dns_inserted: u64,
     pub batches: u64,
     pub app_dropped: u64,
     pub retention_deleted: u64,
@@ -230,6 +274,15 @@ impl NetDbWriter {
         self.send(msg);
     }
 
+    /// 名前解決を受け取る関数 (DnsWatcher の受信スレッドから呼ぶ)。
+    /// 返した関数が生きている間は書き込みスレッドが終わらないので、finish の前に捨てること
+    pub fn dns_sink(&self) -> Option<impl Fn(DnsQuery) + Send + Sync + use<>> {
+        let tx = self.tx.clone()?;
+        Some(move |q| {
+            let _ = tx.try_send(Msg::Dns(q));
+        })
+    }
+
     pub fn dropped(&mut self, total: u64) {
         self.send(Msg::Dropped(total));
     }
@@ -277,6 +330,7 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
         "BEGIN; {SCHEMA} {VIEWS} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
     ))?;
     crate::chain::load(&conn, "flows")?;
+    crate::chain::load(&conn, "dns_queries")?;
     Ok(conn)
 }
 
@@ -290,8 +344,14 @@ fn writer_loop(
         session_id,
         ..Default::default()
     };
-    let mut chain_prev = crate::chain::load(&conn, "flows")?;
+    let mut chains = Chains {
+        flows: crate::chain::load(&conn, "flows")?,
+        dns: crate::chain::load(&conn, "dns_queries")?,
+    };
     let mut procs = ProcTable::default();
+    let mut names = Names::default();
+    // 名前 (DNS の応答) を待っている通信。ETW の配送は通信の記録より遅れることがある
+    let mut pending: VecDeque<FlowRecord> = VecDeque::new();
     let mut batch: Vec<Msg> = Vec::with_capacity(BATCH_MAX);
     let mut deadline: Option<Instant> = None;
     let mut last_dropped = 0u64;
@@ -306,20 +366,37 @@ fn writer_loop(
                 Err(e) => crate::log!("network: retention failed: {e}"),
             }
             procs.forget_rows();
-            crate::chain::log_head(&conn, "flows", "network", &chain_prev);
+            names.prune(filetime_now());
+            crate::chain::log_head(&conn, "flows", "network", &chains.flows);
+            crate::chain::log_head(&conn, "dns_queries", "network dns", &chains.dns);
             let ms = started.elapsed().as_millis() as u64;
             crate::slow::end("network", "retention", 0, ms);
             next_retention = Instant::now() + RETENTION_CHECK;
         }
 
-        let msg = match deadline {
+        // 次に起きる時刻: バッチの締め切りか、待っている通信の最初のものが待ち終わる時
+        let wait_pending = pending.front().map(|r| {
+            let waited = filetime_now() - r.timestamp;
+            Instant::now() + Duration::from_micros(((NAME_WAIT - waited).max(0) / 10) as u64)
+        });
+        let wake = match (deadline, wait_pending) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let msg = match wake {
             Some(d) => rx.recv_timeout(d.saturating_duration_since(Instant::now())),
             None => rx.recv_timeout(RETENTION_CHECK),
         };
         let closed = match msg {
+            Ok(Msg::Flow(r)) => {
+                pending.push_back(r);
+                false
+            }
             Ok(m) => {
-                if let Msg::Dropped(t) = m {
-                    last_dropped = t;
+                match &m {
+                    Msg::Dropped(t) => last_dropped = *t,
+                    Msg::Dns(q) => names.add(q),
+                    _ => {}
                 }
                 batch.push(m);
                 deadline.get_or_insert_with(|| Instant::now() + BATCH_INTERVAL);
@@ -329,18 +406,34 @@ fn writer_loop(
             Err(RecvTimeoutError::Disconnected) => true,
         };
 
+        // 待ち終わった通信に名前を付けてバッチへ (終了時は全部)
+        let now = filetime_now();
+        while let Some(r) = pending.front() {
+            if !closed && now - r.timestamp < NAME_WAIT {
+                break;
+            }
+            let mut r = pending.pop_front().expect("front");
+            r.remote_name = names.lookup(&r.remote_addr, r.pid, r.timestamp);
+            if r.remote_name.is_some() {
+                stats.named += 1;
+            }
+            batch.push(Msg::Flow(r));
+            deadline.get_or_insert_with(|| Instant::now() + BATCH_INTERVAL);
+        }
+
         let due = deadline.is_some_and(|d| Instant::now() >= d);
         if !batch.is_empty() && (batch.len() >= BATCH_MAX || due || closed) {
             let t = Instant::now();
             crate::slow::begin();
-            let r = flush(&mut conn, session_id, &mut procs, &batch, &mut chain_prev);
+            let r = flush(&mut conn, session_id, &mut procs, &batch, &mut chains);
             let ms = t.elapsed().as_millis() as u64;
             crate::slow::end("network", "batch", batch.len(), ms);
             stats.flush_ms += ms;
             stats.max_flush_ms = stats.max_flush_ms.max(ms);
             match r {
-                Ok(n) => {
-                    stats.inserted += n;
+                Ok((flows, dns)) => {
+                    stats.inserted += flows;
+                    stats.dns_inserted += dns;
                     stats.batches += 1;
                 }
                 Err(e) => {
@@ -357,7 +450,8 @@ fn writer_loop(
         }
     }
 
-    crate::chain::log_head(&conn, "flows", "network", &chain_prev);
+    crate::chain::log_head(&conn, "flows", "network", &chains.flows);
+    crate::chain::log_head(&conn, "dns_queries", "network dns", &chains.dns);
     let now = filetime_now();
     conn.execute(
         "UPDATE sessions SET ended_at = ?1, ended_at_utc = ?2, events_received = ?3,
@@ -373,18 +467,125 @@ fn writer_loop(
     Ok(stats)
 }
 
-/// 1 バッチを書く。書いた行数を返す
+/// 2 つの表のハッシュチェーンの末尾
+struct Chains {
+    flows: crate::chain::Hash,
+    dns: crate::chain::Hash,
+}
+
+/// 名前解決の応答: IP アドレス → (問い合わせたプロセス, 時刻, 名前)
+#[derive(Default)]
+struct Names {
+    map: HashMap<IpAddr, Vec<NameEntry>>,
+}
+
+struct NameEntry {
+    pid: u32,
+    time: i64,
+    name: String,
+}
+
+/// 1 アドレスに覚えておく名前の数
+const NAMES_PER_ADDR: usize = 8;
+
+impl Names {
+    fn add(&mut self, q: &DnsQuery) {
+        if q.status != 0 {
+            return;
+        }
+        for a in &q.addresses {
+            let list = self.map.entry(*a).or_default();
+            list.retain(|e| !(e.pid == q.pid && e.name == q.name));
+            list.push(NameEntry {
+                pid: q.pid,
+                time: q.timestamp,
+                name: q.name.clone(),
+            });
+            if list.len() > NAMES_PER_ADDR {
+                list.remove(0);
+            }
+        }
+        if self.map.len() > NAME_CACHE_MAX {
+            self.prune(q.timestamp);
+            if self.map.len() > NAME_CACHE_MAX {
+                self.map.clear();
+            }
+        }
+    }
+
+    /// `ts` に `pid` が `addr` と通信した時の相手の名前。同じプロセスの問い合わせを優先し、
+    /// 無ければ他のプロセスの (OS のキャッシュを共有するので同じ名前のことが多い) 最新のもの
+    fn lookup(&self, addr: &str, pid: u32, ts: i64) -> Option<String> {
+        let ip: IpAddr = addr.parse().ok()?;
+        let list = self.map.get(&ip)?;
+        let usable = |e: &&NameEntry| e.time <= ts + NAME_WAIT && ts - e.time < NAME_TTL;
+        list.iter()
+            .filter(usable)
+            .filter(|e| e.pid == pid)
+            .max_by_key(|e| e.time)
+            .or_else(|| list.iter().filter(usable).max_by_key(|e| e.time))
+            .map(|e| e.name.clone())
+    }
+
+    fn prune(&mut self, now: i64) {
+        self.map.retain(|_, list| {
+            list.retain(|e| now - e.time < NAME_TTL);
+            !list.is_empty()
+        });
+    }
+}
+
+/// ハッシュチェーンに入れるプロセス (pid, 開始時刻, イメージ)
+type ProcKey = (u32, i64, Option<String>);
+
+/// `pid` の `ts` 時点のプロセスの processes.id と、ハッシュチェーンに入れる (pid, 開始時刻, イメージ)
+fn process_row(
+    procs: &mut ProcTable,
+    upsert: &mut rusqlite::CachedStatement<'_>,
+    touched: &mut HashMap<i64, i64>,
+    pid: u32,
+    ts: i64,
+) -> rusqlite::Result<(i64, ProcKey)> {
+    let p = procs.lookup(pid, ts);
+    let row = match p.row {
+        Some(id) => {
+            let seen = touched.entry(id).or_insert(i64::MIN);
+            *seen = (*seen).max(ts);
+            id
+        }
+        None => {
+            let (id, image): (i64, Option<String>) = upsert.query_row(
+                params![
+                    pid,
+                    p.start,
+                    format_filetime(p.start),
+                    p.image,
+                    p.source,
+                    ts
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            p.row = Some(id);
+            p.image = image;
+            id
+        }
+    };
+    Ok((row, (pid, p.start, p.image.clone())))
+}
+
+/// 1 バッチを書く。書いた通信と名前解決の行数を返す
 fn flush(
     conn: &mut Connection,
     session_id: i64,
     procs: &mut ProcTable,
     batch: &[Msg],
-    chain: &mut crate::chain::Hash,
-) -> rusqlite::Result<u64> {
+    chains: &mut Chains,
+) -> rusqlite::Result<(u64, u64)> {
     crate::slow::mark("prepare");
     let tx = conn.transaction()?;
-    let mut inserted = 0;
-    let mut prev = *chain;
+    let (mut flows, mut dns) = (0, 0);
+    let mut prev = chains.flows;
+    let mut prev_dns = chains.dns;
     {
         let mut insert = tx.prepare_cached(
             "INSERT INTO flows
@@ -392,6 +593,12 @@ fn flush(
                 local_addr, local_port, remote_addr, remote_port, remote_name,
                 session_id, process_id, chain_hash)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        )?;
+        let mut insert_dns = tx.prepare_cached(
+            "INSERT INTO dns_queries
+               (timestamp, name, qtype, status, addresses, results,
+                session_id, process_id, chain_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )?;
         let mut upsert_proc = tx.prepare_cached(
             "INSERT INTO processes (pid, start_time, start_utc, image_path, source, last_seen)
@@ -414,31 +621,8 @@ fn flush(
                     drop_stmt.execute(params![session_id, filetime_now(), *total as i64])?;
                 }
                 Msg::Flow(r) => {
-                    let p = procs.lookup(r.pid, r.timestamp);
-                    let row = match p.row {
-                        Some(id) => {
-                            let seen = touched.entry(id).or_insert(i64::MIN);
-                            *seen = (*seen).max(r.timestamp);
-                            id
-                        }
-                        None => {
-                            let (id, image): (i64, Option<String>) = upsert_proc.query_row(
-                                params![
-                                    r.pid,
-                                    p.start,
-                                    format_filetime(p.start),
-                                    p.image,
-                                    p.source,
-                                    r.timestamp
-                                ],
-                                |row| Ok((row.get(0)?, row.get(1)?)),
-                            )?;
-                            p.row = Some(id);
-                            p.image = image;
-                            id
-                        }
-                    };
-                    let process = (r.pid, p.start, p.image.clone());
+                    let (row, process) =
+                        process_row(procs, &mut upsert_proc, &mut touched, r.pid, r.timestamp)?;
                     let mut values = canonical(r, &process);
                     let hash = crate::chain::link(&prev, &values);
                     values.truncate(CANONICAL_OWN);
@@ -449,7 +633,22 @@ fn flush(
                     ]);
                     insert.execute(rusqlite::params_from_iter(values))?;
                     prev = hash;
-                    inserted += 1;
+                    flows += 1;
+                }
+                Msg::Dns(q) => {
+                    let (row, process) =
+                        process_row(procs, &mut upsert_proc, &mut touched, q.pid, q.timestamp)?;
+                    let mut values = canonical_dns(q, &process);
+                    let hash = crate::chain::link(&prev_dns, &values);
+                    values.truncate(CANONICAL_DNS_OWN);
+                    values.extend([
+                        Value::Integer(session_id),
+                        Value::Integer(row),
+                        Value::Blob(hash.to_vec()),
+                    ]);
+                    insert_dns.execute(rusqlite::params_from_iter(values))?;
+                    prev_dns = hash;
+                    dns += 1;
                 }
             }
         }
@@ -460,15 +659,49 @@ fn flush(
     crate::slow::mark("insert");
     tx.commit()?;
     crate::slow::mark("commit");
-    *chain = prev;
-    Ok(inserted)
+    chains.flows = prev;
+    chains.dns = prev_dns;
+    Ok((flows, dns))
 }
+
+/// canonical_dns のうち dns_queries の列そのもの (INSERT の ?1..?6 と同じ順)
+const CANONICAL_DNS_OWN: usize = 6;
+
+/// 名前解決の行のハッシュチェーンに入れる値の並び。`DNS_VERIFY_SELECT` の 3 列目以降と同じ順・同じ型
+fn canonical_dns(q: &DnsQuery, process: &ProcKey) -> Vec<Value> {
+    vec![
+        Value::Integer(q.timestamp),
+        Value::Text(q.name.clone()),
+        Value::Integer(q.qtype as i64),
+        Value::Integer(q.status as i64),
+        Value::Text(join_addresses(&q.addresses)),
+        Value::Text(q.results.clone()),
+        Value::Integer(process.0 as i64),
+        Value::Integer(process.1),
+        process.2.clone().map_or(Value::Null, Value::Text),
+    ]
+}
+
+fn join_addresses(a: &[IpAddr]) -> String {
+    a.iter()
+        .map(IpAddr::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// 検証用 (名前解決): `SELECT id, chain_hash, <canonical_dns と同じ列>`
+pub const DNS_VERIFY_SELECT: &str = "SELECT d.id, d.chain_hash,
+    d.timestamp, d.name, d.qtype, d.status, d.addresses, d.results,
+    p.pid, p.start_time, p.image_path
+    FROM dns_queries d
+    JOIN processes p ON p.id = d.process_id
+    WHERE d.id > ?1 ORDER BY d.id";
 
 /// canonical のうち flows の列そのもの (先頭から INSERT の ?1..?11 と同じ順)
 const CANONICAL_OWN: usize = 11;
 
 /// ハッシュチェーンに入れる値の並び。`VERIFY_SELECT` の 3 列目以降と同じ順・同じ型にすること。
-fn canonical(r: &FlowRecord, process: &(u32, i64, Option<String>)) -> Vec<Value> {
+fn canonical(r: &FlowRecord, process: &ProcKey) -> Vec<Value> {
     vec![
         Value::Integer(r.timestamp),
         Value::Integer(r.flow_id as i64),
@@ -502,16 +735,19 @@ fn apply_retention(conn: &Connection, days: u32) -> rusqlite::Result<u64> {
         return Ok(0);
     }
     let cutoff = filetime_now() - days as i64 * FILETIME_DAY;
-    let total = crate::chain::delete_expired_prefix(conn, "flows", cutoff, DELETE_CHUNK)?;
+    let total = crate::chain::delete_expired_prefix(conn, "flows", cutoff, DELETE_CHUNK)?
+        + crate::chain::delete_expired_prefix(conn, "dns_queries", cutoff, DELETE_CHUNK)?;
     conn.execute(
         "DELETE FROM processes WHERE last_seen < ?1
-           AND NOT EXISTS (SELECT 1 FROM flows f WHERE f.process_id = processes.id)",
+           AND NOT EXISTS (SELECT 1 FROM flows f WHERE f.process_id = processes.id)
+           AND NOT EXISTS (SELECT 1 FROM dns_queries d WHERE d.process_id = processes.id)",
         [cutoff],
     )?;
     conn.execute("DELETE FROM drop_stats WHERE observed_at < ?1", [cutoff])?;
     conn.execute(
         "DELETE FROM sessions WHERE ended_at < ?1
            AND NOT EXISTS (SELECT 1 FROM flows f WHERE f.session_id = sessions.id)
+           AND NOT EXISTS (SELECT 1 FROM dns_queries q WHERE q.session_id = sessions.id)
            AND NOT EXISTS (SELECT 1 FROM drop_stats d WHERE d.session_id = sessions.id)",
         [cutoff],
     )?;
@@ -603,6 +839,43 @@ mod tests {
         Msg::Flow(FlowRecord::from(&ev))
     }
 
+    fn dns(pid: u32, ts: i64, name: &str, results: &str) -> DnsQuery {
+        DnsQuery {
+            timestamp: ts,
+            pid,
+            name: name.into(),
+            qtype: 1,
+            status: 0,
+            results: results.into(),
+            addresses: crate::dns::parse_addresses(results),
+        }
+    }
+
+    #[test]
+    fn names_prefer_same_process() {
+        let mut n = Names::default();
+        let s = 10_000_000;
+        n.add(&dns(1, 100 * s, "a.example", "1.2.3.4;"));
+        n.add(&dns(2, 101 * s, "b.example", "::ffff:1.2.3.4;"));
+        // 同じプロセスの問い合わせを優先、無ければ最新
+        assert_eq!(
+            n.lookup("1.2.3.4", 1, 102 * s).as_deref(),
+            Some("a.example")
+        );
+        assert_eq!(
+            n.lookup("1.2.3.4", 3, 102 * s).as_deref(),
+            Some("b.example")
+        );
+        // 通信より後 (待ち時間を超えて) の応答は使わない
+        assert_eq!(n.lookup("1.2.3.4", 1, 90 * s), None);
+        assert_eq!(n.lookup("5.6.7.8", 1, 102 * s), None);
+        // 失敗した問い合わせは覚えない
+        let mut fail = dns(1, 103 * s, "c.example", "5.6.7.8;");
+        fail.status = 9003;
+        n.add(&fail);
+        assert_eq!(n.lookup("5.6.7.8", 1, 104 * s), None);
+    }
+
     #[test]
     fn writes_links_and_verifies() {
         let dir = std::env::temp_dir().join(format!("xtrace-netdb-test-{}", std::process::id()));
@@ -636,13 +909,39 @@ mod tests {
             flow(7, 120, [1, 1, 1, 1], 53),
             Msg::Flow(FlowRecord::from(&v6)),
         ];
-        let mut chain = crate::chain::load(&conn, "flows").unwrap();
+        let mut batch = batch;
+        batch.push(Msg::Dns(dns(
+            7,
+            105,
+            "example.com",
+            "::ffff:93.184.215.14;",
+        )));
+        let mut chains = Chains {
+            flows: crate::chain::load(&conn, "flows").unwrap(),
+            dns: crate::chain::load(&conn, "dns_queries").unwrap(),
+        };
         assert_eq!(
-            flush(&mut conn, 1, &mut procs, &batch, &mut chain).unwrap(),
-            3
+            flush(&mut conn, 1, &mut procs, &batch, &mut chains).unwrap(),
+            (3, 1)
         );
         let v = crate::chain::verify(&conn, "flows", VERIFY_SELECT).unwrap();
-        assert_eq!((v.checked, v.broken.is_none(), v.head), (3, true, chain));
+        assert_eq!(
+            (v.checked, v.broken.is_none(), v.head),
+            (3, true, chains.flows)
+        );
+        let v = crate::chain::verify(&conn, "dns_queries", DNS_VERIFY_SELECT).unwrap();
+        assert_eq!(
+            (v.checked, v.broken.is_none(), v.head),
+            (1, true, chains.dns)
+        );
+        let a: String = conn
+            .query_row(
+                "SELECT addresses FROM net_dns WHERE process = 'x.exe'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(a, "93.184.215.14");
         let (n, first, last): (i64, String, String) = conn
             .query_row(
                 "SELECT count(*),
