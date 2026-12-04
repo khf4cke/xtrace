@@ -9,9 +9,9 @@ use std::{
 
 use xtrace_common::{
     EventKind, FILE_FLAG_DELETE_CLEARED, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_DIRECTORY,
-    FILE_FLAG_HAS_FILE_ID, FILE_FLAG_MAPPED_WRITE, FileEvent, FileOp, ProcessEvent,
-    REG_FLAG_DATA_TRUNCATED, REG_FLAG_HAS_OLD, REG_FLAG_UNREADABLE, REG_FLAG_WITH_KEY, RegOp,
-    TOKEN_ELEVATED,
+    FILE_FLAG_HAS_FILE_ID, FILE_FLAG_MAPPED_WRITE, FileEvent, FileOp, IMAGE_PROP_SYSTEM_MODE,
+    ImageEvent, ProcessEvent, REG_FLAG_DATA_TRUNCATED, REG_FLAG_HAS_OLD, REG_FLAG_UNREADABLE,
+    REG_FLAG_WITH_KEY, RegOp, TOKEN_ELEVATED,
 };
 
 use windows_sys::Win32::System::Threading::{
@@ -23,6 +23,7 @@ use crate::{
     device::{self, Device},
     enrich,
     filedb::FileDbWriter,
+    imagedb::ImageDbWriter,
     log,
     regdb::RegDbWriter,
     regval,
@@ -46,6 +47,12 @@ pub struct RunOptions {
     pub reg_db: Option<PathBuf>,
     /// registry.db の保持日数 (0 なら消さない)
     pub reg_retention_days: u32,
+    /// イメージ (exe / DLL / ドライバ) の読み込みを表示する。値はパスの絞り込み (部分一致、大小無視。空なら全部)
+    pub image_events: Option<String>,
+    /// イメージの読み込みの保存先 (None なら保存しない)
+    pub image_db: Option<PathBuf>,
+    /// images.db の保持日数 (0 なら消さない)
+    pub image_retention_days: u32,
 }
 
 impl RunOptions {
@@ -56,16 +63,20 @@ impl RunOptions {
     fn reads_registry(&self) -> bool {
         self.reg_events.is_some() || self.reg_db.is_some()
     }
+
+    fn reads_images(&self) -> bool {
+        self.image_events.is_some() || self.image_db.is_some()
+    }
 }
 
 /// `stop` が立つか `duration` が経つまで記録する。失敗時は Err。
 pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
     // 負荷が高い時もドライバのリングを先に空けられるよう、受信スレッドは優先度を上げる
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
-    let (device, writer, mut file_db, mut reg_db) =
+    let (device, writer, mut file_db, mut reg_db, mut image_db) =
         open(opts).inspect_err(|e| log!("xtrace-svc: {e}"))?;
     log!(
-        "xtrace-svc {}: connected to {} (protocol v{}), db={}{}{}{}",
+        "xtrace-svc {}: connected to {} (protocol v{}), db={}{}{}{}{}",
         env!("CARGO_PKG_VERSION"),
         xtrace_common::USER_DEVICE_PATH,
         xtrace_common::PROTOCOL_VERSION,
@@ -86,6 +97,14 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
                 opts.reg_retention_days
             ))
             .unwrap_or_default(),
+        opts.image_db
+            .as_ref()
+            .map(|p| format!(
+                ", image db={} (keep {} days)",
+                p.display(),
+                opts.image_retention_days
+            ))
+            .unwrap_or_default(),
         opts.duration
             .map(|d| format!(", exit after {}s", d.as_secs()))
             .unwrap_or_default()
@@ -98,6 +117,9 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
     let mut reg_buf = device::RegBuffer::new(4 << 20);
     let mut reg_stats = RegStats::default();
     let mut reg_pending = false;
+    let mut image_buf = device::EventBuffer::new(256);
+    let mut image_stats = ImageStats::default();
+    let mut image_pending = false;
     let mut last_dropped = None::<u64>;
     let mut total = 0u64;
     let mut result = Ok(());
@@ -113,6 +135,7 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
         // (ドライバはリングが空→非空になった時しかシグナルしないため)
         if !file_pending
             && !reg_pending
+            && !image_pending
             && let Err(e) = device.wait(Duration::from_secs(1))
         {
             result = Err(format!("wait failed: {e}"));
@@ -147,6 +170,9 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
                 }
                 if let Some(r) = &mut reg_db {
                     r.push_process(ev);
+                }
+                if let Some(i) = &mut image_db {
+                    i.push_process(ev);
                 }
                 if opts.print {
                     print_event(ev);
@@ -190,6 +216,31 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
                 }
             }
         }
+        if opts.reads_images() {
+            let print = opts.image_events.as_deref().filter(|_| opts.print);
+            match drain_image_events(
+                &device,
+                &mut image_buf,
+                print,
+                image_db.as_mut(),
+                &mut image_stats,
+            ) {
+                Ok(pending) => image_pending = pending,
+                Err(e) => {
+                    result = Err(format!("read image events failed: {e}"));
+                    break;
+                }
+            }
+        }
+    }
+    if opts.reads_images() {
+        log!(
+            "image events: loaded={} printed={} driver dropped={} (total {})",
+            image_stats.received,
+            image_stats.printed,
+            image_stats.dropped - image_stats.dropped_at_start.unwrap_or(0),
+            image_stats.dropped
+        );
     }
     if opts.reads_files() {
         log!(
@@ -224,6 +275,25 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
 
     // デバイスを先に閉じてから DB を閉じる
     drop(device);
+    if let Some(i) = image_db {
+        match i.finish() {
+            Ok(s) => log!(
+                "images: inserted {} in {} batches (session {}), app dropped={}, retention removed={}, sha256 computed={} failed={}, flush total={}ms max={}ms, checkpoint total={}ms max={}ms",
+                s.inserted,
+                s.batches,
+                s.session_id,
+                s.app_dropped,
+                s.retention_deleted,
+                s.hashes_computed,
+                s.hash_failed,
+                s.flush_ms,
+                s.max_flush_ms,
+                s.checkpoint_ms,
+                s.max_checkpoint_ms
+            ),
+            Err(e) => log!("images: failed to close session: {e}"),
+        }
+    }
     if let Some(r) = reg_db {
         match r.finish() {
             Ok(s) => log!(
@@ -279,9 +349,16 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
     result
 }
 
-fn open(
-    opts: &RunOptions,
-) -> Result<(Device, DbWriter, Option<FileDbWriter>, Option<RegDbWriter>), String> {
+/// 開いたデバイスと各 DB の書き込み先
+type Opened = (
+    Device,
+    DbWriter,
+    Option<FileDbWriter>,
+    Option<RegDbWriter>,
+    Option<ImageDbWriter>,
+);
+
+fn open(opts: &RunOptions) -> Result<Opened, String> {
     let device = Device::open().map_err(|e| {
         format!(
             "failed to open {}: {e} (ドライバがロードされているか、管理者/SYSTEM で実行しているか確認)",
@@ -304,7 +381,92 @@ fn open(
         ),
         None => None,
     };
-    Ok((device, writer, file_db, reg_db))
+    let image_db = match &opts.image_db {
+        Some(p) => Some(
+            ImageDbWriter::start(p, opts.image_retention_days)
+                .map_err(|e| format!("failed to open database {}: {e}", p.display()))?,
+        ),
+        None => None,
+    };
+    Ok((device, writer, file_db, reg_db, image_db))
+}
+
+#[derive(Default)]
+struct ImageStats {
+    received: u64,
+    printed: u64,
+    dropped_at_start: Option<u64>,
+    dropped: u64,
+}
+
+/// 1 回の drain で読む最大回数
+const IMAGE_READS_PER_PASS: usize = 16;
+
+/// イメージ用リングを読み、`filter` (None なら表示しない) に合うものを表示する。
+/// 読み残しがあるかもしれなければ true。
+fn drain_image_events(
+    device: &Device,
+    buf: &mut device::EventBuffer<ImageEvent>,
+    filter: Option<&str>,
+    mut db: Option<&mut ImageDbWriter>,
+    stats: &mut ImageStats,
+) -> std::io::Result<bool> {
+    use std::io::Write;
+    let filter = filter.map(str::to_lowercase);
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    for _ in 0..IMAGE_READS_PER_PASS {
+        let (header, events) = device.read_image_events(buf)?;
+        if stats.dropped_at_start.is_none() {
+            stats.dropped_at_start = Some(header.dropped_total);
+            stats.dropped = header.dropped_total;
+            if let Some(db) = db.as_deref_mut() {
+                db.dropped(header.dropped_total);
+            }
+        }
+        if header.dropped_total != stats.dropped {
+            log!(
+                "driver dropped {} image events (total {})",
+                header.dropped_total - stats.dropped,
+                header.dropped_total
+            );
+            stats.dropped = header.dropped_total;
+            if let Some(db) = db.as_deref_mut() {
+                db.dropped(header.dropped_total);
+            }
+        }
+        for ev in events {
+            if let Some(db) = db.as_deref_mut() {
+                db.push_image(ev);
+            }
+            stats.received += 1;
+            let Some(filter) = &filter else { continue };
+            let path = String::from_utf16_lossy(ev.path());
+            if filter.is_empty() || path.to_lowercase().contains(filter) {
+                stats.printed += 1;
+                writeln!(
+                    out,
+                    "{} pid={:<6} LOAD    {}{path} base=0x{:X} size=0x{:X} signing={}/{}",
+                    device::format_filetime(ev.timestamp),
+                    ev.pid,
+                    if ev.properties & IMAGE_PROP_SYSTEM_MODE != 0 {
+                        "(kernel) "
+                    } else {
+                        ""
+                    },
+                    ev.image_base,
+                    ev.image_size,
+                    xtrace_common::image_signature_level(ev.properties),
+                    xtrace_common::image_signature_type(ev.properties),
+                )?;
+            }
+        }
+        if events.len() < buf.capacity() {
+            out.flush()?;
+            return Ok(false);
+        }
+    }
+    out.flush()?;
+    Ok(true)
 }
 
 #[derive(Default)]

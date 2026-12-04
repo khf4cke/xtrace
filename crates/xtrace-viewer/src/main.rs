@@ -101,6 +101,8 @@ enum Tab {
     Targets,
     Files,
     Registry,
+    /// 読み込んだ DLL など
+    Modules,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -227,12 +229,18 @@ impl App {
             return;
         }
         let proc_ = &snap.procs[i];
-        let (file_ids, reg_ids) = (proc_.file_ids.clone(), proc_.reg_ids.clone());
+        let (file_ids, reg_ids, image_ids) = (
+            proc_.file_ids.clone(),
+            proc_.reg_ids.clone(),
+            proc_.image_ids.clone(),
+        );
         let (dir, from) = (snap.dir.clone(), snap.from);
         let (tx, rx) = channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(data::load_detail(&dir, from, &file_ids, &reg_ids));
+            let _ = tx.send(data::load_detail(
+                &dir, from, &file_ids, &reg_ids, &image_ids,
+            ));
             ctx.request_repaint();
         });
         self.detail_rx = Some((i, rx));
@@ -726,10 +734,17 @@ impl App {
                     detail.as_ref().map_or(0, |d| d.regs.len())
                 ),
             );
+            ui.selectable_value(
+                &mut self.tab,
+                Tab::Modules,
+                format!("DLL ({})", detail.as_ref().map_or(0, |d| d.modules.len())),
+            );
             if matches!(self.tab, Tab::Files | Tab::Registry) {
                 ui.separator();
                 ui.selectable_value(&mut self.list_mode, ListMode::Grouped, "対象ごと");
                 ui.selectable_value(&mut self.list_mode, ListMode::Timeline, "時系列");
+            }
+            if matches!(self.tab, Tab::Files | Tab::Registry | Tab::Modules) {
                 ui.separator();
                 ui.add(
                     egui::TextEdit::singleline(&mut self.filter)
@@ -793,6 +808,17 @@ impl App {
                         self.list_mode = ListMode::Timeline;
                         self.filter = name;
                     }
+                }
+            }
+            Tab::Modules => {
+                if let Some(d) = &detail {
+                    let q = self.filter.to_lowercase();
+                    let rows: Vec<&data::Module> = d
+                        .modules
+                        .iter()
+                        .filter(|m| q.is_empty() || m.path.to_lowercase().contains(&q))
+                        .collect();
+                    modules_table(ui, &rows);
                 }
             }
             Tab::Files | Tab::Registry => {
@@ -961,6 +987,58 @@ fn ops_table(ui: &mut Ui, what: &str, rows: &[&Op]) {
                 });
                 row.col(|ui| {
                     ui.label(&o.detail).on_hover_text(&o.detail);
+                });
+            });
+        });
+}
+
+/// 読み込んだイメージの一覧 (最初の読み込みの順)
+fn modules_table(ui: &mut Ui, rows: &[&data::Module]) {
+    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+    if rows.is_empty() {
+        ui.label(RichText::new("表示期間内に読み込んだ DLL の記録はありません").weak());
+        return;
+    }
+    let warn = ui.visuals().warn_fg_color;
+    TableBuilder::new(ui)
+        .striped(true)
+        .resizable(true)
+        .column(Column::exact(180.0))
+        .column(Column::initial(560.0).clip(true))
+        .column(Column::auto().at_least(90.0))
+        .column(Column::auto().at_least(40.0))
+        .column(Column::remainder().clip(true))
+        .header(20.0, |mut h| {
+            for t in ["最初の読み込み", "イメージ", "署名", "回数", "SHA-256"] {
+                h.col(|ui| {
+                    ui.strong(t);
+                });
+            }
+        })
+        .body(|body| {
+            body.rows(18.0, rows.len(), |mut row| {
+                let m = rows[row.index()];
+                row.col(|ui| {
+                    ui.label(&m.first);
+                });
+                row.col(|ui| {
+                    let mut t = m.path.clone();
+                    if m.kernel {
+                        t = format!("(カーネル) {t}");
+                    }
+                    ui.label(RichText::new(&t).monospace()).on_hover_text(&t);
+                });
+                row.col(|ui| {
+                    let t = RichText::new(m.signature);
+                    ui.label(if m.unsigned { t.color(warn) } else { t });
+                });
+                row.col(|ui| {
+                    ui.label(m.count.to_string());
+                });
+                row.col(|ui| {
+                    let sha = m.sha256.as_deref().unwrap_or("-");
+                    ui.label(RichText::new(sha).monospace().weak())
+                        .on_hover_text(sha);
                 });
             });
         });

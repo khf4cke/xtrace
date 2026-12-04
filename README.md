@@ -10,7 +10,7 @@ Windows のプロセス起動/終了をカーネルドライバで捕捉し、SQ
 | `crates/xtrace-common` | ドライバとサービスで共有する `#[repr(C)]` 構造体・IOCTL 定義 (`no_std`) |
 | `crates/xtrace-driver` | WDM カーネルドライバ (windows-drivers-rs) |
 | `crates/xtrace-svc` | ユーザーモード側 (受信 → SQLite) |
-| `crates/xtrace-viewer` | DB のビューア (egui)。プロセスの親子ツリーと、各プロセスが操作したファイル・レジストリ |
+| `crates/xtrace-viewer` | DB のビューア (egui)。プロセスの親子ツリーと、各プロセスが操作したファイル・レジストリ・読み込んだ DLL |
 | `scripts/` | ビルド・署名、配布パッケージ作成、テスト VM の初期設定 |
 | `packaging/` | インストーラー定義 (`xtrace.iss`) と、配布物に入れる PowerShell スクリプト |
 
@@ -46,6 +46,9 @@ Windows のプロセス起動/終了をカーネルドライバで捕捉し、SQ
 - [x] G1: ビューア `xtrace-viewer.exe` (プロセスの親子ツリー、関係図、プロセスごとのファイル・レジストリ一覧)
 - [x] G2: 実行中のプロセスの一覧、親子関係だけの全体図、時間軸の図。名前を xtrace viewer に
   - 保留: 実機の画面での見た目の確認 (全体図・時間軸の色や大きさ、操作感) はまだ
+- [x] I1: イメージ (exe / DLL / ドライバ) の読み込みを `PsSetLoadImageNotifyRoutineEx` で捕捉し、`images.db` に保存
+  (プロトコル v6、プロセスへの紐付け、SHA-256、署名レベル、保持期間 7 日)、`--show-images`、ビューアの「DLL」タブ
+  - 保留: OS 起動直後の取りこぼしの確認 (再起動が要る)
 
 ## 配布パッケージを作る (ホスト)
 
@@ -111,16 +114,19 @@ $exe = 'C:\Program Files\xtrace\xtrace-svc.exe'
 & $exe --show 20                  # DB の直近 20 プロセスを表示
 & $exe --show-files 50            # fileops.db の直近 50 件のファイル操作を表示
 & $exe --show-reg 50              # registry.db の直近 50 件のレジストリ操作を表示
-& $exe --verify                   # 3 つの DB のハッシュチェーンを検証 (改ざんがあれば BROKEN と終了コード 1)
+& $exe --show-images 50          # images.db の直近 50 件のイメージ (exe / DLL / ドライバ) の読み込みを表示
+& $exe --verify                   # 4 つの DB のハッシュチェーンを検証 (改ざんがあれば BROKEN と終了コード 1)
 & $exe --quiet --duration 10      # コンソールで 10 秒記録 (サービスを止めてから。Ctrl+C でも終了)
 & $exe --file-events work --duration 10   # パスに "work" を含むファイル操作も画面に出す
 & $exe --reg-events XtraceTest --duration 10   # キー/値の名前に "XtraceTest" を含むレジストリ操作も画面に出す
+& $exe --image-events amsi --duration 10   # パスに "amsi" を含むイメージの読み込みも画面に出す
 ```
 
 既定の DB は `C:\ProgramData\xtrace\proclog.db` (プロセス)、`C:\ProgramData\xtrace\fileops.db` (ファイル操作)、
-`C:\ProgramData\xtrace\registry.db` (レジストリ操作)。
+`C:\ProgramData\xtrace\registry.db` (レジストリ操作)、`C:\ProgramData\xtrace\images.db` (イメージの読み込み)。
 `--db` / `--file-db PATH` / `--no-file-db` / `--file-retention-days N` (既定 7、0 で消さない) /
-`--reg-db PATH` / `--no-reg-db` / `--reg-retention-days N` (既定 7) で変更できる。
+`--reg-db PATH` / `--no-reg-db` / `--reg-retention-days N` (既定 7) /
+`--image-db PATH` / `--no-image-db` / `--image-retention-days N` (既定 7) で変更できる。
 `install` に付けるとサービスの起動引数に入る。
 
 ### ビューア (xtrace-viewer)
@@ -143,14 +149,18 @@ DB は読み取り専用で開くので、サービスが動いたままでよ�
   各 15 個まで線でつないだ図 (線の太さ = 回数)。対象をクリックすると、その対象の操作を時系列で出す
 - 「プロセスの詳細」の「ファイル」「レジストリ」: 対象ごと (操作回数の多い順、使った操作の種類、最初・最後の時刻) と
   時系列 (1 件ずつ、値・前の値などの詳細付き、先頭 20000 件まで) を切り替える。パス・キーで絞り込める。失敗した操作は赤
+- 「プロセスの詳細」の「DLL」: 読み込んだイメージ (exe 本体・DLL。System はドライバ) を最初の読み込みの順に。
+  署名レベル (OS が読み込み時に確かめた結果。「未確認」は OS が確かめていないもので、署名が無いという意味ではない。
+  「署名なし」は橙)、回数、SHA-256。パスで絞り込める
 - 右上「親子関係の全体図」: 表示中のすべてのプロセス (左が「実行中」なら実行中のものだけ) を親子関係だけで描く。
   Ctrl+ホイールで拡大・縮小、ドラッグで移動。子を持たない同名のプロセスが同じ親の下に 3 つ以上あれば
   「名前 ×個数」の 1 つの箱にまとめる。緑の点は実行中。箱をクリックするとそのプロセスを選ぶ
 - 右上「時間軸」: 左の一覧に出ているプロセスを、起動から終了までの横棒で並べる (緑 = 実行中、
   薄い灰色 = 終了の記録が無いが実行中でもないもの)。上は全プロセスのファイル・レジストリ操作の数
   (高さは平方根)。Ctrl+ホイールで拡大・縮小、ドラッグで移動、ダブルクリックで元に戻す
-- 3 つの DB は (pid, 開始時刻) でつなぐ。サービスより前から動いていたプロセスは fileops.db / registry.db の
-  記録から作るので親は分からない (ツリーの根に並ぶ)
+- 4 つの DB は (pid, 開始時刻) でつなぐ。サービスより前から動いていたプロセスは fileops.db / registry.db / images.db の
+  記録から作るので親は分からない (ツリーの根に並ぶ)。OS に照会した開始時刻は起動通知の時刻と数ミリ秒ずれるので、
+  同じ pid で 1 秒以内なら proclog.db のプロセスと同じものとみなす
 - 時刻はローカル時刻
 - 開発中はデバッグビルド (`cargo run -p xtrace-viewer -- <コピーした DB のフォルダ>`) を使う。
   リリースビルドは管理者マニフェスト付きなので、`cargo test --release` のテスト exe も昇格を求めて動かない。
@@ -262,12 +272,29 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 - 保持期間 (既定 7 日)、バッチ書き込み、チェックポイントスレッド、領域の返却は fileops.db と同じ。
   加えて、キューに溜めるデータは合計 64MB まで (大きい値が続いた時のメモリ上限)
 
+### images.db スキーマ
+
+`C:\ProgramData\xtrace\images.db` (スキーマ v1)。fileops.db と同じく別ファイル・別スレッドで書く。
+
+| テーブル/ビュー | 内容 |
+|---|---|
+| `image_loads` | 1 読み込み 1 行。`process_id`、`image_id`、`base` (読み込んだアドレス)、`size`、`properties` (IMAGE_INFO.Properties: bit8 カーネル / bit11 別アーキテクチャ / bit12-15 署名レベル / bit16-18 署名の種類 / bit19 一部だけのマップ)、`flags` (bit0 パスの切り詰め / bit1 名前なし)、`chain_hash` |
+| `images` | イメージのパス (OS が渡した名前のまま。`\Device\HarddiskVolume2\...` や `\SystemRoot\...`) と SHA-256 (読めなければ空文字)。同じパスでも中身が変われば別の行 |
+| `processes` / `volumes` / `sessions` / `drop_stats` | fileops.db と同じ |
+| `image_ops` (ビュー) | `time_utc`、`process`、`path`、`dos_path`、`sha256`、`kernel`、`signature` (unchecked / unsigned / authenticode / microsoft / windows など)、`signature_type` |
+
+- カーネルのイメージ (ドライバ) は pid 0 で届くので System (pid 4) に紐付ける
+- SHA-256 はサイズと更新時刻が同じならキャッシュを使う (proclog.db の実行ファイルのハッシュと同じ仕組み)
+- 例 (署名なしの DLL を読み込んだプロセス):
+  `SELECT time_utc, process, coalesce(dos_path, path) FROM image_ops WHERE signature = 'unsigned';`
+- 署名レベルは OS が読み込み時に確かめた結果で、HVCI などが無い環境ではユーザーモードの DLL の多くが unchecked (0) になる
+
 ### 改ざん検出 (ハッシュチェーン)
 
-- `process_events` / `file_events` / `reg_events` の各行に `chain_hash = SHA-256(前の行の chain_hash || 行の内容)` を持たせる。
+- `process_events` / `file_events` / `reg_events` / `image_loads` の各行に `chain_hash = SHA-256(前の行の chain_hash || 行の内容)` を持たせる。
   行の内容は id ではなく解決済みの値 (パス文字列、プロセスの pid・開始時刻・イメージパスなど) なので、
   `paths` / `keys` / `processes` 側を書き換えても検出できる
-- `xtrace-svc --verify` で 3 つの DB を検証する。値の書き換え・途中の行の削除・参照先の書き換えは `BROKEN` (終了コード 1)
+- `xtrace-svc --verify` で 4 つの DB を検証する。値の書き換え・途中の行の削除・参照先の書き換えは `BROKEN` (終了コード 1)
 - 保持期間で消すときは id の小さい順に消し、最後に消した行のハッシュを `chain_state` に残してそこから検証する
 - 末尾の行をまとめて消されるとチェーンだけでは分からないので、各チェーンの先頭 (最新の id とハッシュ) を
   1 時間ごとと停止時にログ (`chain head id=... hash=...`) に出す。`--verify` の `head` と照合する
@@ -289,6 +316,9 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 - 書き込み: ハンドルごとに post-write で成功分の回数・バイト数を数え、cleanup で 1 件にまとめる (ページング I/O は除外)
 - 削除/名前変更: SetInformation (Disposition / Rename、Ex 含む) の成功時。名前変更は変更後パスも記録
 - 接続中のサービス自身の操作は除外 (自分の DB 書き込みでループしないため)。パスはデバイス形式 (`\Device\HarddiskVolume2\...`)
+- イメージの読み込みは `PsSetLoadImageNotifyRoutineEx` (`PS_IMAGE_NOTIFY_CONFLICTING_ARCHITECTURE`、使えなければ従来の
+  `PsSetLoadImageNotifyRoutine`)。別リング 16384 件 (1 件 1080 バイト, ページプール ~17MB)。通知はマップしたスレッドで呼ばれ、
+  OS が内部のロックを握っているので、リングに積むだけにする (名前の照会やユーザー空間のメモリは触らない)
 - レジストリは `CmRegisterCallbackEx` (Altitude 385217)。キーパスは NT 形式 (`\REGISTRY\MACHINE\...`, `\REGISTRY\USER\<SID>\...`) のまま
 - キー作成は post-CreateKeyEx で Disposition が REG_CREATED_NEW_KEY のものだけ (既存キーのオープンは除外)。
   値の書き込み・値削除・キー削除は pre でレコードを組み立てて CallContext に置き、post で成功したものだけ積む
@@ -416,6 +446,14 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
   - 値 1000 個 + 70KB の値 1 個: 1001 個すべてが delete_value (with key) で記録された
   - 値 1100 個: 上限の 1024 個で止まり、delete_key 行に `flags & 256` が付いた
   - どちらも BSOD なし。直後の `--verify` は 3 つとも OK
+
+### テスト結果 (I1: イメージの読み込み, Win10 22H2 VM)
+
+- インストーラーで上書きすると、再起動なしでドライバがプロトコル v6 に入れ替わり、images.db が作られた
+- `powershell -Command exit` を 40 個と `cmd /c ver` を 40 回: 12 秒で 4,931 件 (イメージ 111 種類、プロセス 148)、
+  ドライバ・アプリとも取りこぼし 0。SHA-256 が取れなかったイメージ 0
+- 署名レベルは windows (12) と unchecked (0) がほぼ半々。`--verify` は 4 つの DB とも OK
+- ビューアでコピーした DB を開き、powershell.exe の「DLL」タブに 93 個 (powershell.exe → ntdll.dll → kernel32.dll …) が出た
 
 ### トラブルシュート
 

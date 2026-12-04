@@ -1,0 +1,748 @@
+//! イメージ (exe / DLL / ドライバ) の読み込みの保存先 (images.db)。別ファイル・別スレッド。
+//! 各行は `processes` (pid + 開始時刻) に紐付け、イメージはパスと SHA-256 の組で 1 回だけ保存する。
+
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, channel, sync_channel},
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
+
+use rusqlite::{Connection, params, types::Value};
+use xtrace_common::{EventKind, IMAGE_PROP_SYSTEM_MODE, ImageEvent, ProcessEvent};
+
+use crate::{
+    device::{filetime_now, format_filetime},
+    enrich::HashCache,
+    filedb::{
+        Checkpointer, FILETIME_DAY, ProcTable, checkpoint_loop, open_configured, record_volumes,
+    },
+};
+
+const BATCH_MAX: usize = 1000;
+const BATCH_INTERVAL: Duration = Duration::from_secs(1);
+const QUEUE_MAX: usize = 50_000;
+const RETENTION_CHECK: Duration = Duration::from_secs(3600);
+const DELETE_CHUNK: i64 = 20_000;
+/// カーネルのイメージ (ドライバ) を紐付けるプロセス
+const SYSTEM_PID: u32 = 4;
+
+/// 1: 初版
+pub const SCHEMA_VERSION: i64 = 1;
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS sessions (
+    id                INTEGER PRIMARY KEY,
+    started_at        INTEGER NOT NULL,   -- FILETIME (UTC, 100ns)
+    started_at_utc    TEXT    NOT NULL,
+    ended_at          INTEGER,
+    ended_at_utc      TEXT,
+    host              TEXT,
+    app_version       TEXT,
+    protocol_version  INTEGER NOT NULL,
+    events_received   INTEGER NOT NULL DEFAULT 0,
+    dropped_total     INTEGER NOT NULL DEFAULT 0, -- ドライバ側で捨てた累計
+    app_dropped       INTEGER NOT NULL DEFAULT 0  -- 書き込みが追いつかずアプリ側で捨てた数
+);
+
+-- 読み込んだプロセス。pid + start_time で一意 (fileops.db の processes と同じ作り)
+CREATE TABLE IF NOT EXISTS processes (
+    id          INTEGER PRIMARY KEY,
+    pid         INTEGER NOT NULL,
+    start_time  INTEGER NOT NULL,   -- source=1: proclog.db の create.timestamp と同じ値
+    start_utc   TEXT    NOT NULL,
+    image_path  TEXT,               -- NT パス
+    source      INTEGER NOT NULL,   -- 1 = ドライバの起動通知, 2 = 起動済みプロセスを照会, 0 = 不明
+    last_seen   INTEGER NOT NULL,   -- 最後の読み込みの時刻 (保持期間の判定用)
+    UNIQUE (pid, start_time)
+);
+
+-- イメージ。同じパスでも中身 (SHA-256) が変われば別の行
+CREATE TABLE IF NOT EXISTS images (
+    id      INTEGER PRIMARY KEY,
+    path    TEXT NOT NULL,          -- OS が渡した名前 (\Device\HarddiskVolume3\... / \SystemRoot\...)
+    sha256  TEXT NOT NULL,          -- 読めなかった時は ''
+    UNIQUE (path, sha256)
+);
+
+-- ボリュームのデバイス名とドライブ文字の対応 (fileops.db と同じ)
+CREATE TABLE IF NOT EXISTS volumes (
+    device      TEXT PRIMARY KEY,
+    dos         TEXT NOT NULL,
+    updated_at  INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS image_loads (
+    id          INTEGER PRIMARY KEY,
+    session_id  INTEGER NOT NULL REFERENCES sessions(id),
+    timestamp   INTEGER NOT NULL,   -- FILETIME (UTC, 100ns)
+    process_id  INTEGER NOT NULL REFERENCES processes(id),
+    image_id    INTEGER NOT NULL REFERENCES images(id),
+    base        INTEGER NOT NULL,   -- 読み込んだアドレス
+    size        INTEGER NOT NULL,
+    properties  INTEGER NOT NULL,   -- IMAGE_INFO.Properties (bit8 カーネル / bit11 別アーキテクチャ /
+                                    -- bit12-15 署名レベル / bit16-18 署名の種類 / bit19 一部だけ)
+    flags       INTEGER NOT NULL,   -- bit0 パスの切り詰め / bit1 名前なし
+    chain_hash  BLOB                -- 改ざん検出用 (chain.rs)
+);
+CREATE INDEX IF NOT EXISTS idx_il_time ON image_loads(timestamp);
+CREATE INDEX IF NOT EXISTS idx_il_proc ON image_loads(process_id);
+CREATE INDEX IF NOT EXISTS idx_il_image ON image_loads(image_id);
+
+CREATE TABLE IF NOT EXISTS drop_stats (
+    id             INTEGER PRIMARY KEY,
+    session_id     INTEGER NOT NULL REFERENCES sessions(id),
+    observed_at    INTEGER NOT NULL,
+    dropped_total  INTEGER NOT NULL
+);
+"#;
+
+const VIEWS: &str = r#"
+DROP VIEW IF EXISTS image_ops;
+CREATE VIEW image_ops AS
+SELECT
+    l.id, l.timestamp,
+    strftime('%Y-%m-%d %H:%M:%f', (l.timestamp - 116444736000000000) / 10000000.0, 'unixepoch')
+        || 'Z' AS time_utc,
+    p.pid, p.image_path AS process, p.start_utc AS process_start, l.process_id,
+    i.path,
+    (SELECT v.dos || substr(i.path, length(v.device) + 1) FROM volumes v
+      WHERE substr(i.path, 1, length(v.device) + 1) = v.device || '\'
+      ORDER BY length(v.device) DESC LIMIT 1) AS dos_path,
+    nullif(i.sha256, '') AS sha256,
+    printf('0x%X', l.base) AS base, l.size,
+    (l.properties & 256) != 0 AS kernel,
+    (l.properties >> 12) & 15 AS signature_level,
+    CASE (l.properties >> 12) & 15
+        WHEN 0 THEN 'unchecked' WHEN 1 THEN 'unsigned' WHEN 2 THEN 'enterprise'
+        WHEN 3 THEN 'custom1' WHEN 4 THEN 'authenticode' WHEN 5 THEN 'custom2'
+        WHEN 6 THEN 'store' WHEN 7 THEN 'antimalware' WHEN 8 THEN 'microsoft'
+        WHEN 9 THEN 'custom4' WHEN 10 THEN 'custom5' WHEN 11 THEN 'dynamic_codegen'
+        WHEN 12 THEN 'windows' WHEN 13 THEN 'custom7' WHEN 14 THEN 'windows_tcb'
+        ELSE 'custom6' END AS signature,
+    (l.properties >> 16) & 7 AS signature_type,
+    l.image_id
+FROM image_loads l
+JOIN processes p ON p.id = l.process_id
+JOIN images i ON i.id = l.image_id;
+"#;
+
+/// DB に書く 1 件
+struct ImageRecord {
+    pid: u32,
+    timestamp: i64,
+    base: u64,
+    size: u64,
+    properties: u32,
+    flags: u32,
+    path: String,
+}
+
+impl From<&ImageEvent> for ImageRecord {
+    fn from(ev: &ImageEvent) -> Self {
+        // ドライバは pid 0 で届くので System に紐付ける
+        let pid = if ev.properties & IMAGE_PROP_SYSTEM_MODE != 0 && ev.pid == 0 {
+            SYSTEM_PID
+        } else {
+            ev.pid
+        };
+        Self {
+            pid,
+            timestamp: ev.timestamp,
+            base: ev.image_base,
+            size: ev.image_size,
+            properties: ev.properties,
+            flags: ev.flags,
+            path: String::from_utf16_lossy(ev.path()),
+        }
+    }
+}
+
+enum Msg {
+    Image(ImageRecord),
+    ProcessStart { pid: u32, time: i64, image: String },
+    ProcessExit { pid: u32, time: i64 },
+    Dropped(u64),
+}
+
+#[derive(Debug, Default)]
+pub struct ImageDbStats {
+    pub session_id: i64,
+    pub inserted: u64,
+    pub batches: u64,
+    pub app_dropped: u64,
+    pub retention_deleted: u64,
+    pub flush_ms: u64,
+    pub max_flush_ms: u64,
+    pub hashes_computed: u64,
+    pub hash_failed: u64,
+    pub checkpoint_ms: u64,
+    pub max_checkpoint_ms: u64,
+}
+
+pub struct ImageDbWriter {
+    tx: Option<SyncSender<Msg>>,
+    thread: Option<JoinHandle<rusqlite::Result<ImageDbStats>>>,
+    checkpointer: Option<Checkpointer>,
+    app_dropped: u64,
+}
+
+impl ImageDbWriter {
+    pub fn start(path: &Path, retention_days: u32) -> rusqlite::Result<Self> {
+        let conn = open(path)?;
+        let now = filetime_now();
+        conn.execute(
+            "INSERT INTO sessions (started_at, started_at_utc, host, app_version, protocol_version)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                now,
+                format_filetime(now),
+                std::env::var("COMPUTERNAME").ok(),
+                env!("CARGO_PKG_VERSION"),
+                xtrace_common::PROTOCOL_VERSION,
+            ],
+        )?;
+        let session_id = conn.last_insert_rowid();
+        let (tx, rx) = sync_channel(QUEUE_MAX);
+        let thread = std::thread::Builder::new()
+            .name("imagedb-writer".into())
+            .spawn(move || writer_loop(conn, session_id, retention_days, rx))
+            .expect("spawn imagedb-writer");
+        let (stop_tx, stop_rx) = channel();
+        let ckpt_conn = Connection::open(path)?;
+        ckpt_conn.busy_timeout(Duration::from_secs(5))?;
+        let ckpt = std::thread::Builder::new()
+            .name("imagedb-checkpoint".into())
+            .spawn(move || checkpoint_loop(ckpt_conn, stop_rx, "images"))
+            .expect("spawn imagedb-checkpoint");
+        Ok(Self {
+            tx: Some(tx),
+            thread: Some(thread),
+            checkpointer: Some((stop_tx, ckpt)),
+            app_dropped: 0,
+        })
+    }
+
+    fn send(&mut self, msg: Msg) {
+        if let Some(tx) = &self.tx
+            && let Err(TrySendError::Full(_)) = tx.try_send(msg)
+        {
+            self.app_dropped += 1;
+        }
+    }
+
+    pub fn push_image(&mut self, ev: &ImageEvent) {
+        self.send(Msg::Image(ImageRecord::from(ev)));
+    }
+
+    /// プロセスの起動/終了も流して、読み込みを正しいプロセスに紐付ける
+    pub fn push_process(&mut self, ev: &ProcessEvent) {
+        let msg = if ev.kind == EventKind::Create as u32 {
+            Msg::ProcessStart {
+                pid: ev.pid,
+                time: ev.timestamp,
+                image: String::from_utf16_lossy(ev.image_path()),
+            }
+        } else {
+            Msg::ProcessExit {
+                pid: ev.pid,
+                time: ev.timestamp,
+            }
+        };
+        self.send(msg);
+    }
+
+    pub fn dropped(&mut self, total: u64) {
+        self.send(Msg::Dropped(total));
+    }
+
+    pub fn finish(mut self) -> rusqlite::Result<ImageDbStats> {
+        let app_dropped = self.app_dropped;
+        self.tx.take();
+        let mut stats = self
+            .thread
+            .take()
+            .expect("thread")
+            .join()
+            .expect("imagedb-writer panicked")?;
+        stats.app_dropped = app_dropped;
+        if let Some((stop, t)) = self.checkpointer.take() {
+            drop(stop);
+            (stats.checkpoint_ms, stats.max_checkpoint_ms) = t.join().unwrap_or_default();
+        }
+        Ok(stats)
+    }
+}
+
+impl Drop for ImageDbWriter {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        if let Some((stop, t)) = self.checkpointer.take() {
+            drop(stop);
+            let _ = t.join();
+        }
+    }
+}
+
+pub fn open(path: &Path) -> rusqlite::Result<Connection> {
+    let conn = open_configured(path)?;
+    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version > SCHEMA_VERSION {
+        return Err(rusqlite::Error::InvalidParameterName(format!(
+            "images schema v{version} is newer than this app (v{SCHEMA_VERSION})"
+        )));
+    }
+    conn.execute_batch(&format!(
+        "BEGIN; {SCHEMA} {VIEWS} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+    ))?;
+    crate::chain::load(&conn, "image_loads")?;
+    Ok(conn)
+}
+
+/// (パス, SHA-256) → images.id
+#[derive(Default)]
+struct ImageStore {
+    cache: HashMap<(String, String), i64>,
+}
+
+const IMAGE_CACHE_MAX: usize = 50_000;
+
+impl ImageStore {
+    fn id(
+        &mut self,
+        stmt: &mut rusqlite::CachedStatement<'_>,
+        path: &str,
+        sha256: &str,
+    ) -> rusqlite::Result<i64> {
+        let key = (path.to_owned(), sha256.to_owned());
+        if let Some(&id) = self.cache.get(&key) {
+            return Ok(id);
+        }
+        let id: i64 = stmt.query_row([path, sha256], |r| r.get(0))?;
+        if self.cache.len() >= IMAGE_CACHE_MAX {
+            self.cache.clear();
+        }
+        self.cache.insert(key, id);
+        Ok(id)
+    }
+}
+
+fn writer_loop(
+    mut conn: Connection,
+    session_id: i64,
+    retention_days: u32,
+    rx: Receiver<Msg>,
+) -> rusqlite::Result<ImageDbStats> {
+    let mut stats = ImageDbStats {
+        session_id,
+        ..Default::default()
+    };
+    let mut chain_prev = crate::chain::load(&conn, "image_loads")?;
+    let mut procs = ProcTable::default();
+    let mut images = ImageStore::default();
+    let mut hashes = HashCache::default();
+    let mut batch: Vec<Msg> = Vec::with_capacity(BATCH_MAX);
+    let mut deadline: Option<Instant> = None;
+    let mut last_dropped = 0u64;
+    let mut next_retention = Instant::now();
+
+    loop {
+        if Instant::now() >= next_retention {
+            if let Err(e) = record_volumes(&conn) {
+                crate::log!("images: recording volumes failed: {e}");
+            }
+            match apply_retention(&conn, retention_days) {
+                Ok(n) => {
+                    stats.retention_deleted += n;
+                    if n > 0 {
+                        images.cache.clear();
+                    }
+                }
+                Err(e) => crate::log!("images: retention failed: {e}"),
+            }
+            procs.forget_rows();
+            crate::chain::log_head(&conn, "image_loads", "images", &chain_prev);
+            next_retention = Instant::now() + RETENTION_CHECK;
+        }
+
+        let msg = match deadline {
+            Some(d) => rx.recv_timeout(d.saturating_duration_since(Instant::now())),
+            None => rx.recv_timeout(RETENTION_CHECK),
+        };
+        let closed = match msg {
+            Ok(m) => {
+                if let Msg::Dropped(t) = m {
+                    last_dropped = t;
+                }
+                batch.push(m);
+                deadline.get_or_insert_with(|| Instant::now() + BATCH_INTERVAL);
+                false
+            }
+            Err(RecvTimeoutError::Timeout) => false,
+            Err(RecvTimeoutError::Disconnected) => true,
+        };
+
+        let due = deadline.is_some_and(|d| Instant::now() >= d);
+        if !batch.is_empty() && (batch.len() >= BATCH_MAX || due || closed) {
+            let t = Instant::now();
+            let r = flush(
+                &mut conn,
+                session_id,
+                &mut procs,
+                &mut images,
+                &mut hashes,
+                &batch,
+                &mut chain_prev,
+            );
+            let ms = t.elapsed().as_millis() as u64;
+            stats.flush_ms += ms;
+            stats.max_flush_ms = stats.max_flush_ms.max(ms);
+            match r {
+                Ok(n) => {
+                    stats.inserted += n;
+                    stats.batches += 1;
+                }
+                Err(e) => {
+                    crate::log!("images: batch of {} failed: {e}", batch.len());
+                    procs.forget_rows();
+                    images.cache.clear();
+                }
+            }
+            batch.clear();
+            deadline = None;
+            procs.prune(filetime_now());
+        }
+        if closed {
+            break;
+        }
+    }
+
+    crate::chain::log_head(&conn, "image_loads", "images", &chain_prev);
+    let now = filetime_now();
+    conn.execute(
+        "UPDATE sessions SET ended_at = ?1, ended_at_utc = ?2, events_received = ?3,
+                dropped_total = ?4 WHERE id = ?5",
+        params![
+            now,
+            format_filetime(now),
+            stats.inserted as i64,
+            last_dropped as i64,
+            session_id
+        ],
+    )?;
+    stats.hashes_computed = hashes.computed;
+    stats.hash_failed = hashes.failed;
+    Ok(stats)
+}
+
+fn flush(
+    conn: &mut Connection,
+    session_id: i64,
+    procs: &mut ProcTable,
+    images: &mut ImageStore,
+    hashes: &mut HashCache,
+    batch: &[Msg],
+    chain: &mut crate::chain::Hash,
+) -> rusqlite::Result<u64> {
+    // ハッシュ計算はトランザクションの外で済ませておく
+    let sums: Vec<String> = batch
+        .iter()
+        .map(|m| match m {
+            Msg::Image(r) => hashes.sha256(&r.path).unwrap_or_default(),
+            _ => String::new(),
+        })
+        .collect();
+
+    let tx = conn.transaction()?;
+    let mut inserted = 0;
+    let mut prev = *chain;
+    {
+        let mut insert = tx.prepare_cached(
+            "INSERT INTO image_loads
+               (timestamp, base, size, properties, flags,
+                session_id, process_id, image_id, chain_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )?;
+        let mut image_stmt = tx.prepare_cached(
+            "INSERT INTO images (path, sha256) VALUES (?1, ?2)
+             ON CONFLICT (path, sha256) DO UPDATE SET path = excluded.path RETURNING id",
+        )?;
+        let mut upsert_proc = tx.prepare_cached(
+            "INSERT INTO processes (pid, start_time, start_utc, image_path, source, last_seen)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (pid, start_time) DO UPDATE SET last_seen = max(last_seen, excluded.last_seen)
+             RETURNING id, image_path",
+        )?;
+        let mut touch_proc =
+            tx.prepare_cached("UPDATE processes SET last_seen = max(last_seen, ?1) WHERE id = ?2")?;
+        let mut drop_stmt = tx.prepare_cached(
+            "INSERT INTO drop_stats (session_id, observed_at, dropped_total) VALUES (?1, ?2, ?3)",
+        )?;
+        let mut touched: HashMap<i64, i64> = HashMap::new();
+
+        for (msg, sha256) in batch.iter().zip(&sums) {
+            match msg {
+                Msg::ProcessStart { pid, time, image } => procs.start(*pid, *time, image.clone()),
+                Msg::ProcessExit { pid, time } => procs.exit(*pid, *time),
+                Msg::Dropped(total) => {
+                    drop_stmt.execute(params![session_id, filetime_now(), *total as i64])?;
+                }
+                Msg::Image(r) => {
+                    let p = procs.lookup(r.pid, r.timestamp);
+                    let row = match p.row {
+                        Some(id) => {
+                            let seen = touched.entry(id).or_insert(i64::MIN);
+                            *seen = (*seen).max(r.timestamp);
+                            id
+                        }
+                        None => {
+                            let (id, image): (i64, Option<String>) = upsert_proc.query_row(
+                                params![
+                                    r.pid,
+                                    p.start,
+                                    format_filetime(p.start),
+                                    p.image,
+                                    p.source,
+                                    r.timestamp
+                                ],
+                                |row| Ok((row.get(0)?, row.get(1)?)),
+                            )?;
+                            p.row = Some(id);
+                            p.image = image;
+                            id
+                        }
+                    };
+                    let process = (r.pid, p.start, p.image.clone());
+                    let image_id = images.id(&mut image_stmt, &r.path, sha256)?;
+                    let mut values = canonical(r, &process, sha256);
+                    let hash = crate::chain::link(&prev, &values);
+                    values.truncate(CANONICAL_OWN);
+                    values.extend([
+                        Value::Integer(session_id),
+                        Value::Integer(row),
+                        Value::Integer(image_id),
+                        Value::Blob(hash.to_vec()),
+                    ]);
+                    insert.execute(rusqlite::params_from_iter(values))?;
+                    prev = hash;
+                    inserted += 1;
+                }
+            }
+        }
+        for (id, seen) in touched {
+            touch_proc.execute(params![seen, id])?;
+        }
+    }
+    tx.commit()?;
+    *chain = prev;
+    Ok(inserted)
+}
+
+/// canonical のうち image_loads 自身の列の数 (残りは参照先を解決した値)
+const CANONICAL_OWN: usize = 5;
+
+/// ハッシュチェーンに入れる値の並び。`VERIFY_SELECT` の 3 列目以降と同じ順・同じ型にすること。
+fn canonical(r: &ImageRecord, process: &(u32, i64, Option<String>), sha256: &str) -> Vec<Value> {
+    vec![
+        Value::Integer(r.timestamp),
+        Value::Integer(r.base as i64),
+        Value::Integer(r.size as i64),
+        Value::Integer(r.properties as i64),
+        Value::Integer(r.flags as i64),
+        Value::Integer(process.0 as i64),
+        Value::Integer(process.1),
+        process.2.clone().map_or(Value::Null, Value::Text),
+        Value::Text(r.path.clone()),
+        Value::Text(sha256.to_owned()),
+    ]
+}
+
+/// 検証用: `SELECT id, chain_hash, <canonical と同じ列>` (chain::verify に渡す)
+pub const VERIFY_SELECT: &str = "SELECT l.id, l.chain_hash,
+    l.timestamp, l.base, l.size, l.properties, l.flags,
+    p.pid, p.start_time, p.image_path, i.path, i.sha256
+    FROM image_loads l
+    JOIN processes p ON p.id = l.process_id
+    JOIN images i ON i.id = l.image_id
+    WHERE l.id > ?1 ORDER BY l.id";
+
+/// 保持期間を過ぎた行を少しずつ消す。消した image_loads の行数を返す。
+fn apply_retention(conn: &Connection, days: u32) -> rusqlite::Result<u64> {
+    if days == 0 {
+        return Ok(0);
+    }
+    let cutoff = filetime_now() - days as i64 * FILETIME_DAY;
+    let total = crate::chain::delete_expired_prefix(conn, "image_loads", cutoff, DELETE_CHUNK)?;
+    conn.execute(
+        "DELETE FROM processes WHERE last_seen < ?1
+           AND NOT EXISTS (SELECT 1 FROM image_loads l WHERE l.process_id = processes.id)",
+        [cutoff],
+    )?;
+    if total > 0 {
+        conn.execute(
+            "DELETE FROM images WHERE NOT EXISTS (SELECT 1 FROM image_loads l WHERE l.image_id = images.id)",
+            [],
+        )?;
+    }
+    conn.execute("DELETE FROM drop_stats WHERE observed_at < ?1", [cutoff])?;
+    conn.execute(
+        "DELETE FROM sessions WHERE ended_at < ?1
+           AND NOT EXISTS (SELECT 1 FROM image_loads l WHERE l.session_id = sessions.id)
+           AND NOT EXISTS (SELECT 1 FROM drop_stats d WHERE d.session_id = sessions.id)",
+        [cutoff],
+    )?;
+    if total > 0 {
+        let mut stmt = conn.prepare("PRAGMA incremental_vacuum")?;
+        let mut rows = stmt.query([])?;
+        while rows.next()?.is_some() {}
+        crate::log!("images: retention removed {total} rows older than {days} days");
+    }
+    Ok(total)
+}
+
+/// `--show-images N`: 直近 N 件を表示する
+pub fn show_recent(path: &Path, n: u32) -> rusqlite::Result<()> {
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let (loads, images, procs): (i64, i64, i64) = conn.query_row(
+        "SELECT (SELECT count(*) FROM image_loads), (SELECT count(*) FROM images),
+                (SELECT count(*) FROM processes)",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    println!(
+        "{}: image_loads={loads} images={images} processes={procs}",
+        path.display()
+    );
+    let mut stmt = conn.prepare(
+        "SELECT time_utc, pid, process, coalesce(dos_path, path), signature, kernel, sha256
+         FROM image_ops ORDER BY id DESC LIMIT ?1",
+    )?;
+    type Row = (
+        String,
+        i64,
+        Option<String>,
+        String,
+        String,
+        bool,
+        Option<String>,
+    );
+    let rows = stmt.query_map([n], |r| {
+        Ok((
+            r.get(0)?,
+            r.get(1)?,
+            r.get(2)?,
+            r.get(3)?,
+            r.get(4)?,
+            r.get(5)?,
+            r.get(6)?,
+        ))
+    })?;
+    let mut list: Vec<Row> = rows.collect::<Result<_, _>>()?;
+    list.reverse();
+    for (time, pid, process, path, sig, kernel, sha) in list {
+        let exe = process
+            .as_deref()
+            .and_then(|p| p.rsplit('\\').next())
+            .unwrap_or("?");
+        let sha = sha.map(|s| s[..16.min(s.len())].to_owned());
+        println!(
+            "{time} pid={pid:<6} {exe:<20} {}{path} [{sig}] {}",
+            if kernel { "(kernel) " } else { "" },
+            sha.as_deref().unwrap_or("-")
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec(pid: u32, ts: i64, path: &str, properties: u32) -> Msg {
+        Msg::Image(ImageRecord {
+            pid,
+            timestamp: ts,
+            base: 0x7ff0_0000_0000,
+            size: 0x1000,
+            properties,
+            flags: 0,
+            path: path.into(),
+        })
+    }
+
+    #[test]
+    fn writes_links_and_verifies() {
+        let dir = std::env::temp_dir().join(format!("xtrace-imagedb-test-{}", std::process::id()));
+        let path = dir.join("images.db");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut conn = open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, started_at, started_at_utc, protocol_version) VALUES (1, 0, '', 6)",
+            [],
+        )
+        .unwrap();
+        let mut procs = ProcTable::default();
+        let mut images = ImageStore::default();
+        let mut hashes = HashCache::default();
+        // 署名レベル 12 (windows), 種類 2 (カタログ)
+        let props = (12 << 12) | (2 << 16);
+        let batch = vec![
+            Msg::ProcessStart {
+                pid: 7,
+                time: 100,
+                image: "x.exe".into(),
+            },
+            rec(7, 110, r"\Device\Nowhere\a.dll", props),
+            rec(7, 120, r"\Device\Nowhere\a.dll", props),
+            rec(7, 130, r"\Device\Nowhere\b.dll", 1 << 12),
+        ];
+        let mut chain = crate::chain::load(&conn, "image_loads").unwrap();
+        assert_eq!(
+            flush(
+                &mut conn,
+                1,
+                &mut procs,
+                &mut images,
+                &mut hashes,
+                &batch,
+                &mut chain
+            )
+            .unwrap(),
+            3
+        );
+        let v = crate::chain::verify(&conn, "image_loads", VERIFY_SELECT).unwrap();
+        assert_eq!((v.checked, v.broken.is_none(), v.head), (3, true, chain));
+        let (n, imgs, sig): (i64, i64, String) = conn
+            .query_row(
+                "SELECT count(*), count(DISTINCT image_id),
+                        (SELECT signature FROM image_ops WHERE path LIKE '%b.dll')
+                 FROM image_ops WHERE process = 'x.exe'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((n, imgs, sig.as_str()), (3, 2, "unsigned"));
+        // 1601 年の時刻なので保持期間で消える (最新の 1 行は残す)
+        assert_eq!(apply_retention(&conn, 7).unwrap(), 2);
+        let left: i64 = conn
+            .query_row("SELECT count(*) FROM images", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 1);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kernel_images_belong_to_system() {
+        let mut ev: ImageEvent = unsafe { std::mem::zeroed() };
+        ev.properties = IMAGE_PROP_SYSTEM_MODE;
+        assert_eq!(ImageRecord::from(&ev).pid, SYSTEM_PID);
+        ev.properties = 0;
+        ev.pid = 0;
+        assert_eq!(ImageRecord::from(&ev).pid, 0);
+    }
+}

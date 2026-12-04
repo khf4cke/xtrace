@@ -6,6 +6,7 @@ mod db;
 mod device;
 mod enrich;
 mod filedb;
+mod imagedb;
 mod log;
 mod recorder;
 mod regdb;
@@ -27,6 +28,8 @@ const DEFAULT_FILE_DB: &str = r"C:\ProgramData\xtrace\fileops.db";
 const DEFAULT_FILE_RETENTION_DAYS: u32 = 7;
 const DEFAULT_REG_DB: &str = r"C:\ProgramData\xtrace\registry.db";
 const DEFAULT_REG_RETENTION_DAYS: u32 = 7;
+const DEFAULT_IMAGE_DB: &str = r"C:\ProgramData\xtrace\images.db";
+const DEFAULT_IMAGE_RETENTION_DAYS: u32 = 7;
 const SERVICE_LOG: &str = r"C:\ProgramData\xtrace\xtrace-svc.log";
 
 /// コンソール実行時の停止フラグ (Ctrl+C で立つ)
@@ -37,6 +40,7 @@ enum Command {
     Show(u32),
     ShowFiles(u32),
     ShowReg(u32),
+    ShowImages(u32),
     Verify,
     Install,
     Uninstall,
@@ -56,6 +60,10 @@ struct Args {
     reg_db: Option<PathBuf>,
     no_reg_db: bool,
     reg_retention_days: Option<u32>,
+    image_events: Option<String>,
+    image_db: Option<PathBuf>,
+    no_image_db: bool,
+    image_retention_days: Option<u32>,
 }
 
 fn main() {
@@ -77,6 +85,14 @@ fn main() {
     let reg_retention_days = args
         .reg_retention_days
         .unwrap_or(DEFAULT_REG_RETENTION_DAYS);
+    let image_db = (!args.no_image_db).then(|| {
+        args.image_db
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_IMAGE_DB))
+    });
+    let image_retention_days = args
+        .image_retention_days
+        .unwrap_or(DEFAULT_IMAGE_RETENTION_DAYS);
 
     let code =
         match args.command {
@@ -113,6 +129,19 @@ fn main() {
                     }
                 }
             }
+            Command::ShowImages(n) => {
+                let path = args
+                    .image_db
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from(DEFAULT_IMAGE_DB));
+                match imagedb::show_recent(&path, n) {
+                    Ok(()) => 0,
+                    Err(e) => {
+                        eprintln!("failed to read {}: {e}", path.display());
+                        1
+                    }
+                }
+            }
             Command::Verify => verify_all(&[
                 (db.clone(), "process_events", db::VERIFY_SELECT),
                 (
@@ -129,14 +158,26 @@ fn main() {
                     "reg_events",
                     regdb::VERIFY_SELECT,
                 ),
+                (
+                    args.image_db
+                        .clone()
+                        .unwrap_or_else(|| PathBuf::from(DEFAULT_IMAGE_DB)),
+                    "image_loads",
+                    imagedb::VERIFY_SELECT,
+                ),
             ]),
             Command::Install => {
                 // DB とログの置き場所を先に作ってアクセス権を絞る
                 let mut dirs = vec![PathBuf::from(DATA_DIR)];
-                for parent in [Some(db.as_path()), file_db.as_deref(), reg_db.as_deref()]
-                    .into_iter()
-                    .flatten()
-                    .filter_map(std::path::Path::parent)
+                for parent in [
+                    Some(db.as_path()),
+                    file_db.as_deref(),
+                    reg_db.as_deref(),
+                    image_db.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                .filter_map(std::path::Path::parent)
                 {
                     if !dirs.iter().any(|d| d == parent) {
                         dirs.push(parent.to_path_buf());
@@ -175,6 +216,16 @@ fn main() {
                                 OsString::from(d.to_string()),
                             ]
                         }))
+                        .chain(args.image_db.iter().flat_map(|p| {
+                            [OsString::from("--image-db"), p.clone().into_os_string()]
+                        }))
+                        .chain(args.no_image_db.then(|| OsString::from("--no-image-db")))
+                        .chain(args.image_retention_days.iter().flat_map(|d| {
+                            [
+                                OsString::from("--image-retention-days"),
+                                OsString::from(d.to_string()),
+                            ]
+                        }))
                         .collect();
                 report(service::install(launch))
             }
@@ -193,6 +244,9 @@ fn main() {
                     reg_events: None,
                     reg_db: reg_db.clone(),
                     reg_retention_days,
+                    image_events: None,
+                    image_db,
+                    image_retention_days,
                 };
                 match service::run_dispatcher(opts) {
                     Ok(()) => 0,
@@ -215,6 +269,9 @@ fn main() {
                     reg_events: args.reg_events.clone(),
                     reg_db,
                     reg_retention_days,
+                    image_events: args.image_events.clone(),
+                    image_db,
+                    image_retention_days,
                 };
                 match recorder::run(&opts, &CONSOLE_STOP) {
                     Ok(()) => 0,
@@ -225,7 +282,7 @@ fn main() {
     std::process::exit(code);
 }
 
-/// `--verify`: 3 つの DB のハッシュチェーンを確かめる。どれかが壊れていれば 1、読めなければ 2 を返す。
+/// `--verify`: 4 つの DB のハッシュチェーンを確かめる。どれかが壊れていれば 1、読めなければ 2 を返す。
 fn verify_all(targets: &[(PathBuf, &str, &str)]) -> i32 {
     let mut code = 0;
     for (path, table, select) in targets {
@@ -296,6 +353,10 @@ fn parse_args() -> Args {
         reg_db: None,
         no_reg_db: false,
         reg_retention_days: None,
+        image_events: None,
+        image_db: None,
+        no_image_db: false,
+        image_retention_days: None,
     };
     match it.peek().map(String::as_str) {
         Some("install") => {
@@ -360,6 +421,34 @@ fn parse_args() -> Args {
                         .unwrap_or_else(|| usage("--reg-retention-days needs a number")),
                 )
             }
+            "--image-events" => {
+                args.image_events = Some(match it.peek() {
+                    Some(v) if !v.starts_with("-") => it.next().unwrap_or_default(),
+                    _ => String::new(),
+                })
+            }
+            "--image-db" => {
+                args.image_db = Some(
+                    it.next()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| usage("--image-db needs a path")),
+                )
+            }
+            "--no-image-db" => args.no_image_db = true,
+            "--image-retention-days" => {
+                args.image_retention_days = Some(
+                    it.next()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or_else(|| usage("--image-retention-days needs a number")),
+                )
+            }
+            "--show-images" => {
+                args.command = Command::ShowImages(
+                    it.next()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or_else(|| usage("--show-images needs a count")),
+                )
+            }
             "--verify" => args.command = Command::Verify,
             "--show-reg" => {
                 args.command = Command::ShowReg(
@@ -410,7 +499,10 @@ fn usage(msg: &str) -> ! {
         "       xtrace-svc --show-reg N [--reg-db PATH]             show recent registry operations"
     );
     eprintln!(
-        "       xtrace-svc --verify [--db P] [--file-db P] [--reg-db P] check hash chains of all DBs"
+        "       xtrace-svc --show-images N [--image-db PATH]        show recent image (exe/DLL/driver) loads"
+    );
+    eprintln!(
+        "       xtrace-svc --verify [--db P] [--file-db P] [--reg-db P] [--image-db P] check hash chains of all DBs"
     );
     eprintln!(
         "       xtrace-svc install [OPTIONS]                        register Windows service"
@@ -427,12 +519,22 @@ fn usage(msg: &str) -> ! {
     eprintln!(
         "         --reg-retention-days N    delete registry operations older than N days (default {DEFAULT_REG_RETENTION_DAYS}, 0 = keep)"
     );
+    eprintln!("         --image-db PATH           image load DB");
+    eprintln!("         --no-image-db             do not record image loads");
+    eprintln!(
+        "         --image-retention-days N  delete image loads older than N days (default {DEFAULT_IMAGE_RETENTION_DAYS}, 0 = keep)"
+    );
     eprintln!(
         "         --file-events [FILTER]    also print file operations whose path contains FILTER"
     );
     eprintln!(
         "         --reg-events [FILTER]     also print registry operations whose key/value name contains FILTER"
     );
-    eprintln!("data dir: {DATA_DIR} (proclog.db, fileops.db, registry.db, xtrace-svc.log)");
+    eprintln!(
+        "         --image-events [FILTER]   also print image loads whose path contains FILTER"
+    );
+    eprintln!(
+        "data dir: {DATA_DIR} (proclog.db, fileops.db, registry.db, images.db, xtrace-svc.log)"
+    );
     std::process::exit(2);
 }

@@ -11,7 +11,7 @@ pub const SYMLINK_NAME: &str = r"\DosDevices\XTrace";
 pub const USER_DEVICE_PATH: &str = r"\\.\XTrace";
 
 /// プロトコルのバージョン。構造体レイアウトを変えたら上げる。
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// 文字列フィールドの最大長 (UTF-16 コードユニット数)。超えた分は切り詰める。
 pub const MAX_IMAGE_PATH: usize = 520;
@@ -66,6 +66,14 @@ pub const IOCTL_XTRACE_READ_REG_EVENTS: u32 = ctl_code(
     FILE_DEVICE_UNKNOWN,
     0x803,
     METHOD_OUT_DIRECT,
+    FILE_READ_ACCESS,
+);
+
+/// 出力: `ReadEventsHeader` に続けて `ImageEvent` が `count` 個。通知は REGISTER_EVENT と同じ Event。
+pub const IOCTL_XTRACE_READ_IMAGE_EVENTS: u32 = ctl_code(
+    FILE_DEVICE_UNKNOWN,
+    0x804,
+    METHOD_BUFFERED,
     FILE_READ_ACCESS,
 );
 
@@ -258,6 +266,62 @@ impl FileEvent {
 
 const _: () = assert!(core::mem::size_of::<FileEvent>() == 120 + MAX_FILE_PATH * 4);
 const _: () = assert!(core::mem::offset_of!(FileEvent, path) == 120);
+
+// ---- イメージ (exe / DLL / ドライバ) の読み込みイベント ----------------------
+
+// `ImageEvent::properties` (IMAGE_INFO.Properties) のビット
+/// カーネルのイメージ (ドライバ)。`pid` は 0
+pub const IMAGE_PROP_SYSTEM_MODE: u32 = 1 << 8;
+/// アーキテクチャが違う (64 ビット OS 上の 32 ビット用など)
+pub const IMAGE_PROP_MACHINE_MISMATCH: u32 = 1 << 11;
+/// 一部だけのマップ
+pub const IMAGE_PROP_PARTIAL_MAP: u32 = 1 << 19;
+
+/// 署名レベル (SE_SIGNING_LEVEL_*: 0 未確認 / 1 署名なし / 4 Authenticode / 6 Store /
+/// 7 Antimalware / 8 Microsoft / 12 Windows / 14 Windows TCB など)
+pub const fn image_signature_level(properties: u32) -> u32 {
+    (properties >> 12) & 0xF
+}
+
+/// 署名の種類 (SE_IMAGE_SIGNATURE_TYPE: 0 なし / 1 埋め込み / 2 カタログ / 3 キャッシュ /
+/// 4 カタログのキャッシュ / 5 ハッシュのキャッシュ)
+pub const fn image_signature_type(properties: u32) -> u32 {
+    (properties >> 16) & 0x7
+}
+
+/// `ImageEvent::flags` のビット
+pub const IMAGE_FLAG_PATH_TRUNCATED: u32 = 1 << 0;
+/// OS が名前を渡さなかった
+pub const IMAGE_FLAG_NO_NAME: u32 = 1 << 1;
+
+/// 1 イメージ読み込みイベント (固定長)
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ImageEvent {
+    /// 読み込んだプロセス (カーネルのイメージは 0)
+    pub pid: u32,
+    /// IMAGE_INFO.Properties (IMAGE_PROP_* と署名レベル・種類)
+    pub properties: u32,
+    /// FILETIME (UTC)
+    pub timestamp: i64,
+    pub image_base: u64,
+    pub image_size: u64,
+    pub path_len: u16,
+    pub _reserved: u16,
+    /// IMAGE_FLAG_*
+    pub flags: u32,
+    /// OS が渡した名前 (`\Device\HarddiskVolume3\...` や `\SystemRoot\...` の形)
+    pub path: [u16; MAX_FILE_PATH],
+}
+
+impl ImageEvent {
+    pub fn path(&self) -> &[u16] {
+        &self.path[..(self.path_len as usize).min(MAX_FILE_PATH)]
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<ImageEvent>() == 40 + MAX_FILE_PATH * 2);
+const _: () = assert!(core::mem::offset_of!(ImageEvent, path) == 40);
 
 // ---- レジストリ操作イベント ------------------------------------------------
 

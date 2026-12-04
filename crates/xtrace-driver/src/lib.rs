@@ -5,6 +5,7 @@
 
 mod fileops;
 mod flt;
+mod imageops;
 mod regops;
 
 #[cfg(not(test))]
@@ -40,8 +41,9 @@ use wdk_sys::{
 };
 use xtrace_common::{
     EventKind, IOCTL_XTRACE_READ_EVENTS, IOCTL_XTRACE_READ_FILE_EVENTS,
-    IOCTL_XTRACE_READ_REG_EVENTS, IOCTL_XTRACE_REGISTER_EVENT, MAX_COMMAND_LINE, MAX_IMAGE_PATH,
-    MAX_SID, PROTOCOL_VERSION, ProcessEvent, ReadEventsHeader, TOKEN_ELEVATED, TOKEN_INFO_VALID,
+    IOCTL_XTRACE_READ_IMAGE_EVENTS, IOCTL_XTRACE_READ_REG_EVENTS, IOCTL_XTRACE_REGISTER_EVENT,
+    MAX_COMMAND_LINE, MAX_IMAGE_PATH, MAX_SID, PROTOCOL_VERSION, ProcessEvent, ReadEventsHeader,
+    TOKEN_ELEVATED, TOKEN_INFO_VALID,
 };
 
 const TRUE: BOOLEAN = 1;
@@ -162,7 +164,7 @@ impl Drop for Locked {
 // ---- ヘルパ ----------------------------------------------------------------
 
 #[inline]
-fn handle_to_u32(h: HANDLE) -> u32 {
+pub(crate) fn handle_to_u32(h: HANDLE) -> u32 {
     h as usize as u32
 }
 
@@ -450,6 +452,7 @@ unsafe extern "C" fn dispatch_device_control(_dev: *mut DEVICE_OBJECT, irp: *mut
         IOCTL_XTRACE_READ_EVENTS => unsafe { ioctl_read_events(buf, out_len) },
         IOCTL_XTRACE_READ_FILE_EVENTS => unsafe { fileops::ioctl_read(buf, out_len) },
         IOCTL_XTRACE_READ_REG_EVENTS => unsafe { regops::ioctl_read((*irp).MdlAddress, out_len) },
+        IOCTL_XTRACE_READ_IMAGE_EVENTS => unsafe { imageops::ioctl_read(buf, out_len) },
         _ => (STATUS_INVALID_DEVICE_REQUEST, 0),
     };
     unsafe { complete(irp, status, info) }
@@ -543,6 +546,8 @@ unsafe fn ioctl_read_events(buf: PVOID, out_len: usize) -> (NTSTATUS, usize) {
 unsafe fn teardown() {
     let st = state();
     unsafe {
+        // イメージ読み込み通知の解除とリング解放
+        imageops::free();
         // レジストリコールバックの解除 (実行中のコールバックの完了を待つ) とリング解放
         regops::free();
         // 0. ミニフィルタの登録解除 (実行中のファイル操作コールバックの完了を待つ)
@@ -707,6 +712,12 @@ unsafe fn init(driver: &mut DRIVER_OBJECT) -> NTSTATUS {
 
         // レジストリ操作の捕捉
         let status = regops::init(driver);
+        if status != STATUS_SUCCESS {
+            return status;
+        }
+
+        // イメージ (exe / DLL / ドライバ) の読み込みの捕捉
+        let status = imageops::init();
         if status != STATUS_SUCCESS {
             return status;
         }

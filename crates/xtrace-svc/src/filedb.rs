@@ -557,7 +557,7 @@ fn current_volumes() -> Vec<(String, String)> {
 }
 
 /// volumes 表を今の対応で更新する (無くなったドライブの行は残す)
-fn record_volumes(conn: &Connection) -> rusqlite::Result<()> {
+pub(crate) fn record_volumes(conn: &Connection) -> rusqlite::Result<()> {
     let now = filetime_now();
     let mut stmt = conn.prepare_cached(
         "INSERT INTO volumes (device, dos, updated_at) VALUES (?1, ?2, ?3)

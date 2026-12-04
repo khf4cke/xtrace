@@ -1,5 +1,5 @@
-//! 3 つの DB (proclog.db / fileops.db / registry.db) を読み取り専用で開いて、
-//! プロセスの親子ツリーと、各プロセスが操作したファイル・レジストリをまとめる。
+//! 4 つの DB (proclog.db / fileops.db / registry.db / images.db) を読み取り専用で開いて、
+//! プロセスの親子ツリーと、各プロセスが操作したファイル・レジストリ、読み込んだ DLL をまとめる。
 //!
 //! プロセスは (pid, 開始時刻 FILETIME) で一意。fileops.db / registry.db の `processes.start_time` は
 //! proclog.db の create 行の `timestamp` と同じ値なので、これで 3 つをつなぐ。
@@ -83,9 +83,13 @@ pub struct Proc {
     /// fileops.db / registry.db の processes.id
     pub file_ids: Vec<i64>,
     pub reg_ids: Vec<i64>,
+    /// images.db の processes.id
+    pub image_ids: Vec<i64>,
     /// 表示期間内の操作数
     pub files: u64,
     pub regs: u64,
+    /// 表示期間内のイメージの読み込み数 (操作数には数えない)
+    pub images: u64,
     pub parent: Option<usize>,
     pub children: Vec<usize>,
     /// 子孫を含めた数
@@ -117,8 +121,10 @@ impl Proc {
             alive: false,
             file_ids: Vec::new(),
             reg_ids: Vec::new(),
+            image_ids: Vec::new(),
             files: 0,
             regs: 0,
+            images: 0,
             parent: None,
             children: Vec::new(),
             subtree: 1,
@@ -275,7 +281,15 @@ pub fn load(dir: &Path, from: Option<i64>) -> Snapshot {
         Err(e) => snap.warnings.push(format!("proclog.db: {e}")),
     }
     snap.alive_basis = rule.basis();
-    for (file, kind) in [("fileops.db", Kind::File), ("registry.db", Kind::Reg)] {
+    for (file, kind) in [
+        ("fileops.db", Kind::File),
+        ("registry.db", Kind::Reg),
+        ("images.db", Kind::Image),
+    ] {
+        // images.db は後から足したので、無ければ何も言わない
+        if kind == Kind::Image && !dir.join(file).exists() {
+            continue;
+        }
         if let Err(e) =
             open(&dir.join(file)).and_then(|c| load_activity(&c, kind, from, &mut snap, &mut index))
         {
@@ -359,7 +373,11 @@ fn load_processes(
 enum Kind {
     File,
     Reg,
+    Image,
 }
+
+/// OS に照会した開始時刻と起動通知の時刻を同じプロセスとみなす差 (1 秒)
+const SAME_START: i64 = FILETIME_SEC;
 
 /// 表示期間に操作したプロセスごとの件数。proclog.db に無いプロセス (サービスより前から動いていた) も足す
 fn load_activity(
@@ -372,6 +390,7 @@ fn load_activity(
     let table = match kind {
         Kind::File => "file_events",
         Kind::Reg => "reg_events",
+        Kind::Image => "image_loads",
     };
     let sql = format!(
         "SELECT p.id, p.pid, p.start_time, p.image_path, p.source, count(*), {},
@@ -397,18 +416,24 @@ fn load_activity(
         let source: i64 = r.get(4)?;
         let n: i64 = r.get(5)?;
         let first: i64 = r.get(7)?;
-        let alive = (start == 0)
-            .then(|| logged.get(&pid))
-            .flatten()
-            .and_then(|l| {
-                l.iter()
-                    .copied()
-                    .filter(|&i| {
-                        let p = &snap.procs[i];
-                        p.start <= first && p.end.is_none_or(|e| e >= first)
-                    })
-                    .max_by_key(|&i| snap.procs[i].start)
-            });
+        let candidates = logged.get(&pid).map(Vec::as_slice).unwrap_or_default();
+        let alive = if start == 0 {
+            candidates
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    let p = &snap.procs[i];
+                    p.start <= first && p.end.is_none_or(|e| e >= first)
+                })
+                .max_by_key(|&i| snap.procs[i].start)
+        } else {
+            // OS に照会した開始時刻 (source 2) は、起動通知の時刻と数ミリ秒ずれる
+            candidates
+                .iter()
+                .copied()
+                .filter(|&i| (snap.procs[i].start - start).abs() <= SAME_START)
+                .min_by_key(|&i| (snap.procs[i].start - start).abs())
+        };
         let key = alive.map_or((pid, start), |i| (pid, snap.procs[i].start));
         let i = *index.entry(key).or_insert_with(|| {
             let origin = match source {
@@ -439,6 +464,10 @@ fn load_activity(
             Kind::Reg => {
                 p.reg_ids.push(id);
                 p.regs += n as u64;
+            }
+            Kind::Image => {
+                p.image_ids.push(id);
+                p.images += n as u64;
             }
         }
     }
@@ -582,9 +611,42 @@ pub struct Detail {
     pub regs: Vec<Target>,
     pub reg_ops: Vec<Op>,
     pub reg_counts: Vec<(String, u64)>,
+    /// 読み込んだイメージ (最初の読み込みの順)
+    pub modules: Vec<Module>,
     pub warnings: Vec<String>,
     /// 一覧の上限で切った
     pub truncated: bool,
+}
+
+/// 読み込んだイメージ (exe / DLL / ドライバ) の 1 行。同じイメージの読み込みはまとめる
+#[derive(Debug, Clone)]
+pub struct Module {
+    pub path: String,
+    pub first: String,
+    pub count: u64,
+    /// 署名レベルの表示名
+    pub signature: &'static str,
+    /// 署名なし
+    pub unsigned: bool,
+    pub kernel: bool,
+    pub sha256: Option<String>,
+}
+
+/// 署名レベル (SE_SIGNING_LEVEL_*) の表示名
+pub fn signature_name(level: i64) -> &'static str {
+    match level {
+        0 => "未確認",
+        1 => "署名なし",
+        2 => "エンタープライズ",
+        4 => "Authenticode",
+        6 => "ストア",
+        7 => "マルウェア対策",
+        8 => "Microsoft",
+        11 => "動的コード",
+        12 => "Windows",
+        14 => "Windows TCB",
+        _ => "カスタム",
+    }
 }
 
 pub const DETAIL_LIMIT: usize = 20_000;
@@ -593,8 +655,20 @@ fn id_list(ids: &[i64]) -> String {
     ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",")
 }
 
-pub fn load_detail(dir: &Path, from: i64, file_ids: &[i64], reg_ids: &[i64]) -> Detail {
+pub fn load_detail(
+    dir: &Path,
+    from: i64,
+    file_ids: &[i64],
+    reg_ids: &[i64],
+    image_ids: &[i64],
+) -> Detail {
     let mut d = Detail::default();
+    if !image_ids.is_empty()
+        && let Err(e) =
+            open(&dir.join("images.db")).and_then(|c| image_detail(&c, from, image_ids, &mut d))
+    {
+        d.warnings.push(format!("images.db: {e}"));
+    }
     if !file_ids.is_empty()
         && let Err(e) =
             open(&dir.join("fileops.db")).and_then(|c| file_detail(&c, from, file_ids, &mut d))
@@ -846,6 +920,32 @@ fn reg_detail(c: &Connection, from: i64, ids: &[i64], d: &mut Detail) -> rusqlit
     Ok(())
 }
 
+fn image_detail(c: &Connection, from: i64, ids: &[i64], d: &mut Detail) -> rusqlite::Result<()> {
+    let ids = id_list(ids);
+    let t = local_time("min(timestamp)", true);
+    let sql = format!(
+        "SELECT coalesce(dos_path, path), {t}, count(*), max(signature_level), max(kernel), sha256
+         FROM image_ops WHERE process_id IN ({ids}) AND timestamp >= ?1
+         GROUP BY image_id ORDER BY min(timestamp) LIMIT {DETAIL_LIMIT}"
+    );
+    d.modules = c
+        .prepare(&sql)?
+        .query_map([from], |r| {
+            let level: i64 = r.get(3)?;
+            Ok(Module {
+                path: r.get(0)?,
+                first: r.get(1)?,
+                count: r.get::<_, i64>(2)? as u64,
+                signature: signature_name(level),
+                unsigned: level == 1,
+                kernel: r.get::<_, i64>(4)? != 0,
+                sha256: r.get(5)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(())
+}
+
 fn short(s: &str) -> String {
     let one_line = s.replace(['\r', '\n'], " ");
     if one_line.chars().count() > 80 {
@@ -948,7 +1048,7 @@ mod tests {
             // 一番ファイル操作の多いプロセスの詳細
             if let Some(p) = s.procs.iter().max_by_key(|p| p.files + p.regs) {
                 let t = Instant::now();
-                let d = load_detail(&dir, s.from, &p.file_ids, &p.reg_ids);
+                let d = load_detail(&dir, s.from, &p.file_ids, &p.reg_ids, &p.image_ids);
                 println!(
                     "  busiest {} files={} regs={}: {} targets, {} ops, {} keys, {} reg ops, {:?}, {:?}",
                     p.label(),
@@ -966,6 +1066,21 @@ mod tests {
                 }
                 if let Some(o) = d.reg_ops.first() {
                     println!("  first reg op: {o:?}");
+                }
+            }
+            // 一番 DLL を読み込んだプロセス
+            if let Some(p) = s.procs.iter().max_by_key(|p| p.images) {
+                let d = load_detail(&dir, s.from, &[], &[], &p.image_ids);
+                let unsigned = d.modules.iter().filter(|m| m.unsigned).count();
+                println!(
+                    "  most images {} loads={}: {} modules, {unsigned} unsigned, {:?}",
+                    p.label(),
+                    p.images,
+                    d.modules.len(),
+                    d.warnings
+                );
+                if let Some(m) = d.modules.first() {
+                    println!("  first module: {m:?}");
                 }
             }
         }
