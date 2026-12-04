@@ -195,7 +195,7 @@ pub fn report(
             }
             None => {
                 p!(
-                    ";; owner of {a}: not looked up (looked up only for addresses this machine talked to; not for private addresses or with --no-rdap)"
+                    ";; owner of {a}: not looked up (only addresses this machine talked to are looked up, at most 500 per 24 hours, one per network range; never private addresses or with --no-rdap)"
                 )
             }
         }

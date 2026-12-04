@@ -154,9 +154,16 @@ $exe = 'C:\Program Files\xtrace\xtrace-svc.exe'
 `--net-db PATH` / `--no-net-db` / `--net-retention-days N` (既定 7) /
 `--net-capture-bytes N` (1 通信・片方向あたり保存する中身のバイト数。既定 1048576、0 で中身を保存しない、`all` で上限なし)
 `--net-packet-bytes N` (本物の IP パケットを 1 つあたり何バイトまで取るか。既定 65575 = 全部、0 でパケットを取らない)
-`--no-net-lookup` (相手を自分から調べない) / `--no-rdap` (RDAP を使わない) / `--rdap-url URL` (RDAP の入口。既定 `https://rdap.org/ip/`)
+`--no-net-lookup` (相手を自分から調べない) / `--no-rdap` (RDAP を使わない) / `--rdap-url URL` (決まった RDAP の入口を使う。末尾に IP アドレスを付ける。既定は IANA の一覧で各 RIR に直接聞く)
 で変更できる。
 `install` に付けるとサービスの起動引数に入る。
+
+RDAP の利用条件について: 相手の IP アドレスを各 RIR に送ることになる。ARIN の Whois/RDAP の利用条件は
+ネットワーク運用や不正利用の調査を目的として認める一方、「商用のサービスや製品の一部として」使うことと、
+データを再公開・再販することを禁じている。RIPE NCC も許可のない複製・再配布を禁じ、個人情報を含む応答に
+1 日あたりの上限を設けている。xtrace を自分や社内のマシンの監視に使う分にはこれらの目的に入るが、製品として
+売る・顧客向けのサービスに組み込む場合は ARIN (info@arin.net) などに確認すること。確認できるまでは `--no-rdap` で止められる。
+調べた結果 (network.db) を公開・配布しないこと。
 
 ### ビューア (xtrace-viewer)
 
@@ -357,7 +364,7 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 | `packets` | IP 層で取った本物のパケット 1 つ 1 行 (IP ヘッダから)。`flow_ref` (5 タプルで紐付けた `flows.id`。紐付かなければ NULL)、`direction` (0 送信 / 1 受信)、`ip_version`、`protocol`、`local_addr` / `local_port` / `remote_addr` / `remote_port` (パケットから読んだもの)、`flags` (bit1 切り詰め / bit3 IP ヘッダなし)、`original_length`、`data` (BLOB)、`chain_hash` |
 | `dns_messages` | DNS の応答 1 つ 1 行 (dig の 1 回分)。`source` (1 取った通信の中の応答、`flow_ref` はその通信 / 2 xtrace が自分で問い合わせた)、`server`、`qname`、`qtype`、`rcode` (0 NOERROR / 3 NXDOMAIN など)、`flags`、`raw` (応答そのまま)、`chain_hash` |
 | `dns_records` | 応答のレコード。`message_ref` → `dns_messages.id`、`section` (1 ANSWER / 2 AUTHORITY / 3 ADDITIONAL)、`name`、`type`、`ttl`、`data` (dig と同じような書き方)、`chain_hash` |
-| `ip_owners` | IP アドレスの持ち主 (RDAP)。`addr`、`url`、`status` (HTTP、0 は通信できなかった)、`handle`、`name`、`org`、`country`、`cidr`、`start_addr` / `end_addr`、`asn` (ARIN の拡張がある時だけ)、`raw` (JSON)、`chain_hash` |
+| `ip_owners` | IP アドレスの持ち主 (RDAP)。`addr`、`url`、`status` (HTTP、0 は通信できなかった)、`handle`、`name`、`org`、`country`、`cidr`、`start_addr` / `end_addr`、`asn` (ARIN の拡張がある時だけ)、`raw` (JSON。個人情報を除いたもの。エラーなら先頭 300 文字)、`chain_hash` |
 | `tls_handshakes` | サーバーの ServerHello。`flow_ref`、`version` (0x0303 TLS 1.2 / 0x0304 TLS 1.3)、`cipher`、`cert_count`、`chain_hash` |
 | `tls_certs` | サーバーの証明書 (TLS 1.2 以前)。`flow_ref`、`depth` (0 がサーバー)、`subject`、`issuer`、`serial`、`not_before` / `not_after`、`san`、`sha256`、`der`、`chain_hash` |
 | `dns_queries` | 名前解決 1 回 1 行。`process_id` (名前解決を呼んだアプリ)、`name`、`qtype` (1 A / 28 AAAA / 65 HTTPS など)、`status` (0 成功 / 9003 名前なし / 1460 タイムアウトなど)、`addresses` (応答の IP、カンマ区切り)、`results` (CNAME を含む OS の結果の文字列)、`chain_hash` |
@@ -383,8 +390,12 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
   (Dnscache などが実際に受け取った答え。xtrace 自身の問い合わせは除く)。(2) 名前・アドレスの付いた新しい通信の相手を
   別スレッドで調べる: 名前は A / AAAA / MX / TXT / SOA (SOA の持ち主を zone として NS も)、アドレスは PTR を、
   このマシンの DNS サーバー (GetAdaptersAddresses) に直接 UDP で問い合わせ (切り詰められたら TCP)、同じ相手は 24 時間調べ直さない。
-  グローバルなアドレスは RDAP (WinHTTP、既定 rdap.org が各 RIR へ転送) で持ち主を調べ、7 日・分かった範囲の中は調べ直さない。
-  RDAP は 2 秒に 1 回まで。(3) 外向きの TCP の受信の先頭からサーバーの TLS のハンドシェイクを読み、
+  グローバルなアドレスは RDAP (WinHTTP) で持ち主を調べ、7 日・分かった範囲の中は調べ直さない。問い合わせ先は
+  IANA の一覧 (RFC 9224、data.iana.org/rdap/ipv4.json・ipv6.json、7 日ごとに読み直す) でアドレスを持つ RIR
+  (ARIN / RIPE NCC / APNIC / LACNIC / AFRINIC) の RDAP。2 秒に 1 回、24 時間に 500 回まで (RIPE NCC は個人情報を含む応答を
+  1 つの IP から 1 日 1,000 件までにしている)。429 / 403 が返ったら 1 時間止める。保存する `raw` はネットワークの項目と
+  組織 (vCard の kind が org) の名前だけで、担当者の名前・メール・電話・住所や自由記述 (remarks / notices) は捨てる。
+  (3) 外向きの TCP の受信の先頭からサーバーの TLS のハンドシェイクを読み、(3) 外向きの TCP の受信の先頭からサーバーの TLS のハンドシェイクを読み、
   バージョン・暗号スイートと、TLS 1.2 以前なら証明書のチェーン (subject / issuer / 期限 / SAN / SHA-256) を入れる
   (TLS 1.3 は証明書が暗号化されているので読めない)
 - 例 (ある IP アドレスを答えに持つ名前): `SELECT DISTINCT m.qname FROM dns_records r JOIN dns_messages m ON m.id = r.message_ref WHERE r.data = '93.184.215.14';`
@@ -663,6 +674,11 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
   同じバッチの中で DNS の通信として忘れていた。忘れるのをバッチの後にして直した
 - github.com の TXT は応答が切り詰められ (tc)、TCP での問い合わせも答えが無かった (ルーターが TCP の DNS に答えない) ので、レコード 0 件で残った
 - `--verify` は新しい 5 つの表も含めすべて OK
+- RDAP を各 RIR への直接の問い合わせに変えた後: www.heise.de・yandex.com → rdap.db.ripe.net、1.0.0.1 → rdap.apnic.net、
+  www.lacnic.net → rdap.lacnic.net、afrinic.net → rdap.afrinic.net、Akamai / Cloudflare / OVH → rdap.arin.net に聞き、
+  組織名 (Heise Gruppe GmbH & Co. KG、YANDEX LLC、APNIC Research and Development など) が分かった。
+  保存した `raw` に vCard・メールアドレスは無い。`--verify` は OK。変更前に rdap.org 経由で入れた 23 行は応答そのまま
+  (個人情報を含み得る) で残っている (ハッシュの鎖に入っているので書き換えない。保存期間が過ぎると消える)
 
 ### トラブルシュート
 

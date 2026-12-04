@@ -135,10 +135,10 @@ fn main() {
     let net_packet_bytes = args.net_packet_bytes.unwrap_or(DEFAULT_NET_PACKET_BYTES);
     let net_lookup = (!args.no_net_lookup).then(|| peers::LookupOptions {
         dns: true,
-        rdap_url: (!args.no_rdap).then(|| {
+        rdap: (!args.no_rdap).then(|| {
             args.rdap_url
                 .clone()
-                .unwrap_or_else(|| peers::DEFAULT_RDAP_URL.to_string())
+                .map_or(peers::RdapServer::Iana, peers::RdapServer::Fixed)
         }),
     });
 
@@ -835,8 +835,9 @@ fn usage(msg: &str) -> ! {
     );
     eprintln!("         --no-rdap                 do not ask RDAP who owns peer addresses");
     eprintln!(
-        "         --rdap-url URL            RDAP entry point, the address is appended (default {})",
-        peers::DEFAULT_RDAP_URL
+        "         --rdap-url URL            fixed RDAP entry point, the address is appended (default: ask the RIR\n\
+         \x20                                 that holds the address, found from the IANA RDAP list; at most one\n\
+         \x20                                 lookup per 2 s and 500 per 24 hours; contact details are not kept)"
     );
     eprintln!(
         "         --file-events [FILTER]    also print file operations whose path contains FILTER"

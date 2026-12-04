@@ -22,18 +22,127 @@ const DNS_AGAIN: Duration = Duration::from_secs(24 * 3600);
 const RDAP_AGAIN: Duration = Duration::from_secs(7 * 24 * 3600);
 /// RDAP の問い合わせの間隔 (公開サーバーに負担を掛けない)
 const RDAP_INTERVAL: Duration = Duration::from_secs(2);
+/// 24 時間に RDAP を問い合わせる上限。RIPE NCC は個人情報を含む応答を 1 つの IP から 1 日 1,000 件までに
+/// していて、超えるとその日は止められる (繰り返すと恒久的に)。同じ回線の後ろの他のマシンの分も考えて半分にする
+const RDAP_DAILY_MAX: usize = 500;
+/// 429 (多すぎ) / 403 (止められた) が返ったら、しばらく問い合わせない
+const RDAP_PAUSE: Duration = Duration::from_secs(3600);
+/// IANA の RDAP の一覧 (RFC 9224 の bootstrap)。どのアドレスをどの RIR の RDAP が持つか
+const IANA_BOOTSTRAP: [(&str, bool); 2] = [
+    ("https://data.iana.org/rdap/ipv4.json", false),
+    ("https://data.iana.org/rdap/ipv6.json", true),
+];
+/// 一覧を読み直すまでの時間 / 読めなかった時に読み直すまでの時間
+const BOOTSTRAP_AGAIN: Duration = Duration::from_secs(7 * 24 * 3600);
+const BOOTSTRAP_RETRY: Duration = Duration::from_secs(3600);
 const DNS_TIMEOUT: Duration = Duration::from_secs(2);
 const JOBS_MAX: usize = 10_000;
 const SEEN_MAX: usize = 100_000;
-/// 既定の RDAP の入口 (IANA の登録から各 RIR へ転送してくれる)
-pub const DEFAULT_RDAP_URL: &str = "https://rdap.org/ip/";
 
 #[derive(Clone, Debug)]
 pub struct LookupOptions {
     /// 名前・逆引きを DNS に問い合わせる
     pub dns: bool,
-    /// RDAP の入口 (末尾に IP アドレスを付ける)。None なら RDAP を使わない
-    pub rdap_url: Option<String>,
+    /// RDAP の問い合わせ先。None なら RDAP を使わない
+    pub rdap: Option<RdapServer>,
+}
+
+#[derive(Clone, Debug)]
+pub enum RdapServer {
+    /// IANA の一覧で、アドレスを持つ RIR (ARIN / RIPE NCC / APNIC / LACNIC / AFRINIC) の RDAP に直接聞く
+    Iana,
+    /// 決めた入口 (末尾に IP アドレスを付ける)
+    Fixed(String),
+}
+
+/// IANA の一覧を読んだもの。(先頭のアドレス, プレフィックス長, RDAP の URL (末尾は /))
+#[derive(Default)]
+struct Bootstrap {
+    v4: Vec<(u128, u8, String)>,
+    v6: Vec<(u128, u8, String)>,
+}
+
+impl Bootstrap {
+    fn load() -> Result<Self, String> {
+        let mut b = Self::default();
+        for (url, v6) in IANA_BOOTSTRAP {
+            let (status, body) = https_get(url, "application/json")?;
+            if status != 200 {
+                return Err(format!("{url}: HTTP {status}"));
+            }
+            let list = parse_bootstrap(&String::from_utf8_lossy(&body), v6);
+            if list.is_empty() {
+                return Err(format!("{url}: no entries"));
+            }
+            if v6 {
+                b.v6 = list;
+            } else {
+                b.v4 = list;
+            }
+        }
+        Ok(b)
+    }
+
+    /// アドレスを持つ RDAP の URL (一番長く一致したもの)
+    fn find(&self, addr: IpAddr) -> Option<&str> {
+        let (list, bits, n) = match addr {
+            IpAddr::V4(v) => (&self.v4, 32, u32::from(v) as u128),
+            IpAddr::V6(v) => (&self.v6, 128, u128::from(v)),
+        };
+        list.iter()
+            .filter(|(net, len, _)| {
+                let shift = bits - *len as u32;
+                shift >= bits || (n >> shift) == (net >> shift)
+            })
+            .max_by_key(|e| e.1)
+            .map(|e| e.2.as_str())
+    }
+}
+
+/// IANA の一覧 (`{"services": [[["1.0.0.0/8", ...], ["https://rdap.apnic.net/"]], ...]}`) を読む
+fn parse_bootstrap(json: &str, v6: bool) -> Vec<(u128, u8, String)> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for s in v
+        .get("services")
+        .and_then(|s| s.as_array())
+        .into_iter()
+        .flatten()
+    {
+        let (Some(nets), Some(urls)) = (
+            s.get(0).and_then(|x| x.as_array()),
+            s.get(1).and_then(|x| x.as_array()),
+        ) else {
+            continue;
+        };
+        // https のものを使う
+        let Some(url) = urls
+            .iter()
+            .filter_map(|u| u.as_str())
+            .find(|u| u.starts_with("https://"))
+        else {
+            continue;
+        };
+        let url = if url.ends_with('/') {
+            url.to_string()
+        } else {
+            format!("{url}/")
+        };
+        for net in nets.iter().filter_map(|n| n.as_str()) {
+            let Some((a, len)) = net.split_once('/') else {
+                continue;
+            };
+            let (Ok(a), Ok(len)) = (a.parse::<IpAddr>(), len.parse::<u8>()) else {
+                continue;
+            };
+            if a.is_ipv6() == v6 && len <= if v6 { 128 } else { 32 } {
+                out.push((ip_u128(a), len, url.clone()));
+            }
+        }
+    }
+    out
 }
 
 enum Job {
@@ -184,6 +293,13 @@ fn lookup_loop(
     // RDAP で分かった範囲 (この中のアドレスは調べ直さない)
     let mut ranges: Vec<(u128, u128, bool, Instant)> = Vec::new();
     let mut last_rdap: Option<Instant> = None;
+    // 24 時間以内に RDAP を問い合わせた時刻 / 止めておく期限 / 上限に当たったことを記録したか
+    let mut rdap_times: std::collections::VecDeque<Instant> = Default::default();
+    let mut rdap_pause: Option<Instant> = None;
+    let mut cap_logged = false;
+    // IANA の一覧と、それを読んだ (読もうとした) 時刻
+    let mut bootstrap: Option<Bootstrap> = None;
+    let mut bootstrap_at: Option<(Instant, bool)> = None;
     let mut id: u16 = (std::process::id() as u16) ^ (filetime_now() as u16);
 
     while let Ok(job) = jobs.recv() {
@@ -249,7 +365,7 @@ fn lookup_loop(
                     seen_addrs.insert(addr, Instant::now());
                     ask(&dnsmsg::ptr_name(addr), 12);
                 }
-                let Some(base) = &opts.rdap_url else { continue };
+                let Some(server) = &opts.rdap else { continue };
                 if !is_global(addr) || fresh(&seen_rdap, &addr, RDAP_AGAIN) {
                     continue;
                 }
@@ -259,7 +375,55 @@ fn lookup_loop(
                 if ranges.iter().any(|r| r.2 == v6 && r.0 <= n && n <= r.1) {
                     continue;
                 }
+                if rdap_pause.is_some_and(|t| Instant::now() < t) {
+                    continue;
+                }
+                // 24 時間の上限 (調べなかったアドレスは、次にそのアドレスと通信した時に調べる)
+                while rdap_times
+                    .front()
+                    .is_some_and(|t| t.elapsed() >= Duration::from_secs(24 * 3600))
+                {
+                    rdap_times.pop_front();
+                }
+                if rdap_times.len() >= RDAP_DAILY_MAX {
+                    if !cap_logged {
+                        crate::log!(
+                            "network: RDAP limit of {RDAP_DAILY_MAX} lookups per 24 hours reached; skipping until older lookups expire"
+                        );
+                        cap_logged = true;
+                    }
+                    continue;
+                }
+                cap_logged = false;
+                let url = match server {
+                    RdapServer::Fixed(base) => format!("{base}{addr}"),
+                    RdapServer::Iana => {
+                        let again = match bootstrap_at {
+                            None => true,
+                            Some((t, ok)) => {
+                                t.elapsed() > if ok { BOOTSTRAP_AGAIN } else { BOOTSTRAP_RETRY }
+                            }
+                        };
+                        if again {
+                            match Bootstrap::load() {
+                                Ok(b) => {
+                                    bootstrap = Some(b);
+                                    bootstrap_at = Some((Instant::now(), true));
+                                }
+                                Err(e) => {
+                                    crate::log!("network: cannot read the IANA RDAP list: {e}");
+                                    bootstrap_at = Some((Instant::now(), false));
+                                }
+                            }
+                        }
+                        let Some(base) = bootstrap.as_ref().and_then(|b| b.find(addr)) else {
+                            continue;
+                        };
+                        format!("{base}ip/{addr}")
+                    }
+                };
                 seen_rdap.insert(addr, Instant::now());
+                rdap_times.push_back(Instant::now());
                 if let Some(t) = last_rdap {
                     let wait = RDAP_INTERVAL.saturating_sub(t.elapsed());
                     if !wait.is_zero() {
@@ -270,8 +434,16 @@ fn lookup_loop(
                     return;
                 }
                 last_rdap = Some(Instant::now());
-                let url = format!("{base}{addr}");
                 let r = rdap(&url, addr);
+                if r.status == 429 || r.status == 403 {
+                    crate::log!(
+                        "network: RDAP returned HTTP {} for {url}; pausing RDAP lookups for an hour",
+                        r.status
+                    );
+                    rdap_pause = Some(Instant::now() + RDAP_PAUSE);
+                    // 止められている間の結果なので、後でもう一度調べる
+                    seen_rdap.remove(&addr);
+                }
                 if let (Some(s), Some(e)) = (
                     r.start_addr
                         .as_deref()
@@ -530,6 +702,8 @@ fn rdap(url: &str, addr: IpAddr) -> RdapResult {
             r.raw = String::from_utf8_lossy(&body).into_owned();
             if status == 200 {
                 parse_rdap(&mut r);
+            } else {
+                r.raw = r.raw.chars().take(RAW_ERROR_MAX).collect();
             }
         }
         Err(e) => r.raw = e,
@@ -537,9 +711,43 @@ fn rdap(url: &str, addr: IpAddr) -> RdapResult {
     r
 }
 
-/// RDAP の JSON (RFC 9083 の ip network) から主な項目を取る
+/// エラーの時に残す応答の長さ
+const RAW_ERROR_MAX: usize = 300;
+
+/// RDAP の応答のうち残す項目 (ネットワークそのものの情報)。担当者の名前・メール・電話・住所が入る
+/// entities と、自由記述の remarks / notices は残さない (RIR の規約でも個人情報の扱いに制限がある)
+const RDAP_KEEP: &[&str] = &[
+    "objectClassName",
+    "handle",
+    "startAddress",
+    "endAddress",
+    "ipVersion",
+    "name",
+    "type",
+    "country",
+    "parentHandle",
+    "status",
+    "port43",
+    "cidr0_cidrs",
+    "arin_originas0_originautnums",
+];
+
+/// vCard の項目 (`["fn", {}, "text", "..."]`) の値
+fn vcard(e: &serde_json::Value, key: &str) -> Option<String> {
+    e.get("vcardArray")?
+        .get(1)?
+        .as_array()?
+        .iter()
+        .find(|p| p.get(0).and_then(|k| k.as_str()) == Some(key))?
+        .get(3)?
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// RDAP の JSON (RFC 9083 の ip network) から主な項目を取り、`raw` は個人情報を除いたものにする
 pub fn parse_rdap(r: &mut RdapResult) {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(&r.raw) else {
+        r.raw = r.raw.chars().take(RAW_ERROR_MAX).collect();
         return;
     };
     let s = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_owned);
@@ -579,32 +787,68 @@ pub fn parse_rdap(r: &mut RdapResult) {
                 .join(",")
         })
         .filter(|s| !s.is_empty());
-    // 組織: registrant の vCard の fn (無ければ最初に fn を持つ entity)
+    // 組織: vCard の kind が org の entity の fn (registrant を優先)。個人 (individual) や
+    // 担当窓口 (group) の名前は使わない。無ければ remarks の description (APNIC はここに組織名を書く)
     let entities = v
         .get("entities")
         .and_then(|e| e.as_array())
         .cloned()
         .unwrap_or_default();
-    let fn_of = |e: &serde_json::Value| -> Option<String> {
-        e.get("vcardArray")?
-            .get(1)?
-            .as_array()?
-            .iter()
-            .find(|p| p.get(0).and_then(|k| k.as_str()) == Some("fn"))?
-            .get(3)?
-            .as_str()
-            .map(str::to_owned)
-    };
     let has_role = |e: &serde_json::Value, role: &str| {
         e.get("roles")
             .and_then(|r| r.as_array())
             .is_some_and(|r| r.iter().any(|x| x.as_str() == Some(role)))
     };
-    r.org = entities
+    let orgs: Vec<&serde_json::Value> = entities
+        .iter()
+        .filter(|e| vcard(e, "kind").is_some_and(|k| k.eq_ignore_ascii_case("org")))
+        .collect();
+    let description = || -> Option<String> {
+        v.get("remarks")?
+            .as_array()?
+            .iter()
+            .find(|m| {
+                m.get("title")
+                    .and_then(|t| t.as_str())
+                    .is_some_and(|t| t.eq_ignore_ascii_case("description"))
+            })?
+            .get("description")?
+            .get(0)?
+            .as_str()
+            .map(str::to_owned)
+    };
+    r.org = orgs
         .iter()
         .filter(|e| has_role(e, "registrant"))
-        .find_map(fn_of)
-        .or_else(|| entities.iter().find_map(fn_of));
+        .find_map(|e| vcard(e, "fn"))
+        .or_else(|| orgs.iter().find_map(|e| vcard(e, "fn")))
+        .or_else(description);
+
+    // 残すもの: ネットワークの項目と、組織の entity の handle・roles・名前だけ
+    let mut keep = serde_json::Map::new();
+    for k in RDAP_KEEP {
+        if let Some(x) = v.get(*k) {
+            keep.insert((*k).into(), x.clone());
+        }
+    }
+    let org_entities: Vec<serde_json::Value> = orgs
+        .iter()
+        .map(|e| {
+            serde_json::json!({
+                "handle": e.get("handle"),
+                "roles": e.get("roles"),
+                "kind": "org",
+                "fn": vcard(e, "fn"),
+            })
+        })
+        .collect();
+    if !org_entities.is_empty() {
+        keep.insert("entities".into(), org_entities.into());
+    }
+    if let Some(d) = description() {
+        keep.insert("description".into(), d.into());
+    }
+    r.raw = serde_json::Value::Object(keep).to_string();
 }
 
 #[cfg(test)]
@@ -643,8 +887,9 @@ mod tests {
                 "startAddress":"93.184.208.0","endAddress":"93.184.223.255","country":"US",
                 "cidr0_cidrs":[{"v4prefix":"93.184.208.0","length":20}],
                 "arin_originas0_originautnums":[15133],
-                "entities":[{"roles":["technical"],"vcardArray":["vcard",[["version",{},"text","4.0"],["fn",{},"text","Tech"]]]},
-                            {"roles":["registrant"],"vcardArray":["vcard",[["version",{},"text","4.0"],["fn",{},"text","Edgecast Inc."]]]}]}"#
+                "remarks":[{"title":"Registration Comments","description":["call Taro"]}],
+                "entities":[{"handle":"TY1-ARIN","roles":["technical","registrant"],"vcardArray":["vcard",[["version",{},"text","4.0"],["fn",{},"text","Taro Yamada"],["kind",{},"text","individual"],["email",{},"text","taro@example.net"]]]},
+                            {"handle":"EDGEC","roles":["registrant"],"vcardArray":["vcard",[["version",{},"text","4.0"],["fn",{},"text","Edgecast Inc."],["kind",{},"text","org"],["adr",{"label":"1 Main St"},"text",["","","","","","",""]]]]}]}"#
                 .into(),
             ..Default::default()
         };
@@ -654,5 +899,72 @@ mod tests {
         assert_eq!(r.cidr.as_deref(), Some("93.184.208.0/20"));
         assert_eq!(r.asn.as_deref(), Some("AS15133"));
         assert_eq!(r.country.as_deref(), Some("US"));
+        // 個人の名前・メール・住所・自由記述は残さない
+        for s in ["Taro", "taro@", "1 Main St", "TY1-ARIN"] {
+            assert!(!r.raw.contains(s), "{s} in {}", r.raw);
+        }
+        assert!(r.raw.contains("EDGECAST-NETBLK-03"));
+        assert!(r.raw.contains("Edgecast Inc."));
+    }
+
+    #[test]
+    fn org_is_never_a_person() {
+        // APNIC のように組織の entity が無ければ remarks の description。個人の名前は使わない
+        let mut r = RdapResult {
+            raw: r#"{"handle":"1.1.1.0 - 1.1.1.255","name":"APNIC-LABS",
+                "remarks":[{"title":"description","description":["APNIC and Cloudflare DNS Resolver project"]}],
+                "entities":[{"roles":["administrative"],"vcardArray":["vcard",[["fn",{},"text","Hanako Suzuki"],["kind",{},"text","individual"]]]}]}"#
+                .into(),
+            ..Default::default()
+        };
+        parse_rdap(&mut r);
+        assert_eq!(
+            r.org.as_deref(),
+            Some("APNIC and Cloudflare DNS Resolver project")
+        );
+        assert!(!r.raw.contains("Hanako"));
+        let mut r = RdapResult {
+            raw: r#"{"entities":[{"roles":["registrant"],"vcardArray":["vcard",[["fn",{},"text","Hanako Suzuki"]]]}]}"#.into(),
+            ..Default::default()
+        };
+        parse_rdap(&mut r);
+        assert_eq!(r.org, None);
+        assert!(!r.raw.contains("Hanako"));
+    }
+
+    #[test]
+    fn iana_bootstrap() {
+        let v4 = parse_bootstrap(
+            r#"{"services":[[["1.0.0.0/8","27.0.0.0/8"],["https://rdap.apnic.net/"]],
+                [["3.0.0.0/8"],["http://rdap.arin.net/registry/","https://rdap.arin.net/registry"]],
+                [["2.0.0.0/8"],["http://only-http.example/"]]]}"#,
+            false,
+        );
+        let v6 = parse_bootstrap(
+            r#"{"services":[[["2001:200::/23","2400::/12"],["https://rdap.apnic.net/"]],
+                [["2001::/16"],["https://rdap.example.org/"]]]}"#,
+            true,
+        );
+        let b = Bootstrap { v4, v6 };
+        assert_eq!(
+            b.find("1.1.1.1".parse().unwrap()),
+            Some("https://rdap.apnic.net/")
+        );
+        assert_eq!(
+            b.find("3.5.6.7".parse().unwrap()),
+            Some("https://rdap.arin.net/registry/")
+        );
+        // http しか無いものと、どこにも無いもの
+        assert_eq!(b.find("2.1.1.1".parse().unwrap()), None);
+        assert_eq!(b.find("9.9.9.9".parse().unwrap()), None);
+        // 一番長く一致したもの
+        assert_eq!(
+            b.find("2001:200::1".parse().unwrap()),
+            Some("https://rdap.apnic.net/")
+        );
+        assert_eq!(
+            b.find("2001:1::1".parse().unwrap()),
+            Some("https://rdap.example.org/")
+        );
     }
 }
