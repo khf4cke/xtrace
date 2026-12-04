@@ -28,8 +28,9 @@ use wdk_sys::{
 
 use crate::{POOL_TAG, copy_unicode, flt, now_filetime};
 
-/// ファイル用リングの件数。1 件 ~2KB なので ~8.7MB (ページプール)。
-const FILE_QUEUE_CAPACITY: usize = 4096;
+/// ファイル用リングの件数。1 件 ~2KB なので ~35MB (ページプール)。
+/// OS 起動時はサービスがつながるまで (約 25 秒) の分をここに溜める。実測で約 9,200 件
+const FILE_QUEUE_CAPACITY: usize = 16384;
 
 // wdk-sys / 生成バインディングに無い定数
 const IRP_MJ_OPERATION_END: u8 = 0x80;

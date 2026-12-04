@@ -267,7 +267,8 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 - インスタンス設定 (Altitude 385217, 全ボリューム) は INF でサービスキーの `Instances` と `Parameters\Instances` の両方に書く
   (Windows 11 24H2 より前は前者しか読まない)。そのため `infverif /w` は ERROR 1323 になるが、`/v` は通る
 - `fltmc unload` はサービスが接続中でも外せる。その場合サービスは読み取りエラーで異常終了し、回復動作で再起動を試みる
-- ファイルイベントは別リング 4096 件 (1 件 2136 バイト, ページプール ~8.7MB)。通知 Event はプロセス側と共用
+- ファイルイベントは別リング 16384 件 (1 件 2136 バイト, ページプール ~35MB)。OS 起動からサービスがつながるまでの
+  約 25 秒で約 9,200 件あり、4096 件ではあふれたため 4 倍にした。通知 Event はプロセス側と共用
 - 作成/オープン: 成功したものだけ。ディレクトリは新規作成のみ、属性参照だけのオープン (READ_ATTRIBUTES 等) は除外
 - 書き込み: ハンドルごとに post-write で成功分の回数・バイト数を数え、cleanup で 1 件にまとめる (ページング I/O は除外)
 - 削除/名前変更: SetInformation (Disposition / Rename、Ex 含む) の成功時。名前変更は変更後パスも記録
