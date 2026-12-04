@@ -972,14 +972,17 @@ unsafe extern "C" fn classify_datagram(
 
 /// NET_BUFFER のデータの先頭から `skip` バイト後ろを `len` バイトまで `dst` にコピーする
 unsafe fn copy_net_buffer(nb: *mut u8, skip: usize, dst: *mut u8, len: usize) -> usize {
-    unsafe { copy_net_buffer_from(nb, *(nb.add(16) as *const u32) as usize + skip, dst, len) }
+    // NET_BUFFER: CurrentMdl (+8)、CurrentMdlOffset (+16)
+    unsafe {
+        let mdl = *(nb.add(8) as *const PMDL);
+        copy_mdl_chain(mdl, *(nb.add(16) as *const u32) as usize + skip, dst, len)
+    }
 }
 
-/// NET_BUFFER の CurrentMdl の `start` バイト目から `len` バイトまで `dst` にコピーする
-/// (`start` は CurrentMdlOffset より前でもよい。受信のパケットの IP ヘッダはそこにある)
-unsafe fn copy_net_buffer_from(nb: *mut u8, start: usize, dst: *mut u8, len: usize) -> usize {
+/// `mdl` から始まる MDL の連なりの `start` バイト目から `len` バイトを `dst` にコピーする
+unsafe fn copy_mdl_chain(mdl: PMDL, start: usize, dst: *mut u8, len: usize) -> usize {
     unsafe {
-        let mut mdl = *(nb.add(8) as *const PMDL);
+        let mut mdl = mdl;
         let mut off = start;
         let mut copied = 0;
         while !mdl.is_null() && copied < len {
@@ -1059,13 +1062,15 @@ unsafe fn push_packet(
 ) {
     let n = &raw mut NET;
     unsafe {
-        // NET_BUFFER: CurrentMdlOffset (+16)、DataLength (+24)
-        let mdl_offset = *(nb.add(16) as *const u32) as usize;
+        // NET_BUFFER: DataLength (+24)、MdlChain (+32)、DataOffset (+40 = MdlChain の先頭からデータまで)。
+        // 受信の IP ヘッダはデータの前 (前の MDL のこともある) にあるので、MdlChain の先頭から数える
         let data_len = *(nb.add(24) as *const u32) as usize;
-        // IP ヘッダは同じ MDL のデータの前にあるはず。無ければトランスポートヘッダからにする
+        let chain = *(nb.add(32) as *const PMDL);
+        let data_offset = *(nb.add(40) as *const u32) as usize;
+        // 戻れなければトランスポートヘッダからにする
         let (back, mut flags) = if ip_header == 0 {
             (0, 0)
-        } else if mdl_offset >= ip_header {
+        } else if data_offset >= ip_header {
             (ip_header, 0)
         } else {
             (0, NET_DATA_NO_IP_HEADER)
@@ -1081,7 +1086,7 @@ unsafe fn push_packet(
         let irql = KeAcquireSpinLockRaiseToDpc(&raw mut (*n).lock);
         match (*n).packets.reserve(want) {
             Some(rec) => {
-                let got = copy_net_buffer_from(nb, mdl_offset - back, rec.add(DATA_HDR), want);
+                let got = copy_mdl_chain(chain, data_offset - back, rec.add(DATA_HDR), want);
                 let hdr = NetDataHeader {
                     record_len: record_len(want) as u32,
                     length: got as u32,

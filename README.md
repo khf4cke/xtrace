@@ -435,7 +435,9 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
   保存の上限 (`IOCTL_XTRACE_SET_NET_CONFIG`) を超えた分はドライバで捨てる
 - 本物のパケットは INBOUND_IPPACKET / OUTBOUND_IPPACKET V4/V6 のコールアウト (フローに関係なくすべてのパケット) で、
   NET_BUFFER_LIST の中の NET_BUFFER を 1 つずつコピーする。送信は IP ヘッダから始まるが、受信はトランスポートヘッダから
-  始まるので、メタデータの `ipHeaderSize` だけ同じ MDL の中で前に戻って IP ヘッダから取る (戻れなければ bit3 を立てる)。
+  始まるので、メタデータの `ipHeaderSize` だけ前に戻って IP ヘッダから取る。IP ヘッダは前の MDL にあることがある
+  (NetBIOS のブロードキャストなど) ので、NET_BUFFER の `MdlChain` の先頭から `DataOffset - ipHeaderSize` の位置を読む
+  (戻れなければ bit3 を立てる)。
   この層には PID が無いので、通信への紐付けはサービスが 5 タプルで行う。16MB の可変長リング (`IOCTL_XTRACE_READ_NET_PACKETS`)
 - フローが消える時 (`flowDeleteFn`) に終わりと送受信のバイト数を積む。アンロードは残っているフローの文脈を
   `FwpsFlowRemoveContext0` で外してから、コールアウトの登録解除が通るまで待つ
@@ -620,6 +622,11 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
   受信も IP ヘッダから取れた (IP ヘッダなし 0 件)
 - `--verify` は packets を含めすべて OK。`--export-pcap` で 3 通信 34 パケット (本物 20 / 2 通信、残り 1 通信は N4 時点の記録から作成)
   の pcapng を書き、各パケットの IP の全長と caplen が一致すること・各通信の最初のパケットのコメントを確かめた (Wireshark では開いていない)
+- 再起動: XTrace・XTraceSvc とも動き、起動 27 秒後 (BFE が動き出して WFP に登録した時) から通信とパケットが記録された。
+  起動後の example.com の通信も SYN から本物のパケットで取れ、`--verify` は全 DB で OK
+- 再起動後に、受信の 29 パケット (NetBIOS 137/138 番のブロードキャストなど) が IP ヘッダなしになっていた。IP ヘッダが前の MDL に
+  あり、同じ MDL の中でしか戻っていなかったため。MdlChain と DataOffset から読むよう直して入れ直した後は、134 パケット中
+  IP ヘッダなしは 0 件、138 番の受信も IP ヘッダから取れた (直した版での再起動はしていない)
 - 未確認: 大量の通信でのパケットのリングのあふれ、IPv6 の実通信、ループバック
 
 ### トラブルシュート
