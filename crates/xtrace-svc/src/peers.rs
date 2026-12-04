@@ -32,8 +32,9 @@ const IANA_BOOTSTRAP: [(&str, bool); 2] = [
     ("https://data.iana.org/rdap/ipv4.json", false),
     ("https://data.iana.org/rdap/ipv6.json", true),
 ];
-/// 一覧を読み直すまでの時間 / 読めなかった時に読み直すまでの時間
-const BOOTSTRAP_AGAIN: Duration = Duration::from_secs(7 * 24 * 3600);
+/// 一覧を読み直すまでの時間 (IANA は Cache-Control: max-age=86400 で返す。RFC 9224 はそれに従うよう求める)
+/// / 読めなかった時に読み直すまでの時間
+const BOOTSTRAP_AGAIN: Duration = Duration::from_secs(24 * 3600);
 const BOOTSTRAP_RETRY: Duration = Duration::from_secs(3600);
 const DNS_TIMEOUT: Duration = Duration::from_secs(2);
 const JOBS_MAX: usize = 10_000;

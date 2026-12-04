@@ -391,7 +391,7 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
   別スレッドで調べる: 名前は A / AAAA / MX / TXT / SOA (SOA の持ち主を zone として NS も)、アドレスは PTR を、
   このマシンの DNS サーバー (GetAdaptersAddresses) に直接 UDP で問い合わせ (切り詰められたら TCP)、同じ相手は 24 時間調べ直さない。
   グローバルなアドレスは RDAP (WinHTTP) で持ち主を調べ、7 日・分かった範囲の中は調べ直さない。問い合わせ先は
-  IANA の一覧 (RFC 9224、data.iana.org/rdap/ipv4.json・ipv6.json、7 日ごとに読み直す) でアドレスを持つ RIR
+  IANA の一覧 (RFC 9224、data.iana.org/rdap/ipv4.json・ipv6.json。IANA の指定 (max-age=86400) に合わせ 24 時間ごとに読み直す) でアドレスを持つ RIR
   (ARIN / RIPE NCC / APNIC / LACNIC / AFRINIC) の RDAP。2 秒に 1 回、24 時間に 500 回まで (RIPE NCC は個人情報を含む応答を
   1 つの IP から 1 日 1,000 件までにしている)。429 / 403 が返ったら 1 時間止める。保存する `raw` はネットワークの項目と
   組織 (vCard の kind が org) の名前だけで、担当者の名前・メール・電話・住所や自由記述 (remarks / notices) は捨てる。
@@ -677,8 +677,8 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 - RDAP を各 RIR への直接の問い合わせに変えた後: www.heise.de・yandex.com → rdap.db.ripe.net、1.0.0.1 → rdap.apnic.net、
   www.lacnic.net → rdap.lacnic.net、afrinic.net → rdap.afrinic.net、Akamai / Cloudflare / OVH → rdap.arin.net に聞き、
   組織名 (Heise Gruppe GmbH & Co. KG、YANDEX LLC、APNIC Research and Development など) が分かった。
-  保存した `raw` に vCard・メールアドレスは無い。`--verify` は OK。変更前に rdap.org 経由で入れた 23 行は応答そのまま
-  (個人情報を含み得る) で残っている (ハッシュの鎖に入っているので書き換えない。保存期間が過ぎると消える)
+  保存した `raw` に vCard・メールアドレスは無い。`--verify` は OK。変更前に rdap.org 経由で入れた行 (応答そのまま) が残らないよう、
+  VM の network.db は作り直した
 
 ### トラブルシュート
 
