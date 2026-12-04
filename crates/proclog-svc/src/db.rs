@@ -348,7 +348,12 @@ fn writer_loop(
                     stats.batches += 1;
                 }
                 // DB エラーでも受信は止めない (このバッチは失われる)
-                Err(e) => eprintln!("db: batch of {} failed: {e}", batch.len()),
+                // (サービスにはコンソールが無いので eprintln ではなくログへ)
+                Err(e) => {
+                    crate::log!("process: batch of {} failed: {e}", batch.len());
+                    // ロールバックで消えた CREATE 行の id を start_id に使わないように
+                    live.clear();
+                }
             }
             batch.clear();
             deadline = None;

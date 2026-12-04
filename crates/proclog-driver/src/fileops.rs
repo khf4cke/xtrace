@@ -749,6 +749,11 @@ unsafe extern "C" fn pre_set_info(
                 }
             }
             _FILE_INFORMATION_CLASS::FileEndOfFileInformation => {
+                // AdvanceOnly はキャッシュマネージャ (遅延書き込み) がディスク上のサイズを追いつかせるだけの更新。
+                // ユーザーの操作ではなく、ファイルシステムのリソースを持ったまま来るので名前照会もしない
+                if p.__bindgen_anon_1.__bindgen_anon_1.as_ref().AdvanceOnly != 0 {
+                    return PRE_NO_CALLBACK;
+                }
                 let info = &*p.InfoBuffer.cast::<FILE_END_OF_FILE_INFORMATION>();
                 c.op = FileOp::SetSize;
                 c.info = info.EndOfFile.QuadPart as u64;

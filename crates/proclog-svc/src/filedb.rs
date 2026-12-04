@@ -484,6 +484,15 @@ impl ProcTable {
         &mut list[idx]
     }
 
+    /// 覚えている processes.id を忘れる。保持期間で processes の行を消した後や、
+    /// バッチがロールバックされた後に呼ぶ (消えた id や再利用された id を指さないように)。
+    /// 次に使う時に upsert し直すので、まだある行なら同じ id が返る。
+    pub(crate) fn forget_rows(&mut self) {
+        for e in self.map.values_mut().flatten() {
+            e.row = None;
+        }
+    }
+
     /// 終了から一定時間たったものを捨てる
     pub(crate) fn prune(&mut self, now: i64) {
         self.map.retain(|_, list| {
@@ -618,6 +627,8 @@ fn writer_loop(
                 }
                 Err(e) => crate::log!("fileops: retention failed: {e}"),
             }
+            // 長く操作のなかったプロセスの行は events が無くても消えるので、毎回忘れる
+            procs.forget_rows();
             crate::chain::log_head(&conn, "file_events", "fileops", &chain_prev);
             next_retention = Instant::now() + RETENTION_CHECK;
         }
@@ -658,7 +669,12 @@ fn writer_loop(
                     stats.inserted += n;
                     stats.batches += 1;
                 }
-                Err(e) => crate::log!("fileops: batch of {} failed: {e}", batch.len()),
+                Err(e) => {
+                    crate::log!("fileops: batch of {} failed: {e}", batch.len());
+                    // ロールバックで消えた id を覚えたままにしない
+                    procs.forget_rows();
+                    paths.cache.clear();
+                }
             }
             batch.clear();
             deadline = None;
@@ -1181,12 +1197,21 @@ mod tests {
             Some(1)
         );
 
-        // timestamp 110/120 は 1601 年なので保持期間 7 日で全部消え、参照のなくなったプロセスも消える
-        assert_eq!(apply_retention(&conn, 7).unwrap(), 2);
-        let left: i64 = conn
-            .query_row("SELECT (SELECT count(*) FROM file_events) + (SELECT count(*) FROM processes) + (SELECT count(*) FROM paths) + (SELECT count(*) FROM files)", [], |r| r.get(0))
+        // timestamp 110/120 は 1601 年なので保持期間 7 日で消える。ただし id が巻き戻らないよう最新の 1 行は残す。
+        // 参照のなくなったパス・ファイルは消える
+        assert_eq!(apply_retention(&conn, 7).unwrap(), 1);
+        let left: (String, i64, i64) = conn
+            .query_row(
+                "SELECT (SELECT group_concat(id) FROM file_events),
+                        (SELECT count(*) FROM paths p WHERE NOT EXISTS
+                           (SELECT 1 FROM file_events f WHERE p.id IN (f.path_id, f.new_path_id))),
+                        (SELECT count(*) FROM files x WHERE NOT EXISTS
+                           (SELECT 1 FROM file_events f WHERE f.file_ref = x.id))",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
             .unwrap();
-        assert_eq!(left, 0);
+        assert_eq!(left, ("2".into(), 0, 0));
         let free: i64 = conn
             .pragma_query_value(None, "freelist_count", |r| r.get(0))
             .unwrap();

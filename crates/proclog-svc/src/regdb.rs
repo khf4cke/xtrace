@@ -450,6 +450,8 @@ fn writer_loop(
                 }
                 Err(e) => crate::log!("registry: retention failed: {e}"),
             }
+            // 長く操作のなかったプロセスの行は events が無くても消えるので、毎回忘れる
+            procs.forget_rows();
             crate::chain::log_head(&conn, "reg_events", "registry", &chain_prev);
             next_retention = Instant::now() + RETENTION_CHECK;
         }
@@ -490,7 +492,12 @@ fn writer_loop(
                     stats.inserted += n;
                     stats.batches += 1;
                 }
-                Err(e) => crate::log!("registry: batch of {} failed: {e}", batch.len()),
+                Err(e) => {
+                    crate::log!("registry: batch of {} failed: {e}", batch.len());
+                    // ロールバックで消えた id を覚えたままにしない
+                    procs.forget_rows();
+                    keys.cache.clear();
+                }
             }
             let bytes: usize = batch
                 .iter()
@@ -1104,18 +1111,54 @@ mod tests {
             .unwrap();
         assert_eq!(verify(&conn).broken.map(|b| b.0), Some(5));
 
-        // timestamp は 1601 年なので保持期間 7 日で全部消え、アンカーが最後の行まで進む
+        // 別のプロセスの行を 1 つ足す (id 9、これが最新の行)
+        let batch = [
+            Msg::ProcessStart {
+                pid: 11,
+                time: 185,
+                image: "other.exe".into(),
+            },
+            row(RegOp::SetValue, 11, 190, k, Some("o"), 4, &[0; 4]),
+        ];
+        assert_eq!(
+            flush(&mut conn, 1, &mut procs, &mut keys, &batch, &mut chain).unwrap(),
+            1
+        );
+
+        // timestamp は 1601 年なので保持期間 7 日で消え、アンカーが進む。
+        // ただし最新の行 (id 9) は id が 1 に巻き戻らないよう残す
         assert_eq!(apply_retention(&conn, 7).unwrap(), 7);
         let v = verify(&conn);
-        assert_eq!((v.checked, v.anchor_id, v.head), (0, 8, chain));
-        let left: i64 = conn
+        assert_eq!(
+            (v.checked, v.anchor_id, v.broken.is_none(), v.head),
+            (1, 8, true, chain)
+        );
+        // 残るのは id 9 とその参照先だけ (pid 9 のプロセスと新しいキー名は消える)
+        let left: (String, String, i64) = conn
             .query_row(
-                "SELECT (SELECT count(*) FROM reg_events) + (SELECT count(*) FROM processes) + (SELECT count(*) FROM keys)",
+                "SELECT (SELECT group_concat(id) FROM reg_events),
+                        (SELECT group_concat(pid) FROM processes),
+                        (SELECT count(*) FROM keys)",
                 [],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .unwrap();
-        assert_eq!(left, 0);
+        assert_eq!(left, ("9".into(), "11".into(), 1));
+
+        // 保持期間でプロセスの行が消えた後も同じプロセスが書き込む: 覚えていた id を忘れて入れ直す
+        // (忘れないと外部キー違反でバッチごと失敗し続ける)
+        procs.forget_rows();
+        keys.cache.clear();
+        let batch = [row(RegOp::SetValue, 9, 200, k, Some("x"), 4, &[0; 4])];
+        assert_eq!(
+            flush(&mut conn, 1, &mut procs, &mut keys, &batch, &mut chain).unwrap(),
+            1
+        );
+        let v = verify(&conn);
+        assert_eq!(
+            (v.checked, v.head_id, v.broken.is_none(), v.head),
+            (2, 10, true, chain)
+        );
         drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
     }

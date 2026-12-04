@@ -123,6 +123,9 @@ pub fn move_anchor(conn: &Connection, table: &str, upto: i64) -> rusqlite::Resul
 
 /// 保持期間を過ぎた行を、id の小さい順に「最初のまだ新しい行」の手前まで消す (チェーンが先頭から途切れないように)。
 /// 1 回に `chunk` 行ずつ、アンカーを進めてから消す。消した行数を返す。
+///
+/// 最新の 1 行は古くても残す。id は `INTEGER PRIMARY KEY` (max(id) + 1 で振られる) なので、
+/// 全部消すと次の行の id が 1 に戻ってアンカーより小さくなり、検証の対象から外れてしまうため。
 pub fn delete_expired_prefix(
     conn: &Connection,
     table: &str,
@@ -130,12 +133,17 @@ pub fn delete_expired_prefix(
     chunk: i64,
 ) -> rusqlite::Result<u64> {
     let mut total = 0u64;
+    let newest: i64 = conn.query_row(
+        &format!("SELECT coalesce(max(id), 0) FROM {table}"),
+        [],
+        |r| r.get(0),
+    )?;
     loop {
         let rows: Vec<(i64, i64)> = conn
             .prepare_cached(&format!(
-                "SELECT id, timestamp FROM {table} ORDER BY id LIMIT ?1"
+                "SELECT id, timestamp FROM {table} WHERE id < ?2 ORDER BY id LIMIT ?1"
             ))?
-            .query_map([chunk], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .query_map([chunk, newest], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_, _>>()?;
         let expired = rows.iter().take_while(|(_, ts)| *ts < cutoff).count();
         let Some(&(end, _)) = expired.checked_sub(1).and_then(|i| rows.get(i)) else {

@@ -597,12 +597,20 @@ impl Record {
     }
 
     /// 状態を書いてリングに積む。つないだレコード (消える値) を先に積む。
+    /// つながりは最大 SNAPSHOT_MAX_VALUES 個あるので、再帰せずループで辿る (カーネルスタックは 24KB ほどしかない)。
     fn commit(mut self, status: NTSTATUS, with_chain: bool) {
-        if let Some(next) = self.take_next()
-            && with_chain
-        {
-            next.commit(status, true);
+        let mut next = self.take_next();
+        while let Some(mut r) = next {
+            next = r.take_next();
+            if with_chain {
+                r.push_with(status);
+            }
+            // r はここで解放される
         }
+        self.push_with(status);
+    }
+
+    fn push_with(&mut self, status: NTSTATUS) {
         self.header().status = status;
         let size = self.header().size as usize;
         unsafe { push(self.body(), size) };
@@ -719,17 +727,20 @@ unsafe fn snapshot_values(object: PVOID, key: Option<&WStr>) -> (Option<Record>,
     let class = _KEY_VALUE_INFORMATION_CLASS::KeyValueFullInformation;
     let mut head: Option<Record> = None;
     let mut total = 0usize;
+    // 読めなかった (大きすぎる・確保できない) 値があれば「途中まで」と印を付ける
+    let mut skipped = false;
     let name_offset = core::mem::offset_of!(KEY_VALUE_FULL_INFORMATION, Name);
     for index in 0..SNAPSHOT_MAX_VALUES {
         let mut needed = 0u32;
         let status =
             unsafe { ZwEnumerateValueKey(h.0, index, class, ptr::null_mut(), 0, &mut needed) };
         if status == STATUS_NO_MORE_ENTRIES {
-            return (head, false);
+            return (head, skipped);
         }
         let Some((buf, ret)) =
             (unsafe { query_sized(|p, len, r| ZwEnumerateValueKey(h.0, index, class, p, len, r)) })
         else {
+            skipped = true;
             continue;
         };
         let info = unsafe { &*buf.p.cast::<KEY_VALUE_FULL_INFORMATION>() };
@@ -738,7 +749,10 @@ unsafe fn snapshot_values(object: PVOID, key: Option<&WStr>) -> (Option<Record>,
         let data_len = (info.DataLength as usize).min(ret.saturating_sub(off));
         let name_chars = (name_bytes / 2).min(REG_MAX_VALUE_NAME);
         let name_buf = unsafe { Pool::alloc(POOL_FLAG_PAGED, name_chars * 2) };
-        let Some(name_buf) = name_buf else { continue };
+        let Some(name_buf) = name_buf else {
+            skipped = true;
+            continue;
+        };
         unsafe {
             ptr::copy_nonoverlapping(buf.p.add(name_offset), name_buf.p, name_chars * 2);
         }
@@ -770,6 +784,8 @@ unsafe fn snapshot_values(object: PVOID, key: Option<&WStr>) -> (Option<Record>,
         } {
             rec.set_next(head.take());
             head = Some(rec);
+        } else {
+            skipped = true;
         }
         if total >= SNAPSHOT_MAX_BYTES {
             return (head, true);
@@ -787,7 +803,7 @@ unsafe fn snapshot_values(object: PVOID, key: Option<&WStr>) -> (Option<Record>,
             &mut needed,
         )
     } != STATUS_NO_MORE_ENTRIES;
-    (head, more)
+    (head, more || skipped)
 }
 
 /// 値の書き込み・削除の pre: 名前を写し、今の値を読んでからレコードを作る
