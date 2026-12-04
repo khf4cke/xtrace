@@ -170,6 +170,9 @@ struct App {
     export_rx: Option<Receiver<Result<(PathBuf, xtrace_pcap::ExportStats), String>>>,
     /// 書き出しの結果 (表示する文, 書いたファイル)
     export_msg: Option<(String, Option<PathBuf>)>,
+    /// 「通信」タブで選んだ相手 (名前か IP) と、その詳しい情報 (読み込み中は None)
+    peer: Option<(String, Option<Result<String, String>>)>,
+    peer_rx: Option<Receiver<(String, Result<String, String>)>>,
 }
 
 impl App {
@@ -209,6 +212,8 @@ impl App {
             found_kind: None,
             export_rx: None,
             export_msg: None,
+            peer: None,
+            peer_rx: None,
         };
         app.reload(None);
         app
@@ -330,6 +335,16 @@ impl App {
                 Err(e) => (format!("書き出せませんでした: {e}"), None),
             });
         }
+        if let Some(rx) = &self.peer_rx
+            && let Ok((target, r)) = rx.try_recv()
+        {
+            self.peer_rx = None;
+            if let Some((t, info)) = &mut self.peer
+                && *t == target
+            {
+                *info = Some(r);
+            }
+        }
         if let Some((g, rx)) = &self.find_rx
             && let Ok(r) = rx.try_recv()
         {
@@ -341,6 +356,7 @@ impl App {
             || self.hist_rx.is_some()
             || self.find_rx.is_some()
             || self.export_rx.is_some()
+            || self.peer_rx.is_some()
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
@@ -1132,17 +1148,99 @@ impl App {
                 }
             }
         });
-        match self.list_mode {
+        // 相手を選んでいたら、一覧は上半分にして下に詳しい情報を出す
+        let max_h = if self.peer.is_some() {
+            (ui.available_height() * 0.45).max(120.0)
+        } else {
+            800.0
+        };
+        let selected = self.peer.as_ref().map(|(t, _)| t.clone());
+        let picked = match self.list_mode {
             ListMode::Grouped => {
                 let hosts =
                     data::group_hosts(&flows.iter().map(|f| (*f).clone()).collect::<Vec<_>>());
-                if let Some(name) = hosts_table(ui, &hosts) {
-                    // 相手をクリック → その相手との通信を時系列で
-                    self.list_mode = ListMode::Timeline;
-                    self.filter = name;
-                }
+                hosts_table(ui, &hosts, max_h, selected.as_deref())
             }
-            ListMode::Timeline => flows_table(ui, &flows),
+            ListMode::Timeline => flows_table(ui, &flows, max_h, selected.as_deref()),
+        };
+        if let Some(t) = picked {
+            if selected.as_deref() == Some(t.as_str()) {
+                self.peer = None;
+            } else {
+                self.load_peer(ui.ctx(), t);
+            }
+        }
+        self.peer_panel(ui);
+    }
+
+    /// 相手 (名前か IP) について network.db に分かっていることを別スレッドで読む
+    fn load_peer(&mut self, ctx: &egui::Context, target: String) {
+        let Some(snap) = &self.snap else { return };
+        let db = snap.dir.join("network.db");
+        self.peer = Some((target.clone(), None));
+        let (tx, rx) = channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let r = data::peer_report(&db, &target);
+            let _ = tx.send((target, r));
+            ctx.request_repaint();
+        });
+        self.peer_rx = Some(rx);
+    }
+
+    /// 選んだ相手の詳しい情報 (DNS の各レコード・IP の持ち主・TLS 証明書・通信したプロセス)
+    fn peer_panel(&mut self, ui: &mut Ui) {
+        let Some((target, info)) = &self.peer else {
+            return;
+        };
+        ui.separator();
+        let (mut close, mut timeline) = (false, false);
+        ui.horizontal(|ui| {
+            ui.strong(format!("相手の詳しい情報: {target}"))
+                .on_hover_text(
+                    "DNS の応答 (Windows が受け取ったものと xtrace が問い合わせたもの)、\n\
+                     IP アドレスの持ち主 (RDAP)、TLS の証明書、この相手と通信したプロセス。\n\
+                     どのプロセスの通信かに関係なく、記録全体から集める",
+                );
+            if self.list_mode == ListMode::Grouped
+                && ui.small_button("この相手との通信を時系列で").clicked()
+            {
+                timeline = true;
+            }
+            if let Some(Ok(t)) = info
+                && ui.small_button("コピー").clicked()
+            {
+                ui.ctx().copy_text(t.clone());
+            }
+            if ui.small_button("閉じる").clicked() {
+                close = true;
+            }
+        });
+        match info {
+            None => {
+                ui.spinner();
+            }
+            Some(Err(e)) => {
+                ui.label(RichText::new(e).weak());
+            }
+            Some(Ok(t)) => {
+                egui::ScrollArea::both()
+                    .id_salt("peer")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(t).monospace())
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                        );
+                    });
+            }
+        }
+        if timeline {
+            self.list_mode = ListMode::Timeline;
+            self.filter = target.clone();
+        }
+        if close {
+            self.peer = None;
         }
     }
 
@@ -1181,8 +1279,13 @@ impl App {
     }
 }
 
-/// 相手ごとの通信。相手をクリックしたらその名前を返す
-fn hosts_table(ui: &mut Ui, rows: &[data::Host]) -> Option<String> {
+/// 相手ごとの通信。相手をクリックしたらその名前 (無ければ IP) を返す
+fn hosts_table(
+    ui: &mut Ui,
+    rows: &[data::Host],
+    max_h: f32,
+    selected: Option<&str>,
+) -> Option<String> {
     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
     ui.style_mut().interaction.selectable_labels = false;
     if rows.is_empty() {
@@ -1194,6 +1297,7 @@ fn hosts_table(ui: &mut Ui, rows: &[data::Host]) -> Option<String> {
         .striped(true)
         .resizable(true)
         .sense(egui::Sense::click())
+        .max_scroll_height(max_h)
         .column(Column::initial(240.0).clip(true))
         .column(Column::initial(150.0).clip(true))
         .column(Column::initial(100.0).clip(true))
@@ -1221,6 +1325,7 @@ fn hosts_table(ui: &mut Ui, rows: &[data::Host]) -> Option<String> {
         .body(|body| {
             body.rows(18.0, rows.len(), |mut row| {
                 let h = &rows[row.index()];
+                row.set_selected(selected == Some(h.name.as_str()));
                 row.col(|ui| {
                     let t = RichText::new(&h.name).monospace();
                     ui.label(if h.unnamed { t.weak() } else { t })
@@ -1258,17 +1363,26 @@ fn hosts_table(ui: &mut Ui, rows: &[data::Host]) -> Option<String> {
     picked
 }
 
-/// 通信を時系列で
-fn flows_table(ui: &mut Ui, rows: &[&data::NetFlow]) {
+/// 通信を時系列で。行をクリックしたら相手の IP を返す
+fn flows_table(
+    ui: &mut Ui,
+    rows: &[&data::NetFlow],
+    max_h: f32,
+    selected: Option<&str>,
+) -> Option<String> {
     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+    ui.style_mut().interaction.selectable_labels = false;
     if rows.is_empty() {
         ui.label(RichText::new("ありません").weak());
-        return;
+        return None;
     }
+    let mut picked = None;
     let weak = ui.visuals().weak_text_color();
     TableBuilder::new(ui)
         .striped(true)
         .resizable(true)
+        .sense(egui::Sense::click())
+        .max_scroll_height(max_h)
         .column(Column::exact(170.0))
         .column(Column::exact(36.0))
         .column(Column::exact(50.0))
@@ -1298,6 +1412,7 @@ fn flows_table(ui: &mut Ui, rows: &[&data::NetFlow]) {
         .body(|body| {
             body.rows(18.0, rows.len(), |mut row| {
                 let f = rows[row.index()];
+                row.set_selected(selected == Some(f.remote_addr.as_str()));
                 row.col(|ui| {
                     ui.label(&f.time);
                 });
@@ -1354,8 +1469,12 @@ fn flows_table(ui: &mut Ui, rows: &[&data::NetFlow]) {
                     }
                     ui.label(&s).on_hover_text(&s);
                 });
+                if row.response().clicked() {
+                    picked = Some(f.remote_addr.clone());
+                }
             });
         });
+    picked
 }
 
 /// 操作の種類ごとの件数を横棒で

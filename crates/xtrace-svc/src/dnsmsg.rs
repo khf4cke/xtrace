@@ -1,6 +1,6 @@
 //! DNS のメッセージ (RFC 1035) を読む・問い合わせを作る。dig の ANSWER / AUTHORITY / ADDITIONAL に当たるものを取り出す。
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 /// 応答の 1 レコード
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -295,59 +295,7 @@ pub fn build_query(id: u16, name: &str, qtype: u16) -> Vec<u8> {
     m
 }
 
-/// 逆引きの名前 (1.2.3.4 → 4.3.2.1.in-addr.arpa)
-pub fn ptr_name(ip: IpAddr) -> String {
-    match ip {
-        IpAddr::V4(a) => {
-            let o = a.octets();
-            format!("{}.{}.{}.{}.in-addr.arpa", o[3], o[2], o[1], o[0])
-        }
-        IpAddr::V6(a) => {
-            let mut s = String::new();
-            for b in a.octets().iter().rev() {
-                s.push_str(&format!("{:x}.{:x}.", b & 0xf, b >> 4));
-            }
-            s + "ip6.arpa"
-        }
-    }
-}
-
-/// レコードの型の名前
-pub fn type_name(t: u16) -> String {
-    match t {
-        1 => "A",
-        2 => "NS",
-        5 => "CNAME",
-        6 => "SOA",
-        12 => "PTR",
-        15 => "MX",
-        16 => "TXT",
-        28 => "AAAA",
-        33 => "SRV",
-        39 => "DNAME",
-        41 => "OPT",
-        64 => "SVCB",
-        65 => "HTTPS",
-        257 => "CAA",
-        255 => "ANY",
-        _ => return format!("TYPE{t}"),
-    }
-    .into()
-}
-
-/// rcode の名前
-pub fn rcode_name(r: u8) -> String {
-    match r {
-        0 => "NOERROR",
-        1 => "FORMERR",
-        2 => "SERVFAIL",
-        3 => "NXDOMAIN",
-        4 => "NOTIMP",
-        5 => "REFUSED",
-        _ => return format!("RCODE{r}"),
-    }
-    .into()
-}
+pub use xtrace_pcap::peer::ptr_name;
 
 #[cfg(test)]
 mod tests {

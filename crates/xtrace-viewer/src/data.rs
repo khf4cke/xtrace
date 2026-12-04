@@ -1204,6 +1204,32 @@ pub fn bytes(b: i64) -> String {
     }
 }
 
+/// 通信の相手 (名前か IP) について network.db に分かっていることを dig のような文章にする
+pub fn peer_report(db: &Path, target: &str) -> Result<String, String> {
+    let c = open(db).map_err(|e| format!("network.db: {e}"))?;
+    let has_peer_tables = c
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'dns_records'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .is_some();
+    if !has_peer_tables {
+        return Err(
+            "この記録には相手の詳しい情報がありません (N7 より前の版の xtrace-svc で記録したもの)"
+                .into(),
+        );
+    }
+    let sql = format!("SELECT {}", local_time("?1", false));
+    let time = |ft: i64| -> String {
+        c.query_row(&sql, [ft], |r| r.get(0))
+            .unwrap_or_else(|_| ft.to_string())
+    };
+    xtrace_pcap::peer::report(&c, target, &time).map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

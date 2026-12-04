@@ -328,37 +328,6 @@ pub fn parse_cert(der: &[u8]) -> Option<CertInfo> {
     Some(info)
 }
 
-/// 暗号スイートの名前 (よく見るものだけ。他は 0x....)
-pub fn cipher_name(c: u16) -> String {
-    match c {
-        0x1301 => "TLS_AES_128_GCM_SHA256",
-        0x1302 => "TLS_AES_256_GCM_SHA384",
-        0x1303 => "TLS_CHACHA20_POLY1305_SHA256",
-        0xc02b => "ECDHE-ECDSA-AES128-GCM-SHA256",
-        0xc02c => "ECDHE-ECDSA-AES256-GCM-SHA384",
-        0xc02f => "ECDHE-RSA-AES128-GCM-SHA256",
-        0xc030 => "ECDHE-RSA-AES256-GCM-SHA384",
-        0xcca8 => "ECDHE-RSA-CHACHA20-POLY1305",
-        0xcca9 => "ECDHE-ECDSA-CHACHA20-POLY1305",
-        0x009c => "AES128-GCM-SHA256",
-        0x009d => "AES256-GCM-SHA384",
-        _ => return format!("0x{c:04x}"),
-    }
-    .into()
-}
-
-/// TLS のバージョンの名前
-pub fn version_name(v: u16) -> String {
-    match v {
-        0x0301 => "TLS 1.0",
-        0x0302 => "TLS 1.1",
-        0x0303 => "TLS 1.2",
-        0x0304 => "TLS 1.3",
-        _ => return format!("0x{v:04x}"),
-    }
-    .into()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
