@@ -9,6 +9,7 @@
 mod data;
 mod diagram;
 mod graph;
+mod search;
 mod timeline;
 
 use std::{
@@ -93,6 +94,8 @@ enum View {
     Graph,
     /// 時間軸
     Timeline,
+    /// 4 つの DB の横断検索
+    Search,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -153,6 +156,14 @@ struct App {
     /// ツリーに出す行 (プロセス番号, 深さ)。展開・検索が変わったら作り直す
     rows: Vec<(usize, usize)>,
     rows_dirty: bool,
+    /// 横断検索の検索語と、探す DB
+    find: String,
+    find_scope: search::Scope,
+    /// 結果 (検索した時の generation)。読み直すとプロセスの番号が変わるので捨てる
+    found: Option<(u64, Arc<search::Results>)>,
+    find_rx: Option<(u64, Receiver<search::Results>)>,
+    /// 結果を種類で絞る
+    found_kind: Option<search::HitKind>,
 }
 
 impl App {
@@ -185,6 +196,11 @@ impl App {
             scroll_diagram: false,
             rows: Vec::new(),
             rows_dirty: true,
+            find: String::new(),
+            find_scope: search::Scope::default(),
+            found: None,
+            find_rx: None,
+            found_kind: None,
         };
         app.reload(None);
         app
@@ -286,7 +302,17 @@ impl App {
             self.hist = Some((*g, Arc::new(h)));
             self.hist_rx = None;
         }
-        if self.loading.is_some() || self.detail_rx.is_some() || self.hist_rx.is_some() {
+        if let Some((g, rx)) = &self.find_rx
+            && let Ok(r) = rx.try_recv()
+        {
+            self.found = Some((*g, Arc::new(r)));
+            self.find_rx = None;
+        }
+        if self.loading.is_some()
+            || self.detail_rx.is_some()
+            || self.hist_rx.is_some()
+            || self.find_rx.is_some()
+        {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
     }
@@ -552,13 +578,165 @@ impl App {
             ui.selectable_value(&mut self.view, View::Detail, "プロセスの詳細");
             ui.selectable_value(&mut self.view, View::Graph, "親子関係の全体図");
             ui.selectable_value(&mut self.view, View::Timeline, "時間軸");
+            ui.selectable_value(&mut self.view, View::Search, "横断検索");
         });
         ui.separator();
         match self.view {
             View::Detail => self.details(ui),
             View::Graph => self.graph_view(ui),
             View::Timeline => self.timeline_view(ui),
+            View::Search => self.search_view(ui),
         }
+    }
+
+    fn start_search(&mut self, ctx: &egui::Context) {
+        let Some(snap) = self.snap.clone() else {
+            return;
+        };
+        let (q, scope, g) = (self.find.clone(), self.find_scope, self.generation);
+        let (tx, rx) = channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(search::search(&snap.dir, &snap, &q, scope));
+            ctx.request_repaint();
+        });
+        self.find_rx = Some((g, rx));
+        self.found_kind = None;
+    }
+
+    /// 横断検索: 4 つの DB からパス・キー・値・ハッシュ・署名者などで探し、プロセスと対象ごとに並べる
+    fn search_view(&mut self, ui: &mut Ui) {
+        let Some(snap) = self.snap.clone() else {
+            ui.centered_and_justified(|ui| ui.spinner());
+            return;
+        };
+        let mut go = false;
+        ui.horizontal(|ui| {
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut self.find)
+                    .hint_text("パス・キー・値・SHA-256・署名者・コマンドライン (部分一致)")
+                    .desired_width(420.0),
+            );
+            go |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            go |= ui
+                .add_enabled(
+                    !self.find.trim().is_empty() && self.find_rx.is_none(),
+                    egui::Button::new("検索"),
+                )
+                .clicked();
+            ui.separator();
+            let s = &mut self.find_scope;
+            ui.checkbox(&mut s.processes, "プロセス");
+            ui.checkbox(&mut s.files, "ファイル");
+            ui.checkbox(&mut s.registry, "レジストリ");
+            ui.checkbox(&mut s.images, "DLL");
+            if self.find_rx.is_some() {
+                ui.spinner();
+                ui.label("検索中…");
+            }
+        });
+        ui.label(
+            RichText::new(format!(
+                r"表示期間 ({}) の記録から探す。大文字・小文字は区別しない。C:\... の形のパスは \Device\... でも探す",
+                self.range.label()
+            ))
+            .small()
+            .weak(),
+        );
+        if go && !self.find.trim().is_empty() && self.find_rx.is_none() {
+            self.start_search(ui.ctx());
+        }
+        // 読み直した後の結果はプロセスの番号が合わないので出さない
+        let Some(res) = self
+            .found
+            .as_ref()
+            .filter(|(g, _)| *g == self.generation)
+            .map(|(_, r)| r.clone())
+        else {
+            if self.found.is_some() && self.find_rx.is_none() {
+                ui.label(RichText::new("読み直したので、もう一度検索してください").weak());
+            }
+            return;
+        };
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!(
+                "「{}」: {} 件 ({:.1} 秒)",
+                res.query,
+                res.hits.len(),
+                res.elapsed.as_secs_f32()
+            ));
+            ui.separator();
+            if ui
+                .selectable_label(self.found_kind.is_none(), "すべて")
+                .clicked()
+            {
+                self.found_kind = None;
+            }
+            for k in [
+                search::HitKind::Process,
+                search::HitKind::File,
+                search::HitKind::Registry,
+                search::HitKind::Image,
+            ] {
+                let n = res.hits.iter().filter(|h| h.kind == k).count();
+                if n == 0 {
+                    continue;
+                }
+                let more = if res.truncated.contains(&k) { "+" } else { "" };
+                if ui
+                    .selectable_label(
+                        self.found_kind == Some(k),
+                        format!("{} {n}{more}", k.label()),
+                    )
+                    .clicked()
+                {
+                    self.found_kind = Some(k);
+                }
+            }
+        });
+        for w in &res.warnings {
+            ui.colored_label(ui.visuals().warn_fg_color, format!("読めませんでした: {w}"));
+        }
+        if !res.truncated.is_empty() {
+            ui.label(
+                RichText::new(format!(
+                    "多すぎる種類は {} 件まで (回数の多い順)。語を足して絞ってください",
+                    search::HIT_LIMIT
+                ))
+                .weak(),
+            );
+        }
+        let rows: Vec<&search::Hit> = res
+            .hits
+            .iter()
+            .filter(|h| self.found_kind.is_none_or(|k| h.kind == k))
+            .collect();
+        if let Some(h) = hits_table(ui, &rows) {
+            self.open_hit(&snap, &h, ui.ctx());
+        }
+    }
+
+    /// 検索結果の行から、そのプロセスの詳細の該当する一覧へ
+    fn open_hit(&mut self, snap: &Snapshot, h: &search::Hit, ctx: &egui::Context) {
+        let Some(i) = h.proc_ else { return };
+        if i >= snap.procs.len() {
+            return;
+        }
+        self.select(i, ctx);
+        self.view = View::Detail;
+        self.list_mode = ListMode::Grouped;
+        self.tab = match h.kind {
+            search::HitKind::Process => Tab::Diagram,
+            search::HitKind::File => Tab::Files,
+            search::HitKind::Registry => Tab::Registry,
+            search::HitKind::Image => Tab::Modules,
+        };
+        self.filter = if h.kind == search::HitKind::Process {
+            String::new()
+        } else {
+            h.target.clone()
+        };
     }
 
     fn graph_view(&mut self, ui: &mut Ui) {
@@ -990,6 +1168,72 @@ fn ops_table(ui: &mut Ui, what: &str, rows: &[&Op]) {
                 });
             });
         });
+}
+
+/// 横断検索の結果。行をクリックしたらその行を返す
+fn hits_table(ui: &mut Ui, rows: &[&search::Hit]) -> Option<search::Hit> {
+    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+    // 文字を選べるラベルはクリックを取ってしまうので、行のクリックに回す
+    ui.style_mut().interaction.selectable_labels = false;
+    if rows.is_empty() {
+        ui.label(RichText::new("見つかりませんでした").weak());
+        return None;
+    }
+    let danger = ui.visuals().error_fg_color;
+    let mut picked = None;
+    TableBuilder::new(ui)
+        .striped(true)
+        .resizable(true)
+        .sense(egui::Sense::click())
+        .column(Column::exact(64.0))
+        .column(Column::initial(160.0).clip(true))
+        .column(Column::initial(400.0).clip(true))
+        .column(Column::initial(220.0).clip(true))
+        .column(Column::auto().at_least(40.0))
+        .column(Column::remainder().at_least(170.0))
+        .header(20.0, |mut h| {
+            for t in ["種類", "プロセス", "対象", "内容", "回数", "最初"] {
+                h.col(|ui| {
+                    ui.strong(t);
+                });
+            }
+        })
+        .body(|body| {
+            body.rows(18.0, rows.len(), |mut row| {
+                let h = rows[row.index()];
+                row.col(|ui| {
+                    ui.label(h.kind.label());
+                });
+                row.col(|ui| {
+                    let t = RichText::new(&h.process);
+                    ui.label(if h.proc_.is_some() { t } else { t.weak() })
+                        .on_hover_text(if h.proc_.is_some() {
+                            "クリックでプロセスの詳細へ"
+                        } else {
+                            "表示中の一覧に無いプロセス"
+                        });
+                });
+                row.col(|ui| {
+                    let t = RichText::new(&h.target).monospace();
+                    ui.label(if h.failed { t.color(danger) } else { t })
+                        .on_hover_text(&h.target);
+                });
+                row.col(|ui| {
+                    ui.label(&h.what).on_hover_text(&h.what);
+                });
+                row.col(|ui| {
+                    ui.label(h.count.to_string());
+                });
+                row.col(|ui| {
+                    ui.label(&h.first)
+                        .on_hover_text(format!("最初 {}\n最後 {}", h.first, h.last));
+                });
+                if row.response().clicked() {
+                    picked = Some(h.clone());
+                }
+            });
+        });
+    picked
 }
 
 /// 読み込んだイメージの一覧 (最初の読み込みの順)
