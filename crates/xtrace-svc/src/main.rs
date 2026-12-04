@@ -8,6 +8,7 @@ mod enrich;
 mod filedb;
 mod imagedb;
 mod log;
+mod netdb;
 mod recorder;
 mod regdb;
 mod regval;
@@ -32,6 +33,8 @@ const DEFAULT_REG_DB: &str = r"C:\ProgramData\xtrace\registry.db";
 const DEFAULT_REG_RETENTION_DAYS: u32 = 7;
 const DEFAULT_IMAGE_DB: &str = r"C:\ProgramData\xtrace\images.db";
 const DEFAULT_IMAGE_RETENTION_DAYS: u32 = 7;
+const DEFAULT_NET_DB: &str = r"C:\ProgramData\xtrace\network.db";
+const DEFAULT_NET_RETENTION_DAYS: u32 = 7;
 const SERVICE_LOG: &str = r"C:\ProgramData\xtrace\xtrace-svc.log";
 
 /// コンソール実行時の停止フラグ (Ctrl+C で立つ)
@@ -43,6 +46,7 @@ enum Command {
     ShowFiles(u32),
     ShowReg(u32),
     ShowImages(u32),
+    ShowNet(u32),
     Verify,
     Install,
     Uninstall,
@@ -67,6 +71,9 @@ struct Args {
     no_image_db: bool,
     image_retention_days: Option<u32>,
     net_events: Option<String>,
+    net_db: Option<PathBuf>,
+    no_net_db: bool,
+    net_retention_days: Option<u32>,
 }
 
 fn main() {
@@ -96,6 +103,14 @@ fn main() {
     let image_retention_days = args
         .image_retention_days
         .unwrap_or(DEFAULT_IMAGE_RETENTION_DAYS);
+    let net_db = (!args.no_net_db).then(|| {
+        args.net_db
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB))
+    });
+    let net_retention_days = args
+        .net_retention_days
+        .unwrap_or(DEFAULT_NET_RETENTION_DAYS);
 
     let code =
         match args.command {
@@ -145,6 +160,19 @@ fn main() {
                     }
                 }
             }
+            Command::ShowNet(n) => {
+                let path = args
+                    .net_db
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB));
+                match netdb::show_recent(&path, n) {
+                    Ok(()) => 0,
+                    Err(e) => {
+                        eprintln!("failed to read {}: {e}", path.display());
+                        1
+                    }
+                }
+            }
             Command::Verify => verify_all(&[
                 (db.clone(), "process_events", db::VERIFY_SELECT),
                 (
@@ -168,6 +196,13 @@ fn main() {
                     "image_loads",
                     imagedb::VERIFY_SELECT,
                 ),
+                (
+                    args.net_db
+                        .clone()
+                        .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB)),
+                    "flows",
+                    netdb::VERIFY_SELECT,
+                ),
             ]),
             Command::Install => {
                 // DB とログの置き場所を先に作ってアクセス権を絞る
@@ -177,6 +212,7 @@ fn main() {
                     file_db.as_deref(),
                     reg_db.as_deref(),
                     image_db.as_deref(),
+                    net_db.as_deref(),
                 ]
                 .into_iter()
                 .flatten()
@@ -229,6 +265,18 @@ fn main() {
                                 OsString::from(d.to_string()),
                             ]
                         }))
+                        .chain(
+                            args.net_db.iter().flat_map(|p| {
+                                [OsString::from("--net-db"), p.clone().into_os_string()]
+                            }),
+                        )
+                        .chain(args.no_net_db.then(|| OsString::from("--no-net-db")))
+                        .chain(args.net_retention_days.iter().flat_map(|d| {
+                            [
+                                OsString::from("--net-retention-days"),
+                                OsString::from(d.to_string()),
+                            ]
+                        }))
                         .collect();
                 report(service::install(launch))
             }
@@ -251,6 +299,8 @@ fn main() {
                     image_db,
                     image_retention_days,
                     net_events: None,
+                    net_db,
+                    net_retention_days,
                 };
                 match service::run_dispatcher(opts) {
                     Ok(()) => 0,
@@ -277,6 +327,8 @@ fn main() {
                     image_db,
                     image_retention_days,
                     net_events: args.net_events.clone(),
+                    net_db,
+                    net_retention_days,
                 };
                 match recorder::run(&opts, &CONSOLE_STOP) {
                     Ok(()) => 0,
@@ -363,6 +415,9 @@ fn parse_args() -> Args {
         no_image_db: false,
         image_retention_days: None,
         net_events: None,
+        net_db: None,
+        no_net_db: false,
+        net_retention_days: None,
     };
     match it.peek().map(String::as_str) {
         Some("install") => {
@@ -454,6 +509,28 @@ fn parse_args() -> Args {
                         .unwrap_or_else(|| usage("--image-retention-days needs a number")),
                 )
             }
+            "--net-db" => {
+                args.net_db = Some(
+                    it.next()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| usage("--net-db needs a path")),
+                )
+            }
+            "--no-net-db" => args.no_net_db = true,
+            "--net-retention-days" => {
+                args.net_retention_days = Some(
+                    it.next()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or_else(|| usage("--net-retention-days needs a number")),
+                )
+            }
+            "--show-net" => {
+                args.command = Command::ShowNet(
+                    it.next()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or_else(|| usage("--show-net needs a count")),
+                )
+            }
             "--show-images" => {
                 args.command = Command::ShowImages(
                     it.next()
@@ -514,7 +591,10 @@ fn usage(msg: &str) -> ! {
         "       xtrace-svc --show-images N [--image-db PATH]        show recent image (exe/DLL/driver) loads"
     );
     eprintln!(
-        "       xtrace-svc --verify [--db P] [--file-db P] [--reg-db P] [--image-db P] check hash chains of all DBs"
+        "       xtrace-svc --show-net N [--net-db PATH]             show recent network flows"
+    );
+    eprintln!(
+        "       xtrace-svc --verify [--db P] [--file-db P] [--reg-db P] [--image-db P] [--net-db P] check hash chains of all DBs"
     );
     eprintln!(
         "       xtrace-svc install [OPTIONS]                        register Windows service"
@@ -536,6 +616,11 @@ fn usage(msg: &str) -> ! {
     eprintln!(
         "         --image-retention-days N  delete image loads older than N days (default {DEFAULT_IMAGE_RETENTION_DAYS}, 0 = keep)"
     );
+    eprintln!("         --net-db PATH             network flow DB");
+    eprintln!("         --no-net-db               do not record network flows");
+    eprintln!(
+        "         --net-retention-days N    delete network flows older than N days (default {DEFAULT_NET_RETENTION_DAYS}, 0 = keep)"
+    );
     eprintln!(
         "         --file-events [FILTER]    also print file operations whose path contains FILTER"
     );
@@ -549,7 +634,7 @@ fn usage(msg: &str) -> ! {
         "         --net-events [FILTER]     also print network flows whose line contains FILTER (pid, address, port)"
     );
     eprintln!(
-        "data dir: {DATA_DIR} (proclog.db, fileops.db, registry.db, images.db, xtrace-svc.log)"
+        "data dir: {DATA_DIR} (proclog.db, fileops.db, registry.db, images.db, network.db, xtrace-svc.log)"
     );
     std::process::exit(2);
 }

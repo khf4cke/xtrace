@@ -26,6 +26,7 @@ use crate::{
     filedb::FileDbWriter,
     imagedb::ImageDbWriter,
     log,
+    netdb::NetDbWriter,
     regdb::RegDbWriter,
     regval,
 };
@@ -56,6 +57,10 @@ pub struct RunOptions {
     pub image_retention_days: u32,
     /// ネットワーク通信を表示する。値は行の絞り込み (部分一致、大小無視。空なら全部)
     pub net_events: Option<String>,
+    /// ネットワーク通信の保存先 (None なら保存しない)
+    pub net_db: Option<PathBuf>,
+    /// network.db の保持日数 (0 なら消さない)
+    pub net_retention_days: u32,
 }
 
 impl RunOptions {
@@ -72,7 +77,7 @@ impl RunOptions {
     }
 
     fn reads_net(&self) -> bool {
-        self.net_events.is_some()
+        self.net_events.is_some() || self.net_db.is_some()
     }
 }
 
@@ -80,10 +85,10 @@ impl RunOptions {
 pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
     // 負荷が高い時もドライバのリングを先に空けられるよう、受信スレッドは優先度を上げる
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
-    let (device, writer, mut file_db, mut reg_db, mut image_db) =
+    let (device, writer, mut file_db, mut reg_db, mut image_db, mut net_db) =
         open(opts).inspect_err(|e| log!("xtrace-svc: {e}"))?;
     log!(
-        "xtrace-svc {}: connected to {} (protocol v{}), db={}{}{}{}{}",
+        "xtrace-svc {}: connected to {} (protocol v{}), db={}{}{}{}{}{}",
         env!("CARGO_PKG_VERSION"),
         xtrace_common::USER_DEVICE_PATH,
         xtrace_common::PROTOCOL_VERSION,
@@ -110,6 +115,14 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
                 ", image db={} (keep {} days)",
                 p.display(),
                 opts.image_retention_days
+            ))
+            .unwrap_or_default(),
+        opts.net_db
+            .as_ref()
+            .map(|p| format!(
+                ", network db={} (keep {} days)",
+                p.display(),
+                opts.net_retention_days
             ))
             .unwrap_or_default(),
         opts.duration
@@ -185,6 +198,9 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
                 if let Some(i) = &mut image_db {
                     i.push_process(ev);
                 }
+                if let Some(n) = &mut net_db {
+                    n.push_process(ev);
+                }
                 if opts.print {
                     print_event(ev);
                 }
@@ -245,7 +261,13 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
         }
         if net_enabled {
             let print = opts.net_events.as_deref().filter(|_| opts.print);
-            if let Err(e) = drain_net_events(&device, &mut net_buf, print, &mut net_stats) {
+            if let Err(e) = drain_net_events(
+                &device,
+                &mut net_buf,
+                print,
+                net_db.as_mut(),
+                &mut net_stats,
+            ) {
                 log!("read network events failed: {e} (network capture is off)");
                 net_enabled = false;
             }
@@ -302,6 +324,23 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
 
     // デバイスを先に閉じてから DB を閉じる
     drop(device);
+    if let Some(n) = net_db {
+        match n.finish() {
+            Ok(s) => log!(
+                "network: inserted {} in {} batches (session {}), app dropped={}, retention removed={}, flush total={}ms max={}ms, checkpoint total={}ms max={}ms",
+                s.inserted,
+                s.batches,
+                s.session_id,
+                s.app_dropped,
+                s.retention_deleted,
+                s.flush_ms,
+                s.max_flush_ms,
+                s.checkpoint_ms,
+                s.max_checkpoint_ms
+            ),
+            Err(e) => log!("network: failed to close session: {e}"),
+        }
+    }
     if let Some(i) = image_db {
         match i.finish() {
             Ok(s) => log!(
@@ -385,6 +424,7 @@ type Opened = (
     Option<FileDbWriter>,
     Option<RegDbWriter>,
     Option<ImageDbWriter>,
+    Option<NetDbWriter>,
 );
 
 fn open(opts: &RunOptions) -> Result<Opened, String> {
@@ -417,7 +457,14 @@ fn open(opts: &RunOptions) -> Result<Opened, String> {
         ),
         None => None,
     };
-    Ok((device, writer, file_db, reg_db, image_db))
+    let net_db = match &opts.net_db {
+        Some(p) => Some(
+            NetDbWriter::start(p, opts.net_retention_days)
+                .map_err(|e| format!("failed to open database {}: {e}", p.display()))?,
+        ),
+        None => None,
+    };
+    Ok((device, writer, file_db, reg_db, image_db, net_db))
 }
 
 #[derive(Default)]
@@ -842,6 +889,7 @@ fn drain_net_events(
     device: &Device,
     buf: &mut device::EventBuffer<NetEvent>,
     filter: Option<&str>,
+    mut db: Option<&mut NetDbWriter>,
     stats: &mut NetStats,
 ) -> std::io::Result<()> {
     use std::io::Write;
@@ -852,8 +900,14 @@ fn drain_net_events(
         if stats.dropped_at_start.is_none() {
             stats.dropped_at_start = Some(header.dropped_total);
             stats.dropped = header.dropped_total;
+            if let Some(db) = db.as_deref_mut() {
+                db.dropped(header.dropped_total);
+            }
         }
         if header.dropped_total != stats.dropped {
+            if let Some(db) = db.as_deref_mut() {
+                db.dropped(header.dropped_total);
+            }
             log!(
                 "driver dropped {} network events (total {})",
                 header.dropped_total - stats.dropped,
@@ -862,6 +916,9 @@ fn drain_net_events(
             stats.dropped = header.dropped_total;
         }
         for ev in events {
+            if let Some(db) = db.as_deref_mut() {
+                db.push_flow(ev);
+            }
             stats.received += 1;
             let Some(filter) = &filter else { continue };
             let line = format_net_event(ev);
