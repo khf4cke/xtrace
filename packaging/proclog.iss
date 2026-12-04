@@ -30,11 +30,16 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Files]
 Source: "{#StageDir}\proclog-svc.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\proclog-gui.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\ProcLogTestCert.cer"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\driver\*"; DestDir: "{app}\driver"; Flags: ignoreversion
 Source: "{#StageDir}\symbols\*"; DestDir: "{app}\symbols"; Flags: ignoreversion
 Source: "{#StageDir}\common.ps1"; DestDir: "{app}\setup"; Flags: ignoreversion
 Source: "{#StageDir}\setup-actions.ps1"; DestDir: "{app}\setup"; Flags: ignoreversion
+
+; DB のビューア (DB は管理者だけが読めるので、管理者として実行する)
+[Icons]
+Name: "{autoprograms}\proclog ビューア"; Filename: "{app}\proclog-gui.exe"
 
 [CustomMessages]
 japanese.TestSigningOff=テスト署名モードが無効なため、ドライバを読み込めません。%n%nテスト署名モードを有効にしますか? (有効にした後、再起動してからもう一度セットアップを実行してください)

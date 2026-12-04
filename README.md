@@ -10,6 +10,7 @@ Windows のプロセス起動/終了をカーネルドライバで捕捉し、SQ
 | `crates/proclog-common` | ドライバとサービスで共有する `#[repr(C)]` 構造体・IOCTL 定義 (`no_std`) |
 | `crates/proclog-driver` | WDM カーネルドライバ (windows-drivers-rs) |
 | `crates/proclog-svc` | ユーザーモード側 (受信 → SQLite) |
+| `crates/proclog-gui` | DB のビューア (egui)。プロセスの親子ツリーと、各プロセスが操作したファイル・レジストリ |
 | `scripts/` | ビルド・署名、配布パッケージ作成、テスト VM の初期設定 |
 | `packaging/` | インストーラー定義 (`proclog.iss`) と、配布物に入れる PowerShell スクリプト |
 
@@ -42,6 +43,7 @@ Windows のプロセス起動/終了をカーネルドライバで捕捉し、SQ
     アクセス拒否された作成/オープン
   - レジストリ: キー名変更、上書き・削除で消える前の値、キー削除時にそのキーにあった値、アクセス拒否された操作
   - 3 つの DB すべてにハッシュチェーン (改ざん検出) と `--verify`
+- [x] G1: ビューア `proclog-gui.exe` (プロセスの親子ツリー、関係図、プロセスごとのファイル・レジストリ一覧)
 
 ## 配布パッケージを作る (ホスト)
 
@@ -59,6 +61,7 @@ winget install JRSoftware.InnoSetup    # 初回のみ (インストーラーを�
 proclog-0.1.0\
   install.ps1 / uninstall.ps1 / common.ps1 / setup-actions.ps1 (インストーラー用)
   proclog-svc.exe
+  proclog-gui.exe              ビューア
   ProcLogTestCert.cer          テスト証明書 (初回に CN=ProcLog Test Cert を CurrentUser\My に作成)
   driver\proclog_driver.inf / .sys / .cat
   symbols\proclog_driver.pdb   WinDbg 用
@@ -113,6 +116,31 @@ $exe = 'C:\Program Files\proclog\proclog-svc.exe'
 `--db` / `--file-db PATH` / `--no-file-db` / `--file-retention-days N` (既定 7、0 で消さない) /
 `--reg-db PATH` / `--no-reg-db` / `--reg-retention-days N` (既定 7) で変更できる。
 `install` に付けるとサービスの起動引数に入る。
+
+### ビューア (proclog-gui)
+
+スタートメニューの「proclog ビューア」、または `C:\Program Files\proclog\proclog-gui.exe [DB のフォルダ]`
+(既定 `C:\ProgramData\proclog`)。DB は管理者だけが読めるので、リリース版は管理者として起動する (UAC が出る)。
+DB は読み取り専用で開くので、サービスが動いたままでよい。
+
+- 上: DB のフォルダ、表示期間 (直近 1 時間 / 24 時間 / 7 日 / 全期間)、検索 (名前・PID・コマンドライン)
+- 左「ツリー」: プロセスの親子ツリー。`F` はファイル操作、`R` はレジストリ操作の件数 (表示期間内)。
+  灰色は終了済み。親が表示期間より前に起動していても、ツリーがつながるよう親を読み足す。
+  左「操作の多い順」: 操作のあったプロセスを件数順に平らに並べる (「子孫も含めて数える」で子孫の分も足す)
+- 右「関係図」: 選んだプロセスの先祖 → 本人 (青) → 子孫の木。赤枠は管理者 (昇格済み)。
+  ノードをクリックするとそのプロセスに移る。子孫は 400 個まで
+- 右「操作の対象」: 操作の種類ごとの件数の棒グラフと、本人がよく操作したファイル (青)・レジストリキー (橙) を
+  各 15 個まで線でつないだ図 (線の太さ = 回数)。対象をクリックすると、その対象の操作を時系列で出す
+- 右「ファイル」「レジストリ」: 対象ごと (操作回数の多い順、使った操作の種類、最初・最後の時刻) と
+  時系列 (1 件ずつ、値・前の値などの詳細付き、先頭 20000 件まで) を切り替える。パス・キーで絞り込める。失敗した操作は赤
+- 3 つの DB は (pid, 開始時刻) でつなぐ。サービスより前から動いていたプロセスは fileops.db / registry.db の
+  記録から作るので親は分からない (ツリーの根に並ぶ)
+- 時刻はローカル時刻
+- 開発中はデバッグビルド (`cargo run -p proclog-gui -- <コピーした DB のフォルダ>`) を使う。
+  リリースビルドは管理者マニフェスト付きなので、`cargo test --release` のテスト exe も昇格を求めて動かない。
+  実 DB での読み込みテスト: `$env:PROCLOG_DB_DIR='<フォルダ>'; cargo test -p proclog-gui real_db -- --ignored --nocapture`
+- 動いている DB をコピーするときは、本体と `-wal` を別々にコピーすると食い違って壊れる。
+  `sql.exe <db> "VACUUM INTO 'C:\work\copy.db'"` のように SQLite で一貫したコピーを作る
 
 ### サービス
 

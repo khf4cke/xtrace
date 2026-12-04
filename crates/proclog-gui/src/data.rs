@@ -1,0 +1,817 @@
+//! 3 つの DB (proclog.db / fileops.db / registry.db) を読み取り専用で開いて、
+//! プロセスの親子ツリーと、各プロセスが操作したファイル・レジストリをまとめる。
+//!
+//! プロセスは (pid, 開始時刻 FILETIME) で一意。fileops.db / registry.db の `processes.start_time` は
+//! proclog.db の create 行の `timestamp` と同じ値なので、これで 3 つをつなぐ。
+
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+
+/// FILETIME (1601 年起点, 100ns) → UNIX 秒にする SQL の式の一部
+const FT_TO_UNIX: &str = "(? - 116444736000000000) / 10000000.0";
+pub const FILETIME_SEC: i64 = 10_000_000;
+
+pub fn filetime_now() -> i64 {
+    let unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    116_444_736_000_000_000 + (unix.as_nanos() / 100) as i64
+}
+
+pub fn open(path: &Path) -> rusqlite::Result<Connection> {
+    let c = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    c.busy_timeout(Duration::from_secs(5))?;
+    Ok(c)
+}
+
+/// FILETIME の列をローカル時刻の文字列にする SQL 式
+fn local_time(col: &str, with_ms: bool) -> String {
+    let fmt = if with_ms {
+        "%Y-%m-%d %H:%M:%f"
+    } else {
+        "%Y-%m-%d %H:%M:%S"
+    };
+    format!(
+        "strftime('{fmt}', {}, 'unixepoch', 'localtime')",
+        FT_TO_UNIX.replace('?', col)
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum Origin {
+    /// proclog.db に起動の記録がある
+    Logged,
+    /// サービスより前から動いていた (fileops/registry 側で OS に照会した)
+    Earlier,
+    /// 開始時刻が分からない
+    Unknown,
+}
+
+#[derive(Debug)]
+pub struct Proc {
+    pub pid: u32,
+    pub parent_pid: Option<u32>,
+    pub start: i64,
+    pub end: Option<i64>,
+    pub start_text: String,
+    pub end_text: Option<String>,
+    /// NT パス
+    pub image: String,
+    /// 実行ファイル名だけ
+    pub name: String,
+    pub cmdline: Option<String>,
+    pub user: Option<String>,
+    pub integrity: Option<&'static str>,
+    pub elevated: bool,
+    pub exit_status: Option<i64>,
+    pub origin: Origin,
+    /// 表示期間の外にいた親 (子をつなぐために読み足した)
+    pub context: bool,
+    /// fileops.db / registry.db の processes.id
+    pub file_ids: Vec<i64>,
+    pub reg_ids: Vec<i64>,
+    /// 表示期間内の操作数
+    pub files: u64,
+    pub regs: u64,
+    pub parent: Option<usize>,
+    pub children: Vec<usize>,
+    /// 子孫を含めた数
+    pub subtree: u64,
+    pub subtree_files: u64,
+    pub subtree_regs: u64,
+}
+
+impl Proc {
+    fn new(pid: u32, start: i64, image: Option<String>, origin: Origin) -> Self {
+        let image = image.unwrap_or_default();
+        Self {
+            pid,
+            parent_pid: None,
+            start,
+            end: None,
+            start_text: String::new(),
+            end_text: None,
+            name: file_name(&image),
+            image,
+            cmdline: None,
+            user: None,
+            integrity: None,
+            elevated: false,
+            exit_status: None,
+            origin,
+            context: false,
+            file_ids: Vec::new(),
+            reg_ids: Vec::new(),
+            files: 0,
+            regs: 0,
+            parent: None,
+            children: Vec::new(),
+            subtree: 1,
+            subtree_files: 0,
+            subtree_regs: 0,
+        }
+    }
+
+    pub fn label(&self) -> String {
+        format!("{} ({})", self.name, self.pid)
+    }
+}
+
+pub fn file_name(path: &str) -> String {
+    match path.rsplit(['\\', '/']).next() {
+        Some(n) if !n.is_empty() => n.to_owned(),
+        _ if path.is_empty() => "(不明)".to_owned(),
+        _ => path.to_owned(),
+    }
+}
+
+fn integrity_name(rid: i64) -> &'static str {
+    match rid {
+        ..4096 => "Untrusted",
+        4096..8192 => "Low",
+        8192..8448 => "Medium",
+        8448..12288 => "Medium+",
+        12288..16384 => "High",
+        16384..20480 => "System",
+        _ => "Protected",
+    }
+}
+
+pub struct Snapshot {
+    pub dir: PathBuf,
+    /// この時刻 (FILETIME) 以降の操作を数える。0 = 全期間
+    pub from: i64,
+    pub procs: Vec<Proc>,
+    pub roots: Vec<usize>,
+    /// 開けなかった DB など
+    pub warnings: Vec<String>,
+    pub elapsed: Duration,
+}
+
+/// 表示期間の開始 (FILETIME)。`None` = 全期間
+pub fn load(dir: &Path, from: Option<i64>) -> Snapshot {
+    let t = Instant::now();
+    let from = from.unwrap_or(0);
+    let mut snap = Snapshot {
+        dir: dir.to_owned(),
+        from,
+        procs: Vec::new(),
+        roots: Vec::new(),
+        warnings: Vec::new(),
+        elapsed: Duration::ZERO,
+    };
+    let mut index: HashMap<(u32, i64), usize> = HashMap::new();
+
+    match open(&dir.join("proclog.db"))
+        .and_then(|c| load_processes(&c, from, &mut snap, &mut index))
+    {
+        Ok(()) => {}
+        Err(e) => snap.warnings.push(format!("proclog.db: {e}")),
+    }
+    for (file, kind) in [("fileops.db", Kind::File), ("registry.db", Kind::Reg)] {
+        if let Err(e) =
+            open(&dir.join(file)).and_then(|c| load_activity(&c, kind, from, &mut snap, &mut index))
+        {
+            snap.warnings.push(format!("{file}: {e}"));
+        }
+    }
+    // 親が表示期間より前に起動していた場合、親を読み足す (ツリーが途切れないように)
+    if let Ok(c) = open(&dir.join("proclog.db")) {
+        link(&mut snap.procs);
+        for _ in 0..16 {
+            if add_missing_parents(&c, &mut snap, &mut index).unwrap_or(0) == 0 {
+                break;
+            }
+            link(&mut snap.procs);
+        }
+    }
+    link(&mut snap.procs);
+    finish(&mut snap);
+    snap.elapsed = t.elapsed();
+    snap
+}
+
+const PROC_COLUMNS: &str =
+    "c.pid, c.parent_pid, c.timestamp, e.timestamp, c.image_path, c.command_line,
+    c.user_name, c.integrity, c.elevated, e.exit_status";
+
+fn proc_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Proc> {
+    let mut p = Proc::new(r.get(0)?, r.get(2)?, r.get(4)?, Origin::Logged);
+    p.parent_pid = r.get(1)?;
+    p.end = r.get(3)?;
+    p.cmdline = r.get(5)?;
+    p.user = r.get(6)?;
+    p.integrity = r.get::<_, Option<i64>>(7)?.map(integrity_name);
+    p.elevated = r.get::<_, Option<i64>>(8)?.unwrap_or(0) != 0;
+    p.exit_status = r.get(9)?;
+    p.start_text = r.get(10)?;
+    p.end_text = r.get(11)?;
+    Ok(p)
+}
+
+fn proc_select(filter: &str) -> String {
+    format!(
+        "SELECT {PROC_COLUMNS}, {}, {}
+         FROM process_events c
+         LEFT JOIN process_events e ON e.kind = 2 AND e.start_id = c.id
+         WHERE c.kind = 1 AND {filter}",
+        local_time("c.timestamp", true),
+        local_time("e.timestamp", true)
+    )
+}
+
+/// 表示期間に起動・終了したプロセスと、今のセッションでまだ動いているプロセス
+fn load_processes(
+    c: &Connection,
+    from: i64,
+    snap: &mut Snapshot,
+    index: &mut HashMap<(u32, i64), usize>,
+) -> rusqlite::Result<()> {
+    let sql = proc_select(
+        "(c.timestamp >= ?1 OR e.timestamp >= ?1
+          OR (e.id IS NULL AND c.session_id = (SELECT max(id) FROM sessions)))
+         ORDER BY c.timestamp",
+    );
+    let mut stmt = c.prepare(&sql)?;
+    let rows = stmt.query_map([from], proc_from_row)?;
+    for p in rows {
+        let p = p?;
+        index.insert((p.pid, p.start), snap.procs.len());
+        snap.procs.push(p);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    File,
+    Reg,
+}
+
+/// 表示期間に操作したプロセスごとの件数。proclog.db に無いプロセス (サービスより前から動いていた) も足す
+fn load_activity(
+    c: &Connection,
+    kind: Kind,
+    from: i64,
+    snap: &mut Snapshot,
+    index: &mut HashMap<(u32, i64), usize>,
+) -> rusqlite::Result<()> {
+    let table = match kind {
+        Kind::File => "file_events",
+        Kind::Reg => "reg_events",
+    };
+    let sql = format!(
+        "SELECT p.id, p.pid, p.start_time, p.image_path, p.source, count(*), {},
+                min(x.timestamp)
+         FROM {table} x JOIN processes p ON p.id = x.process_id
+         WHERE x.timestamp >= ?1
+         GROUP BY p.id",
+        local_time("p.start_time", true)
+    );
+    // 開始時刻の分からないプロセスは、最初の操作の時刻に生きていた同じ pid のプロセスに寄せる
+    let mut logged: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (i, p) in snap.procs.iter().enumerate() {
+        if p.origin == Origin::Logged {
+            logged.entry(p.pid).or_default().push(i);
+        }
+    }
+    let mut stmt = c.prepare(&sql)?;
+    let mut rows = stmt.query([from])?;
+    while let Some(r) = rows.next()? {
+        let id: i64 = r.get(0)?;
+        let pid: u32 = r.get(1)?;
+        let start: i64 = r.get(2)?;
+        let source: i64 = r.get(4)?;
+        let n: i64 = r.get(5)?;
+        let first: i64 = r.get(7)?;
+        let alive = (start == 0)
+            .then(|| logged.get(&pid))
+            .flatten()
+            .and_then(|l| {
+                l.iter()
+                    .copied()
+                    .filter(|&i| {
+                        let p = &snap.procs[i];
+                        p.start <= first && p.end.is_none_or(|e| e >= first)
+                    })
+                    .max_by_key(|&i| snap.procs[i].start)
+            });
+        let key = alive.map_or((pid, start), |i| (pid, snap.procs[i].start));
+        let i = *index.entry(key).or_insert_with(|| {
+            let origin = match source {
+                1 | 2 if start != 0 => Origin::Earlier,
+                _ => Origin::Unknown,
+            };
+            let mut p = Proc::new(pid, start, r.get(3).ok().flatten(), origin);
+            p.start_text = if start == 0 {
+                "(不明)".into()
+            } else {
+                r.get(6).unwrap_or_default()
+            };
+            snap.procs.push(p);
+            snap.procs.len() - 1
+        });
+        let p = &mut snap.procs[i];
+        if p.image.is_empty()
+            && let Ok(Some(img)) = r.get::<_, Option<String>>(3)
+        {
+            p.name = file_name(&img);
+            p.image = img;
+        }
+        match kind {
+            Kind::File => {
+                p.file_ids.push(id);
+                p.files += n as u64;
+            }
+            Kind::Reg => {
+                p.reg_ids.push(id);
+                p.regs += n as u64;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// parent_pid から親を探す: 同じ pid で、子より前に起動し、子の起動時にまだ終わっていなかったもの
+fn find_parent(procs: &[Proc], by_pid: &HashMap<u32, Vec<usize>>, child: usize) -> Option<usize> {
+    let c = &procs[child];
+    let ppid = c.parent_pid?;
+    by_pid
+        .get(&ppid)?
+        .iter()
+        .copied()
+        .filter(|&i| {
+            let p = &procs[i];
+            i != child
+                && p.origin != Origin::Unknown
+                && p.start < c.start
+                && p.end.is_none_or(|e| e >= c.start)
+        })
+        .max_by_key(|&i| procs[i].start)
+}
+
+fn link(procs: &mut [Proc]) {
+    let mut by_pid: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (i, p) in procs.iter().enumerate() {
+        by_pid.entry(p.pid).or_default().push(i);
+    }
+    let parents: Vec<Option<usize>> = (0..procs.len())
+        .map(|i| find_parent(procs, &by_pid, i))
+        .collect();
+    for p in procs.iter_mut() {
+        p.children.clear();
+    }
+    for (i, parent) in parents.into_iter().enumerate() {
+        procs[i].parent = parent;
+        if let Some(pi) = parent {
+            procs[pi].children.push(i);
+        }
+    }
+}
+
+/// 親の見つからないプロセスについて、proclog.db から親の起動記録を読み足す。足した数を返す
+fn add_missing_parents(
+    c: &Connection,
+    snap: &mut Snapshot,
+    index: &mut HashMap<(u32, i64), usize>,
+) -> rusqlite::Result<usize> {
+    let wanted: Vec<(u32, i64)> = snap
+        .procs
+        .iter()
+        .filter(|p| p.parent.is_none() && p.origin == Origin::Logged)
+        .filter_map(|p| p.parent_pid.map(|pp| (pp, p.start)))
+        .collect();
+    let sql = proc_select(
+        "c.pid = ?1 AND c.timestamp < ?2 AND (e.id IS NULL OR e.timestamp >= ?2)
+         ORDER BY c.timestamp DESC LIMIT 1",
+    );
+    let mut stmt = c.prepare_cached(&sql)?;
+    let mut added = 0;
+    for (ppid, child_start) in wanted {
+        let Some(mut p) = stmt
+            .query_row(params![ppid, child_start], proc_from_row)
+            .optional()?
+        else {
+            continue;
+        };
+        if index.contains_key(&(p.pid, p.start)) {
+            continue;
+        }
+        p.context = true;
+        index.insert((p.pid, p.start), snap.procs.len());
+        snap.procs.push(p);
+        added += 1;
+    }
+    Ok(added)
+}
+
+/// 子の並べ替え、根の一覧、子孫を含めた件数
+fn finish(snap: &mut Snapshot) {
+    let starts: Vec<i64> = snap.procs.iter().map(|p| p.start).collect();
+    for p in &mut snap.procs {
+        p.children.sort_by_key(|&i| starts[i]);
+    }
+    snap.roots = (0..snap.procs.len())
+        .filter(|&i| snap.procs[i].parent.is_none())
+        .collect();
+    // 起動の記録があるものを先に、サービスより前から / 開始時刻不明のものは後ろに
+    let origins: Vec<Origin> = snap.procs.iter().map(|p| p.origin).collect();
+    snap.roots.sort_by_key(|&i| (origins[i] as u8, starts[i]));
+    // 帰りがけ順で子孫の件数を足す
+    let mut order = Vec::with_capacity(snap.procs.len());
+    let mut stack: Vec<usize> = snap.roots.clone();
+    while let Some(i) = stack.pop() {
+        order.push(i);
+        stack.extend(snap.procs[i].children.iter().copied());
+    }
+    for &i in order.iter().rev() {
+        let (mut n, mut f, mut r) = (1, snap.procs[i].files, snap.procs[i].regs);
+        for &ch in &snap.procs[i].children {
+            let c = &snap.procs[ch];
+            n += c.subtree;
+            f += c.subtree_files;
+            r += c.subtree_regs;
+        }
+        let p = &mut snap.procs[i];
+        (p.subtree, p.subtree_files, p.subtree_regs) = (n, f, r);
+    }
+}
+
+// ---- 選んだプロセスの詳細 ----------------------------------------------------
+
+/// ファイル / キーごとにまとめた 1 行
+#[derive(Debug, Clone)]
+pub struct Target {
+    pub name: String,
+    pub count: u64,
+    /// 操作の種類 (重複なし、カンマ区切り)
+    pub ops: String,
+    pub first: String,
+    pub last: String,
+    pub failed: u64,
+}
+
+/// 時系列の 1 行
+#[derive(Debug, Clone)]
+pub struct Op {
+    pub time: String,
+    pub op: String,
+    pub target: String,
+    pub detail: String,
+    pub failed: bool,
+}
+
+#[derive(Default)]
+pub struct Detail {
+    pub files: Vec<Target>,
+    pub file_ops: Vec<Op>,
+    pub file_counts: Vec<(String, u64)>,
+    pub regs: Vec<Target>,
+    pub reg_ops: Vec<Op>,
+    pub reg_counts: Vec<(String, u64)>,
+    pub warnings: Vec<String>,
+    /// 一覧の上限で切った
+    pub truncated: bool,
+}
+
+pub const DETAIL_LIMIT: usize = 20_000;
+
+fn id_list(ids: &[i64]) -> String {
+    ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",")
+}
+
+pub fn load_detail(dir: &Path, from: i64, file_ids: &[i64], reg_ids: &[i64]) -> Detail {
+    let mut d = Detail::default();
+    if !file_ids.is_empty()
+        && let Err(e) =
+            open(&dir.join("fileops.db")).and_then(|c| file_detail(&c, from, file_ids, &mut d))
+    {
+        d.warnings.push(format!("fileops.db: {e}"));
+    }
+    if !reg_ids.is_empty()
+        && let Err(e) =
+            open(&dir.join("registry.db")).and_then(|c| reg_detail(&c, from, reg_ids, &mut d))
+    {
+        d.warnings.push(format!("registry.db: {e}"));
+    }
+    d
+}
+
+fn counts(c: &Connection, sql: &str, from: i64) -> rusqlite::Result<Vec<(String, u64)>> {
+    let mut stmt = c.prepare(sql)?;
+    let v = stmt
+        .query_map([from], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(v)
+}
+
+fn file_detail(c: &Connection, from: i64, ids: &[i64], d: &mut Detail) -> rusqlite::Result<()> {
+    let ids = id_list(ids);
+    let t = local_time("timestamp", true);
+    let path = "coalesce(dos_path, path)";
+    // ファイルごと (操作の多い順)
+    let sql = format!(
+        "SELECT {path}, count(*), group_concat(DISTINCT op), min({t}), max({t}), sum(status < 0)
+         FROM file_ops WHERE process_id IN ({ids}) AND timestamp >= ?1
+         GROUP BY path ORDER BY count(*) DESC LIMIT {DETAIL_LIMIT}"
+    );
+    d.files = c
+        .prepare(&sql)?
+        .query_map([from], |r| {
+            Ok(Target {
+                name: r.get(0)?,
+                count: r.get::<_, i64>(1)? as u64,
+                ops: r.get(2)?,
+                first: r.get(3)?,
+                last: r.get(4)?,
+                failed: r.get::<_, i64>(5)? as u64,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    // 時系列
+    let sql = format!(
+        "SELECT {t}, op, status, {path}, coalesce(dos_new_path, new_path), create_result,
+                write_count, write_bytes, mapped_write, is_dir, info
+         FROM file_ops WHERE process_id IN ({ids}) AND timestamp >= ?1
+         ORDER BY id LIMIT {}",
+        DETAIL_LIMIT + 1
+    );
+    d.file_ops = c
+        .prepare(&sql)?
+        .query_map([from], |r| {
+            let op: String = r.get(1)?;
+            let status: i64 = r.get(2)?;
+            let new_path: Option<String> = r.get(4)?;
+            let mut detail = Vec::new();
+            if let Some(n) = new_path {
+                detail.push(format!("→ {n}"));
+            }
+            if let Some(cr) = r.get::<_, Option<String>>(5)? {
+                detail.push(cr);
+            }
+            if op == "write" {
+                let n: i64 = r.get::<_, Option<i64>>(6)?.unwrap_or(0);
+                let b: i64 = r.get::<_, Option<i64>>(7)?.unwrap_or(0);
+                if n > 0 {
+                    detail.push(format!("{n} 回 {}", bytes(b)));
+                }
+                if r.get::<_, i64>(8)? != 0 {
+                    detail.push("メモリマップ経由".into());
+                }
+            }
+            if op == "set_size"
+                && let Some(i) = r.get::<_, Option<i64>>(10)?
+            {
+                detail.push(format!("サイズ {}", bytes(i)));
+            }
+            if r.get::<_, i64>(9)? != 0 {
+                detail.push("フォルダ".into());
+            }
+            if status < 0 {
+                detail.push(status_text(status));
+            }
+            Ok(Op {
+                time: r.get(0)?,
+                op,
+                target: r.get(3)?,
+                detail: detail.join(" / "),
+                failed: status < 0,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    if d.file_ops.len() > DETAIL_LIMIT {
+        d.file_ops.truncate(DETAIL_LIMIT);
+        d.truncated = true;
+    }
+    d.file_counts = counts(
+        c,
+        &format!(
+            "SELECT op, count(*) FROM file_ops WHERE process_id IN ({ids}) AND timestamp >= ?1
+             GROUP BY op ORDER BY count(*) DESC"
+        ),
+        from,
+    )?;
+    Ok(())
+}
+
+fn reg_detail(c: &Connection, from: i64, ids: &[i64], d: &mut Detail) -> rusqlite::Result<()> {
+    let ids = id_list(ids);
+    let t = local_time("timestamp", true);
+    let sql = format!(
+        "SELECT key, count(*), group_concat(DISTINCT op), min({t}), max({t}), sum(status < 0)
+         FROM reg_ops WHERE process_id IN ({ids}) AND timestamp >= ?1
+         GROUP BY key ORDER BY count(*) DESC LIMIT {DETAIL_LIMIT}"
+    );
+    d.regs = c
+        .prepare(&sql)?
+        .query_map([from], |r| {
+            Ok(Target {
+                name: r.get(0)?,
+                count: r.get::<_, i64>(1)? as u64,
+                ops: r.get(2)?,
+                first: r.get(3)?,
+                last: r.get(4)?,
+                failed: r.get::<_, i64>(5)? as u64,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    let sql = format!(
+        "SELECT {t}, op, status, key, new_key, value_name, value_type, value, old_value, unchanged
+         FROM reg_ops WHERE process_id IN ({ids}) AND timestamp >= ?1
+         ORDER BY id LIMIT {}",
+        DETAIL_LIMIT + 1
+    );
+    d.reg_ops = c
+        .prepare(&sql)?
+        .query_map([from], |r| {
+            let status: i64 = r.get(2)?;
+            let mut target: String = r.get(3)?;
+            let mut detail = Vec::new();
+            if let Some(name) = r.get::<_, Option<String>>(5)? {
+                target.push_str(" : ");
+                target.push_str(if name.is_empty() { "(既定)" } else { &name });
+            }
+            if let Some(nk) = r.get::<_, Option<String>>(4)? {
+                detail.push(format!("→ {nk}"));
+            }
+            if let Some(ty) = r.get::<_, Option<String>>(6)? {
+                let v: Option<String> = r.get(7)?;
+                detail.push(format!(
+                    "{ty} = {}",
+                    short(v.as_deref().unwrap_or("(バイナリ)"))
+                ));
+            }
+            if let Some(old) = r.get::<_, Option<String>>(8)? {
+                detail.push(format!("(前: {})", short(&old)));
+            }
+            if r.get::<_, i64>(9)? != 0 {
+                detail.push("(同じ値)".into());
+            }
+            if status < 0 {
+                detail.push(status_text(status));
+            }
+            Ok(Op {
+                time: r.get(0)?,
+                op: r.get(1)?,
+                target,
+                detail: detail.join(" "),
+                failed: status < 0,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    if d.reg_ops.len() > DETAIL_LIMIT {
+        d.reg_ops.truncate(DETAIL_LIMIT);
+        d.truncated = true;
+    }
+    d.reg_counts = counts(
+        c,
+        &format!(
+            "SELECT op, count(*) FROM reg_ops WHERE process_id IN ({ids}) AND timestamp >= ?1
+             GROUP BY op ORDER BY count(*) DESC"
+        ),
+        from,
+    )?;
+    Ok(())
+}
+
+fn short(s: &str) -> String {
+    let one_line = s.replace(['\r', '\n'], " ");
+    if one_line.chars().count() > 80 {
+        one_line.chars().take(80).collect::<String>() + "…"
+    } else {
+        one_line
+    }
+}
+
+fn status_text(status: i64) -> String {
+    let s = status as i32 as u32;
+    match s {
+        0xC000_0022 => "アクセス拒否".into(),
+        _ => format!("失敗 0x{s:08X}"),
+    }
+}
+
+pub fn bytes(b: i64) -> String {
+    let b = b as f64;
+    if b >= 1024.0 * 1024.0 * 1024.0 {
+        format!("{:.1} GB", b / 1024.0 / 1024.0 / 1024.0)
+    } else if b >= 1024.0 * 1024.0 {
+        format!("{:.1} MB", b / 1024.0 / 1024.0)
+    } else if b >= 1024.0 {
+        format!("{:.1} KB", b / 1024.0)
+    } else {
+        format!("{b} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(pid: u32, ppid: Option<u32>, start: i64, end: Option<i64>) -> Proc {
+        let mut p = Proc::new(
+            pid,
+            start,
+            Some(format!(r"\Device\X\p{pid}.exe")),
+            Origin::Logged,
+        );
+        p.parent_pid = ppid;
+        p.end = end;
+        p
+    }
+
+    #[test]
+    fn links_parent_by_pid_and_lifetime() {
+        // pid 10 が 2 回使われる: 1 回目 (0..50) と 2 回目 (100..)
+        let mut procs = vec![
+            p(10, None, 0, Some(50)),
+            p(20, Some(10), 10, None), // 1 回目の子
+            p(10, None, 100, None),
+            p(30, Some(10), 120, None), // 2 回目の子
+            p(40, Some(10), 60, None),  // どちらも動いていない時刻 → 親なし
+            p(50, Some(30), 130, None),
+        ];
+        link(&mut procs);
+        let mut snap = Snapshot {
+            dir: PathBuf::new(),
+            from: 0,
+            procs,
+            roots: vec![],
+            warnings: vec![],
+            elapsed: Duration::ZERO,
+        };
+        finish(&mut snap);
+        let pr = &snap.procs;
+        assert_eq!(
+            pr.iter().map(|p| p.parent).collect::<Vec<_>>(),
+            [None, Some(0), None, Some(2), None, Some(3)]
+        );
+        assert_eq!(snap.roots, [0, 4, 2]);
+        assert_eq!((pr[2].subtree, pr[0].subtree), (3, 2));
+    }
+
+    /// 実 DB で読み込みを試す: `PROCLOG_DB_DIR=<フォルダ> cargo test -p proclog-gui real_db -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn real_db() {
+        let dir = PathBuf::from(std::env::var("PROCLOG_DB_DIR").expect("PROCLOG_DB_DIR"));
+        for from in [None, Some(filetime_now() - 86_400 * FILETIME_SEC)] {
+            let s = load(&dir, from);
+            let linked = s.procs.iter().filter(|p| p.parent.is_some()).count();
+            let ctx = s.procs.iter().filter(|p| p.context).count();
+            let earlier = s
+                .procs
+                .iter()
+                .filter(|p| p.origin != Origin::Logged)
+                .count();
+            println!(
+                "from={from:?}: {} procs, {} roots, {linked} linked, {ctx} context, {earlier} earlier/unknown, {:?}, warnings {:?}",
+                s.procs.len(),
+                s.roots.len(),
+                s.elapsed,
+                s.warnings
+            );
+            // 一番ファイル操作の多いプロセスの詳細
+            if let Some(p) = s.procs.iter().max_by_key(|p| p.files + p.regs) {
+                let t = Instant::now();
+                let d = load_detail(&dir, s.from, &p.file_ids, &p.reg_ids);
+                println!(
+                    "  busiest {} files={} regs={}: {} targets, {} ops, {} keys, {} reg ops, {:?}, {:?}",
+                    p.label(),
+                    p.files,
+                    p.regs,
+                    d.files.len(),
+                    d.file_ops.len(),
+                    d.regs.len(),
+                    d.reg_ops.len(),
+                    t.elapsed(),
+                    d.warnings
+                );
+                if let Some(f) = d.files.first() {
+                    println!("  top file: {f:?}");
+                }
+                if let Some(o) = d.reg_ops.first() {
+                    println!("  first reg op: {o:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn names() {
+        assert_eq!(file_name(r"\Device\HarddiskVolume3\Windows\a.exe"), "a.exe");
+        assert_eq!(file_name(""), "(不明)");
+        assert_eq!(bytes(1536), "1.5 KB");
+    }
+}

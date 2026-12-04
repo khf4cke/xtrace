@@ -33,6 +33,7 @@ Remove-ProcLogDriver
 Install-ProcLogDriver (Join-Path $PSScriptRoot 'driver\proclog_driver.inf')
 New-Item -ItemType Directory -Force $InstallDir | Out-Null
 Copy-Item (Join-Path $PSScriptRoot 'proclog-svc.exe') $InstallDir -Force
+Copy-Item (Join-Path $PSScriptRoot 'proclog-gui.exe') $InstallDir -Force
 Register-ProcLogService $DbPath
 
 Start-Sleep -Seconds 2

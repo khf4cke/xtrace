@@ -4,6 +4,7 @@ members = [
     "crates/proclog-common",
     "crates/proclog-driver",
     "crates/proclog-svc",
+    "crates/proclog-gui",
 ]
 
 [workspace.package]

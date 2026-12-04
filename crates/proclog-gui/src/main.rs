@@ -1,0 +1,784 @@
+//! proclog-gui: 保存した DB を読んで、プロセスの親子ツリーと
+//! 各プロセスが操作したファイル・レジストリを図と一覧で見る。
+//!
+//! 使い方: `proclog-gui.exe [DB のフォルダ]` (既定は C:\ProgramData\proclog)。
+//! DB は読み取り専用で開くので、サービスが動いたままでも使える (読むには管理者権限が要る)。
+
+#![windows_subsystem = "windows"]
+
+mod data;
+mod diagram;
+
+use std::{
+    collections::HashSet,
+    path::PathBuf,
+    sync::{
+        Arc,
+        mpsc::{Receiver, channel},
+    },
+};
+
+use data::{Detail, Op, Snapshot, Target};
+use egui::{Color32, RichText, Ui};
+use egui_extras::{Column, TableBuilder};
+
+const DEFAULT_DIR: &str = r"C:\ProgramData\proclog";
+
+fn main() -> eframe::Result {
+    let dir = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| DEFAULT_DIR.to_owned());
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1400.0, 900.0])
+            .with_title("proclog ビューア"),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "proclog-gui",
+        options,
+        Box::new(move |_cc| Ok(Box::new(App::new(dir)))),
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Range {
+    Hour,
+    Day,
+    Week,
+    All,
+}
+
+impl Range {
+    const ALL: [Range; 4] = [Range::Hour, Range::Day, Range::Week, Range::All];
+
+    fn label(self) -> &'static str {
+        match self {
+            Range::Hour => "直近 1 時間",
+            Range::Day => "直近 24 時間",
+            Range::Week => "直近 7 日",
+            Range::All => "全期間",
+        }
+    }
+
+    fn from(self) -> Option<i64> {
+        let secs = match self {
+            Range::Hour => 3600,
+            Range::Day => 86_400,
+            Range::Week => 7 * 86_400,
+            Range::All => return None,
+        };
+        Some(data::filetime_now() - secs * data::FILETIME_SEC)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Diagram,
+    Targets,
+    Files,
+    Registry,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListMode {
+    /// ファイル / キーごとにまとめる
+    Grouped,
+    /// 操作を時刻順に
+    Timeline,
+}
+
+struct App {
+    dir: String,
+    range: Range,
+    search: String,
+    snap: Option<Arc<Snapshot>>,
+    loading: Option<Receiver<Snapshot>>,
+    expanded: HashSet<usize>,
+    selected: Option<usize>,
+    /// 一覧をこの行までスクロールする
+    scroll_to_selected: bool,
+    detail: Option<(usize, Arc<Detail>)>,
+    detail_rx: Option<(usize, Receiver<Detail>)>,
+    layout: Option<(usize, diagram::Layout)>,
+    tab: Tab,
+    list_mode: ListMode,
+    /// 子孫を含めた件数で表示するか
+    subtree_counts: bool,
+    /// 左を「操作の多い順」の平らな一覧にする
+    ranking: bool,
+    /// ファイル / レジストリ一覧の絞り込み
+    filter: String,
+    /// 次に描く時に関係図を選んだプロセスまでスクロールする
+    scroll_diagram: bool,
+    /// ツリーに出す行 (プロセス番号, 深さ)。展開・検索が変わったら作り直す
+    rows: Vec<(usize, usize)>,
+    rows_dirty: bool,
+}
+
+impl App {
+    fn new(dir: String) -> Self {
+        let mut app = Self {
+            dir,
+            range: Range::Day,
+            search: String::new(),
+            snap: None,
+            loading: None,
+            expanded: HashSet::new(),
+            selected: None,
+            scroll_to_selected: false,
+            detail: None,
+            detail_rx: None,
+            layout: None,
+            tab: Tab::Diagram,
+            list_mode: ListMode::Grouped,
+            subtree_counts: false,
+            ranking: false,
+            filter: String::new(),
+            scroll_diagram: false,
+            rows: Vec::new(),
+            rows_dirty: true,
+        };
+        app.reload(None);
+        app
+    }
+
+    fn reload(&mut self, ctx: Option<&egui::Context>) {
+        let (tx, rx) = channel();
+        let dir = PathBuf::from(&self.dir);
+        let from = self.range.from();
+        let ctx = ctx.cloned();
+        std::thread::spawn(move || {
+            let snap = data::load(&dir, from);
+            let _ = tx.send(snap);
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
+        });
+        self.loading = Some(rx);
+    }
+
+    fn select(&mut self, i: usize, ctx: &egui::Context) {
+        let Some(snap) = self.snap.clone() else {
+            return;
+        };
+        self.selected = Some(i);
+        self.scroll_to_selected = true;
+        // 先祖を開いてツリーに見えるようにする
+        let mut p = snap.procs[i].parent;
+        while let Some(pi) = p {
+            if self.expanded.insert(pi) {
+                self.rows_dirty = true;
+            }
+            p = snap.procs[pi].parent;
+        }
+        self.layout = Some((i, diagram::layout(&snap, i)));
+        self.scroll_diagram = true;
+        if self.detail.as_ref().is_none_or(|(d, _)| *d != i) {
+            self.filter.clear();
+        }
+        if self.detail.as_ref().is_some_and(|(d, _)| *d == i) {
+            return;
+        }
+        let proc_ = &snap.procs[i];
+        let (file_ids, reg_ids) = (proc_.file_ids.clone(), proc_.reg_ids.clone());
+        let (dir, from) = (snap.dir.clone(), snap.from);
+        let (tx, rx) = channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(data::load_detail(&dir, from, &file_ids, &reg_ids));
+            ctx.request_repaint();
+        });
+        self.detail_rx = Some((i, rx));
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.loading
+            && let Ok(snap) = rx.try_recv()
+        {
+            self.loading = None;
+            // 読み直しても同じプロセスを選んだままにする
+            let keep = self
+                .selected
+                .zip(self.snap.as_ref())
+                .map(|(i, s)| (s.procs[i].pid, s.procs[i].start));
+            self.snap = Some(Arc::new(snap));
+            self.expanded.clear();
+            self.selected = None;
+            self.detail = None;
+            self.detail_rx = None;
+            self.layout = None;
+            self.rows_dirty = true;
+            let snap = self.snap.clone().unwrap();
+            if let Some(i) =
+                keep.and_then(|k| snap.procs.iter().position(|p| (p.pid, p.start) == k))
+            {
+                self.select(i, ctx);
+            }
+        }
+        if let Some((i, rx)) = &self.detail_rx
+            && let Ok(d) = rx.try_recv()
+        {
+            self.detail = Some((*i, Arc::new(d)));
+            self.detail_rx = None;
+        }
+        if self.loading.is_some() || self.detail_rx.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+    }
+
+    fn rebuild_rows(&mut self) {
+        self.rows.clear();
+        self.rows_dirty = false;
+        let Some(snap) = &self.snap else { return };
+        let q = self.search.trim().to_lowercase();
+        let matches = |p: &data::Proc| {
+            q.is_empty()
+                || p.name.to_lowercase().contains(&q)
+                || p.pid.to_string() == q
+                || p.cmdline
+                    .as_deref()
+                    .is_some_and(|c| c.to_lowercase().contains(&q))
+                || p.image.to_lowercase().contains(&q)
+        };
+        if self.ranking {
+            // 操作の多い順 (操作のあるものだけ、平らに)
+            let count = |p: &data::Proc| {
+                if self.subtree_counts {
+                    p.subtree_files + p.subtree_regs
+                } else {
+                    p.files + p.regs
+                }
+            };
+            let mut v: Vec<usize> = (0..snap.procs.len())
+                .filter(|&i| count(&snap.procs[i]) > 0 && matches(&snap.procs[i]))
+                .collect();
+            v.sort_by_key(|&i| std::cmp::Reverse(count(&snap.procs[i])));
+            self.rows = v.into_iter().map(|i| (i, 0)).collect();
+            return;
+        }
+        if !q.is_empty() {
+            // 検索中は一致したものを平らに並べる
+            self.rows = (0..snap.procs.len())
+                .filter(|&i| matches(&snap.procs[i]))
+                .map(|i| (i, 0))
+                .collect();
+            return;
+        }
+        let mut stack: Vec<(usize, usize)> = snap.roots.iter().rev().map(|&r| (r, 0)).collect();
+        while let Some((i, d)) = stack.pop() {
+            self.rows.push((i, d));
+            if self.expanded.contains(&i) {
+                for &c in snap.procs[i].children.iter().rev() {
+                    stack.push((c, d + 1));
+                }
+            }
+        }
+    }
+
+    fn top_bar(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.label("DB のフォルダ");
+            let r = ui.add(egui::TextEdit::singleline(&mut self.dir).desired_width(260.0));
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let mut changed = enter;
+            egui::ComboBox::from_id_salt("range")
+                .selected_text(self.range.label())
+                .show_ui(ui, |ui| {
+                    for r in Range::ALL {
+                        changed |= ui.selectable_value(&mut self.range, r, r.label()).changed();
+                    }
+                });
+            if ui.button("読み直す").clicked() {
+                changed = true;
+            }
+            if changed && self.loading.is_none() {
+                self.reload(Some(ui.ctx()));
+            }
+            ui.separator();
+            ui.label("検索");
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.search)
+                        .hint_text("名前・PID・コマンドライン")
+                        .desired_width(220.0),
+                )
+                .changed()
+            {
+                self.rows_dirty = true;
+            }
+            if ui
+                .checkbox(&mut self.subtree_counts, "子孫も含めて数える")
+                .changed()
+            {
+                self.rows_dirty = true;
+            }
+            ui.separator();
+            if self.loading.is_some() {
+                ui.spinner();
+                ui.label("読み込み中…");
+            } else if let Some(s) = &self.snap {
+                let logged = s.procs.iter().filter(|p| !p.context).count();
+                ui.label(format!(
+                    "プロセス {logged} 個 ({:.1} 秒)",
+                    s.elapsed.as_secs_f32()
+                ));
+            }
+        });
+        if let Some(s) = &self.snap
+            && !s.warnings.is_empty()
+        {
+            for w in &s.warnings {
+                ui.colored_label(ui.visuals().warn_fg_color, format!("読めませんでした: {w}"));
+            }
+        }
+    }
+
+    fn tree(&mut self, ui: &mut Ui) {
+        if self.rows_dirty {
+            self.rebuild_rows();
+        }
+        let Some(snap) = self.snap.clone() else {
+            return;
+        };
+        ui.horizontal(|ui| {
+            if ui.selectable_label(!self.ranking, "ツリー").clicked() {
+                self.ranking = false;
+                self.rows_dirty = true;
+            }
+            if ui.selectable_label(self.ranking, "操作の多い順").clicked() {
+                self.ranking = true;
+                self.rows_dirty = true;
+            }
+            ui.separator();
+            if ui.small_button("すべて開く").clicked() {
+                self.expanded = (0..snap.procs.len())
+                    .filter(|&i| !snap.procs[i].children.is_empty())
+                    .collect();
+                self.rows_dirty = true;
+            }
+            if ui.small_button("すべて閉じる").clicked() {
+                self.expanded.clear();
+                self.rows_dirty = true;
+            }
+            ui.label(RichText::new(format!("{} 行", self.rows.len())).weak());
+        });
+        ui.separator();
+        let row_h = ui.spacing().interact_size.y;
+        let mut area = egui::ScrollArea::vertical().auto_shrink(false);
+        if self.scroll_to_selected {
+            if self.rows_dirty {
+                self.rebuild_rows();
+            }
+            if let Some(pos) = self
+                .selected
+                .and_then(|s| self.rows.iter().position(|&(i, _)| i == s))
+            {
+                let spacing = ui.spacing().item_spacing.y;
+                let y = pos as f32 * (row_h + spacing);
+                area = area.vertical_scroll_offset((y - 200.0).max(0.0));
+            }
+            self.scroll_to_selected = false;
+        }
+        let mut toggle = None;
+        let mut pick = None;
+        let rows = &self.rows;
+        // 検索中・操作の多い順は平らな一覧なので開閉しない
+        let flat = self.ranking || !self.search.trim().is_empty();
+        let weak = ui.visuals().weak_text_color();
+        area.show_rows(ui, row_h, rows.len(), |ui, range| {
+            for &(i, depth) in &rows[range] {
+                let p = &snap.procs[i];
+                ui.horizontal(|ui| {
+                    ui.add_space(depth as f32 * 14.0);
+                    if flat || p.children.is_empty() {
+                        ui.add_space(18.0);
+                    } else {
+                        let open = self.expanded.contains(&i);
+                        if ui
+                            .add(
+                                egui::Button::new(if open { "▼" } else { "▶" })
+                                    .frame(false)
+                                    .small(),
+                            )
+                            .clicked()
+                        {
+                            toggle = Some(i);
+                        }
+                    }
+                    let (f, r) = if self.subtree_counts {
+                        (p.subtree_files, p.subtree_regs)
+                    } else {
+                        (p.files, p.regs)
+                    };
+                    let mut text = RichText::new(p.label());
+                    if p.end.is_some() || p.context {
+                        text = text.color(weak);
+                    }
+                    if p.elevated {
+                        text = text.strong();
+                    }
+                    let resp = ui.selectable_label(self.selected == Some(i), text);
+                    if resp.clicked() {
+                        pick = Some(i);
+                    }
+                    resp.on_hover_text(format!(
+                        "{}\n開始 {}{}",
+                        p.image,
+                        p.start_text,
+                        p.end_text
+                            .as_ref()
+                            .map(|e| format!("\n終了 {e}"))
+                            .unwrap_or_default()
+                    ));
+                    if f + r > 0 {
+                        ui.label(RichText::new(format!("F{f} R{r}")).small().weak());
+                    }
+                });
+            }
+        });
+        if let Some(i) = toggle {
+            if !self.expanded.remove(&i) {
+                self.expanded.insert(i);
+            }
+            self.rows_dirty = true;
+        }
+        if let Some(i) = pick {
+            self.select(i, ui.ctx());
+            self.scroll_to_selected = false;
+        }
+    }
+
+    fn details(&mut self, ui: &mut Ui) {
+        let Some(snap) = self.snap.clone() else {
+            ui.centered_and_justified(|ui| ui.spinner());
+            return;
+        };
+        let Some(sel) = self.selected else {
+            ui.centered_and_justified(|ui| {
+                ui.label("左のツリーからプロセスを選んでください");
+            });
+            return;
+        };
+        let p = &snap.procs[sel];
+        // 見出し
+        ui.horizontal_wrapped(|ui| {
+            ui.heading(p.label());
+            if p.elevated {
+                ui.colored_label(ui.visuals().warn_fg_color, "管理者");
+            }
+            if let Some(il) = p.integrity {
+                ui.label(RichText::new(il).weak());
+            }
+            if let Some(u) = &p.user {
+                ui.label(RichText::new(u).weak());
+            }
+        });
+        ui.label(RichText::new(&p.image).monospace());
+        if let Some(c) = &p.cmdline {
+            ui.label(RichText::new(diagram::clip(c, 400)).monospace().weak());
+        }
+        let mut times = format!("開始 {}", p.start_text);
+        if let Some(e) = &p.end_text {
+            times.push_str(&format!("  終了 {e}"));
+            if let Some(s) = p.exit_status {
+                times.push_str(&format!("  (終了コード 0x{:X})", s as i32 as u32));
+            }
+        }
+        match p.origin {
+            data::Origin::Earlier => times.push_str("  (サービスより前から動いていた)"),
+            data::Origin::Unknown => times.push_str("  (開始時刻不明)"),
+            data::Origin::Logged => {}
+        }
+        if p.context {
+            times.push_str("  (表示期間より前に起動)");
+        }
+        ui.label(times);
+        if let Some(pp) = p.parent
+            && ui.link(format!("親: {}", snap.procs[pp].label())).clicked()
+        {
+            self.select(pp, ui.ctx());
+        }
+        ui.separator();
+
+        let detail = self
+            .detail
+            .as_ref()
+            .filter(|(i, _)| *i == sel)
+            .map(|(_, d)| d.clone());
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.tab, Tab::Diagram, "関係図");
+            ui.selectable_value(&mut self.tab, Tab::Targets, "操作の対象");
+            ui.selectable_value(
+                &mut self.tab,
+                Tab::Files,
+                format!(
+                    "ファイル ({})",
+                    detail.as_ref().map_or(0, |d| d.files.len())
+                ),
+            );
+            ui.selectable_value(
+                &mut self.tab,
+                Tab::Registry,
+                format!(
+                    "レジストリ ({})",
+                    detail.as_ref().map_or(0, |d| d.regs.len())
+                ),
+            );
+            if matches!(self.tab, Tab::Files | Tab::Registry) {
+                ui.separator();
+                ui.selectable_value(&mut self.list_mode, ListMode::Grouped, "対象ごと");
+                ui.selectable_value(&mut self.list_mode, ListMode::Timeline, "時系列");
+                ui.separator();
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.filter)
+                        .hint_text("パス・キーで絞り込み")
+                        .desired_width(240.0),
+                );
+                if !self.filter.is_empty() && ui.small_button("×").clicked() {
+                    self.filter.clear();
+                }
+            }
+            if self.detail_rx.is_some() {
+                ui.spinner();
+            }
+        });
+        if let Some(d) = &detail {
+            for w in &d.warnings {
+                ui.colored_label(ui.visuals().warn_fg_color, w);
+            }
+            if d.truncated
+                && matches!(self.tab, Tab::Files | Tab::Registry)
+                && self.list_mode == ListMode::Timeline
+            {
+                ui.label(
+                    RichText::new(format!("時系列は先頭 {} 件まで表示", data::DETAIL_LIMIT)).weak(),
+                );
+            }
+        }
+        ui.add_space(4.0);
+        match self.tab {
+            Tab::Diagram => {
+                let scroll = std::mem::take(&mut self.scroll_diagram);
+                let clicked = egui::ScrollArea::both()
+                    .id_salt("tree_diagram")
+                    .auto_shrink(false)
+                    .show(ui, |ui| match &self.layout {
+                        Some((i, l)) if *i == sel => diagram::show(ui, &snap, l, scroll),
+                        _ => None,
+                    })
+                    .inner;
+                if let Some(c) = clicked
+                    && c != sel
+                {
+                    self.select(c, ui.ctx());
+                }
+            }
+            Tab::Targets => {
+                op_bars(ui, detail.as_deref());
+                if let Some(d) = &detail {
+                    let clicked = egui::ScrollArea::both()
+                        .id_salt("targets_diagram")
+                        .auto_shrink(false)
+                        .show(ui, |ui| diagram::show_targets(ui, p, d))
+                        .inner;
+                    // 対象をクリック → その対象の操作を時系列で
+                    if let Some(name) = clicked {
+                        self.tab = if d.files.iter().any(|t| t.name == name) {
+                            Tab::Files
+                        } else {
+                            Tab::Registry
+                        };
+                        self.list_mode = ListMode::Timeline;
+                        self.filter = name;
+                    }
+                }
+            }
+            Tab::Files | Tab::Registry => {
+                if let Some(d) = &detail {
+                    let q = self.filter.to_lowercase();
+                    let keep = |s: &str| q.is_empty() || s.to_lowercase().contains(&q);
+                    let files = self.tab == Tab::Files;
+                    let (targets, ops) = if files {
+                        (&d.files, &d.file_ops)
+                    } else {
+                        (&d.regs, &d.reg_ops)
+                    };
+                    let what = if files { "ファイル" } else { "キー" };
+                    match self.list_mode {
+                        ListMode::Grouped => {
+                            let rows: Vec<&Target> =
+                                targets.iter().filter(|t| keep(&t.name)).collect();
+                            targets_table(ui, what, &rows);
+                        }
+                        ListMode::Timeline => {
+                            let rows: Vec<&Op> = ops.iter().filter(|o| keep(&o.target)).collect();
+                            ops_table(
+                                ui,
+                                if files {
+                                    "ファイル"
+                                } else {
+                                    "キー : 値"
+                                },
+                                &rows,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 操作の種類ごとの件数を横棒で
+fn op_bars(ui: &mut Ui, detail: Option<&Detail>) {
+    let Some(d) = detail else { return };
+    if d.file_counts.is_empty() && d.reg_counts.is_empty() {
+        ui.label(RichText::new("表示期間内にファイル・レジストリの操作はありません").weak());
+        return;
+    }
+    let col = diagram::Colors::from(ui);
+    ui.horizontal_top(|ui| {
+        for (title, counts, color) in [
+            ("ファイル操作", &d.file_counts, col.file),
+            ("レジストリ操作", &d.reg_counts, col.reg),
+        ] {
+            if counts.is_empty() {
+                continue;
+            }
+            ui.vertical(|ui| {
+                ui.label(RichText::new(title).strong());
+                let max = counts.iter().map(|c| c.1).max().unwrap_or(1).max(1) as f32;
+                for (op, n) in counts.iter().take(8) {
+                    ui.horizontal(|ui| {
+                        ui.add_sized([90.0, 16.0], egui::Label::new(RichText::new(op).small()));
+                        let w = 160.0 * (*n as f32 / max);
+                        let (rect, _) =
+                            ui.allocate_exact_size(egui::vec2(160.0, 12.0), egui::Sense::hover());
+                        ui.painter().rect_filled(
+                            egui::Rect::from_min_size(rect.min, egui::vec2(w.max(1.0), 12.0)),
+                            2.0,
+                            color,
+                        );
+                        ui.label(RichText::new(n.to_string()).small());
+                    });
+                }
+            });
+            ui.add_space(24.0);
+        }
+    });
+    ui.separator();
+}
+
+fn targets_table(ui: &mut Ui, what: &str, rows: &[&Target]) {
+    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+    if rows.is_empty() {
+        ui.label(RichText::new("ありません").weak());
+        return;
+    }
+    let danger = ui.visuals().error_fg_color;
+    TableBuilder::new(ui)
+        .striped(true)
+        .resizable(true)
+        .column(Column::remainder().at_least(300.0).clip(true))
+        .column(Column::auto().at_least(50.0))
+        .column(Column::initial(180.0).clip(true))
+        .column(Column::exact(180.0))
+        .column(Column::exact(180.0))
+        .header(20.0, |mut h| {
+            for t in [what, "回数", "操作", "最初", "最後"] {
+                h.col(|ui| {
+                    ui.strong(t);
+                });
+            }
+        })
+        .body(|body| {
+            body.rows(18.0, rows.len(), |mut row| {
+                let t = &rows[row.index()];
+                row.col(|ui| {
+                    let mut text = RichText::new(&t.name).monospace();
+                    if t.failed > 0 {
+                        text = text.color(danger);
+                    }
+                    ui.label(text).on_hover_text(if t.failed > 0 {
+                        format!("{}\n失敗 {} 回", t.name, t.failed)
+                    } else {
+                        t.name.clone()
+                    });
+                });
+                row.col(|ui| {
+                    ui.label(t.count.to_string());
+                });
+                row.col(|ui| {
+                    ui.label(&t.ops);
+                });
+                row.col(|ui| {
+                    ui.label(&t.first);
+                });
+                row.col(|ui| {
+                    ui.label(&t.last);
+                });
+            });
+        });
+}
+
+fn ops_table(ui: &mut Ui, what: &str, rows: &[&Op]) {
+    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+    if rows.is_empty() {
+        ui.label(RichText::new("ありません").weak());
+        return;
+    }
+    let danger = ui.visuals().error_fg_color;
+    TableBuilder::new(ui)
+        .striped(true)
+        .resizable(true)
+        .column(Column::exact(180.0))
+        .column(Column::auto().at_least(80.0))
+        .column(Column::initial(520.0).clip(true))
+        .column(Column::remainder().clip(true))
+        .header(20.0, |mut h| {
+            for t in ["時刻", "操作", what, "詳細"] {
+                h.col(|ui| {
+                    ui.strong(t);
+                });
+            }
+        })
+        .body(|body| {
+            body.rows(18.0, rows.len(), |mut row| {
+                let o = &rows[row.index()];
+                let color: Option<Color32> = o.failed.then_some(danger);
+                row.col(|ui| {
+                    ui.label(&o.time);
+                });
+                row.col(|ui| {
+                    let t = RichText::new(&o.op);
+                    ui.label(if let Some(c) = color { t.color(c) } else { t });
+                });
+                row.col(|ui| {
+                    ui.label(RichText::new(&o.target).monospace())
+                        .on_hover_text(&o.target);
+                });
+                row.col(|ui| {
+                    ui.label(&o.detail).on_hover_text(&o.detail);
+                });
+            });
+        });
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.poll(&ctx);
+        egui::Panel::top("top").show(ui, |ui| {
+            ui.add_space(4.0);
+            self.top_bar(ui);
+            ui.add_space(2.0);
+        });
+        egui::Panel::left("tree")
+            .resizable(true)
+            .default_size(380.0)
+            .min_size(300.0)
+            .show(ui, |ui| self.tree(ui));
+        egui::CentralPanel::default().show(ui, |ui| self.details(ui));
+    }
+}

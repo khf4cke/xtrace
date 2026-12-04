@@ -1,0 +1,15 @@
+[package]
+name = "proclog-gui"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Viewer that reads the proclog databases and draws the process tree and what each process touched"
+
+[dependencies]
+eframe = "0.38.0"
+egui = "0.38.0"
+egui_extras = "0.38.0"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+
+[build-dependencies]
+embed-manifest = "1.5.1"
