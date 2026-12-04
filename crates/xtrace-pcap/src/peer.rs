@@ -5,12 +5,20 @@ use std::{fmt::Write as _, net::IpAddr};
 
 use rusqlite::Connection;
 
+/// `report` の結果
+pub struct Report {
+    /// dig のような文
+    pub text: String,
+    /// 相手のアドレス (IP アドレスで聞かれたらそれ、名前なら DNS の答え)
+    pub addrs: Vec<String>,
+}
+
 /// 相手について分かっていることを dig のように並べる。`time` は FILETIME を表示用の文字列にする
 pub fn report(
     conn: &Connection,
     target: &str,
     time: &dyn Fn(i64) -> String,
-) -> rusqlite::Result<String> {
+) -> rusqlite::Result<Report> {
     let mut out = String::new();
     macro_rules! p {
         () => {
@@ -286,7 +294,7 @@ pub fn report(
             );
         }
     }
-    Ok(out)
+    Ok(Report { text: out, addrs })
 }
 
 /// 逆引きの名前 (1.2.3.4 → 4.3.2.1.in-addr.arpa)

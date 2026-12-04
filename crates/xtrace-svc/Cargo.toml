@@ -8,6 +8,7 @@ description = "User-mode service that receives process events from the driver an
 [dependencies]
 xtrace-common.workspace = true
 xtrace-pcap.workspace = true
+xtrace-rdap.workspace = true
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 sha2 = "0.11.3"
 serde_json = "1.0.135"

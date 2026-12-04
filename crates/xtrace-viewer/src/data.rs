@@ -1205,7 +1205,7 @@ pub fn bytes(b: i64) -> String {
 }
 
 /// 通信の相手 (名前か IP) について network.db に分かっていることを dig のような文章にする
-pub fn peer_report(db: &Path, target: &str) -> Result<String, String> {
+pub fn peer_report(db: &Path, target: &str) -> Result<xtrace_pcap::peer::Report, String> {
     let c = open(db).map_err(|e| format!("network.db: {e}"))?;
     let has_peer_tables = c
         .query_row(

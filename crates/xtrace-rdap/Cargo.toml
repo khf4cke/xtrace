@@ -1,0 +1,10 @@
+[package]
+name = "xtrace-rdap"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "RDAP lookups of who owns an IP address (IANA bootstrap, per-RIR servers, rate limits, no personal data kept)"
+
+[dependencies]
+serde_json = "1.0.135"
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Networking_WinHttp"] }

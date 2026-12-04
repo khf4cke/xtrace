@@ -16,8 +16,8 @@ use std::{
     collections::HashSet,
     path::PathBuf,
     sync::{
-        Arc,
-        mpsc::{Receiver, channel},
+        Arc, Mutex,
+        mpsc::{Receiver, Sender, channel},
     },
 };
 
@@ -118,6 +118,12 @@ enum ListMode {
     Timeline,
 }
 
+/// ビューアから 24 時間に RDAP を問い合わせる上限 (サービスの 500 回と合わせても RIPE NCC の 1 日 1,000 件より下)
+const VIEWER_RDAP_DAILY_MAX: usize = 100;
+/// その場で調べた RDAP の結果 (相手, アドレス, 結果。調べ中は None)
+type RdapLive = (String, String, Option<Result<String, String>>);
+type RdapLive3 = (String, String, Result<String, String>);
+
 struct App {
     dir: String,
     range: Range,
@@ -171,12 +177,19 @@ struct App {
     /// 書き出しの結果 (表示する文, 書いたファイル)
     export_msg: Option<(String, Option<PathBuf>)>,
     /// 「通信」タブで選んだ相手 (名前か IP) と、その詳しい情報 (読み込み中は None)
-    peer: Option<(String, Option<Result<String, String>>)>,
-    peer_rx: Option<Receiver<(String, Result<String, String>)>>,
+    peer: Option<(String, Option<Result<xtrace_pcap::peer::Report, String>>)>,
+    peer_rx: Option<Receiver<(String, Result<xtrace_pcap::peer::Report, String>)>>,
+    /// RDAP をその場で問い合わせる (ビューアに 1 つ。間隔と 24 時間の回数の上限を共有する)
+    rdap: Arc<Mutex<xtrace_rdap::Client>>,
+    /// その場で調べた結果 (相手, アドレス, 結果。調べ中は None)
+    rdap_live: Vec<RdapLive>,
+    rdap_tx: Sender<RdapLive3>,
+    rdap_rx: Receiver<RdapLive3>,
 }
 
 impl App {
     fn new(dir: String) -> Self {
+        let (rdap_tx, rdap_rx) = channel();
         let mut app = Self {
             dir,
             range: Range::Day,
@@ -214,6 +227,13 @@ impl App {
             export_msg: None,
             peer: None,
             peer_rx: None,
+            rdap: Arc::new(Mutex::new(xtrace_rdap::Client::new(
+                xtrace_rdap::RdapServer::Iana,
+                VIEWER_RDAP_DAILY_MAX,
+            ))),
+            rdap_live: Vec::new(),
+            rdap_tx,
+            rdap_rx,
         };
         app.reload(None);
         app
@@ -335,6 +355,15 @@ impl App {
                 Err(e) => (format!("書き出せませんでした: {e}"), None),
             });
         }
+        while let Ok((t, a, r)) = self.rdap_rx.try_recv() {
+            if let Some(e) = self
+                .rdap_live
+                .iter_mut()
+                .find(|e| e.0 == t && e.1 == a && e.2.is_none())
+            {
+                e.2 = Some(r);
+            }
+        }
         if let Some(rx) = &self.peer_rx
             && let Ok((target, r)) = rx.try_recv()
         {
@@ -357,6 +386,7 @@ impl App {
             || self.find_rx.is_some()
             || self.export_rx.is_some()
             || self.peer_rx.is_some()
+            || self.rdap_live.iter().any(|e| e.2.is_none())
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
@@ -1178,6 +1208,9 @@ impl App {
         let Some(snap) = &self.snap else { return };
         let db = snap.dir.join("network.db");
         self.peer = Some((target.clone(), None));
+        // 前の相手でその場で調べた結果は捨てる (調べ中のものは残す)
+        self.rdap_live
+            .retain(|(t, _, r)| *t == target || r.is_none());
         let (tx, rx) = channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -1188,13 +1221,45 @@ impl App {
         self.peer_rx = Some(rx);
     }
 
+    /// アドレスの持ち主をその場で RDAP に問い合わせる (別スレッド。結果は保存しない)
+    fn lookup_rdap(&mut self, ctx: &egui::Context, target: String, addr: String) {
+        let Ok(ip) = addr.parse::<std::net::IpAddr>() else {
+            return;
+        };
+        self.rdap_live
+            .retain(|(t, a, _)| !(*t == target && *a == addr));
+        self.rdap_live.push((target.clone(), addr.clone(), None));
+        let client = self.rdap.clone();
+        let tx = self.rdap_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            // 問い合わせは 1 つずつ (間隔と回数の上限を守る)
+            let r = client
+                .lock()
+                .map_err(|_| "RDAP client is broken".to_string())
+                .and_then(|mut c| c.lookup(ip).map_err(|e| e.to_string()))
+                .map(|r| {
+                    format!(
+                        ";; owner of {addr} (RDAP now from the viewer, not saved; HTTP {}, {})\n{}",
+                        r.status,
+                        r.url,
+                        r.summary()
+                    )
+                });
+            let _ = tx.send((target, addr, r));
+            ctx.request_repaint();
+        });
+    }
+
     /// 選んだ相手の詳しい情報 (DNS の各レコード・IP の持ち主・TLS 証明書・通信したプロセス)
     fn peer_panel(&mut self, ui: &mut Ui) {
         let Some((target, info)) = &self.peer else {
             return;
         };
+        let target = target.clone();
         ui.separator();
         let (mut close, mut timeline) = (false, false);
+        let mut ask: Option<String> = None;
         ui.horizontal(|ui| {
             ui.strong(format!("相手の詳しい情報: {target}"))
                 .on_hover_text(
@@ -1207,15 +1272,62 @@ impl App {
             {
                 timeline = true;
             }
-            if let Some(Ok(t)) = info
+            if let Some(Ok(rep)) = info
                 && ui.small_button("コピー").clicked()
             {
-                ui.ctx().copy_text(t.clone());
+                let mut t = String::new();
+                for (_, _, r) in self.rdap_live.iter().filter(|e| e.0 == target) {
+                    if let Some(Ok(s)) = r {
+                        t += s;
+                        t.push('\n');
+                    }
+                }
+                t += &rep.text;
+                ui.ctx().copy_text(t);
             }
             if ui.small_button("閉じる").clicked() {
                 close = true;
             }
         });
+        // その場で RDAP に問い合わせるボタン (アドレスごと)
+        if let Some(Ok(rep)) = info
+            && !rep.addrs.is_empty()
+        {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("持ち主を RDAP で今調べる:").on_hover_text(
+                    "IANA の一覧で、そのアドレスを持つ RIR (ARIN / RIPE NCC / APNIC / LACNIC / AFRINIC) の\n\
+                     RDAP に問い合わせる。相手の IP アドレスを RIR に送る。\n\
+                     結果は画面に出すだけで保存しない (組織・範囲・国・AS だけで、担当者の連絡先は出さない)。\n\
+                     2 秒に 1 回、このビューアから 24 時間に 100 回まで",
+                );
+                for a in rep.addrs.iter().take(8) {
+                    let global = a
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(xtrace_rdap::is_global);
+                    let busy = self
+                        .rdap_live
+                        .iter()
+                        .any(|(t, x, r)| *t == target && x == a && r.is_none());
+                    let r = ui
+                        .add_enabled(global && !busy, egui::Button::new(a).small())
+                        .on_disabled_hover_text(if busy {
+                            "調べています"
+                        } else {
+                            "プライベートなど、RDAP に登録されていないアドレス"
+                        });
+                    if r.clicked() {
+                        ask = Some(a.clone());
+                    }
+                }
+                if let Ok(mut c) = self.rdap.try_lock() {
+                    let (used, max) = c.used();
+                    ui.label(RichText::new(format!("(24 時間で {used} / {max} 回)")).small().weak());
+                }
+                if self.rdap_live.iter().any(|e| e.2.is_none()) {
+                    ui.spinner();
+                }
+            });
+        }
         match info {
             None => {
                 ui.spinner();
@@ -1223,17 +1335,43 @@ impl App {
             Some(Err(e)) => {
                 ui.label(RichText::new(e).weak());
             }
-            Some(Ok(t)) => {
+            Some(Ok(rep)) => {
+                let live: Vec<String> = self
+                    .rdap_live
+                    .iter()
+                    .filter(|e| e.0 == target)
+                    .filter_map(|(_, a, r)| match r {
+                        Some(Ok(s)) => Some(s.clone()),
+                        Some(Err(e)) => Some(format!(";; owner of {a}: not looked up now ({e})\n")),
+                        None => None,
+                    })
+                    .collect();
                 egui::ScrollArea::both()
                     .id_salt("peer")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        for s in &live {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(s.trim_end())
+                                        .monospace()
+                                        .color(ui.visuals().strong_text_color()),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                            );
+                        }
+                        if !live.is_empty() {
+                            ui.add_space(6.0);
+                        }
                         ui.add(
-                            egui::Label::new(RichText::new(t).monospace())
+                            egui::Label::new(RichText::new(&rep.text).monospace())
                                 .wrap_mode(egui::TextWrapMode::Extend),
                         );
                     });
             }
+        }
+        if let Some(a) = ask {
+            self.lookup_rdap(ui.ctx(), target.clone(), a);
         }
         if timeline {
             self.list_mode = ListMode::Timeline;

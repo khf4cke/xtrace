@@ -4998,6 +4998,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "xtrace-rdap"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "xtrace-svc"
 version = "0.1.0"
 dependencies = [
@@ -5008,6 +5016,7 @@ dependencies = [
  "windows-sys 0.101.0",
  "xtrace-common",
  "xtrace-pcap",
+ "xtrace-rdap",
 ]
 
 [[package]]
@@ -5021,6 +5030,7 @@ dependencies = [
  "rusqlite",
  "windows-sys 0.101.0",
  "xtrace-pcap",
+ "xtrace-rdap",
 ]
 
 [[package]]

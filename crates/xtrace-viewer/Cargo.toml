@@ -10,6 +10,7 @@ eframe = "0.38.0"
 egui = "0.38.0"
 egui_extras = "0.38.0"
 xtrace-pcap.workspace = true
+xtrace-rdap.workspace = true
 rusqlite ={ version = "0.43.0", features = ["bundled"] }
 windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_System_Time"] }
 

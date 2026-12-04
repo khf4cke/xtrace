@@ -1774,7 +1774,7 @@ pub fn show_peer(path: &Path, target: &str) -> rusqlite::Result<()> {
     let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     print!(
         "{}",
-        xtrace_pcap::peer::report(&conn, target, &format_filetime)?
+        xtrace_pcap::peer::report(&conn, target, &format_filetime)?.text
     );
     Ok(())
 }
