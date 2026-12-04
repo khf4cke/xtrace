@@ -615,6 +615,8 @@ fn writer_loop(
 
     loop {
         if Instant::now() >= next_retention {
+            let started = Instant::now();
+            crate::slow::begin();
             if let Err(e) = record_volumes(&conn) {
                 crate::log!("fileops: recording volumes failed: {e}");
             }
@@ -630,6 +632,8 @@ fn writer_loop(
             // 長く操作のなかったプロセスの行は events が無くても消えるので、毎回忘れる
             procs.forget_rows();
             crate::chain::log_head(&conn, "file_events", "fileops", &chain_prev);
+            let ms = started.elapsed().as_millis() as u64;
+            crate::slow::end("fileops", "retention", 0, ms);
             next_retention = Instant::now() + RETENTION_CHECK;
         }
 
@@ -653,6 +657,7 @@ fn writer_loop(
         let due = deadline.is_some_and(|d| Instant::now() >= d);
         if !batch.is_empty() && (batch.len() >= BATCH_MAX || due || closed) {
             let t = Instant::now();
+            crate::slow::begin();
             let r = flush(
                 &mut conn,
                 session_id,
@@ -662,6 +667,7 @@ fn writer_loop(
                 &mut chain_prev,
             );
             let ms = t.elapsed().as_millis() as u64;
+            crate::slow::end("fileops", "batch", batch.len(), ms);
             stats.flush_ms += ms;
             stats.max_flush_ms = stats.max_flush_ms.max(ms);
             match r {
@@ -709,6 +715,7 @@ fn flush(
     batch: &[Msg],
     chain: &mut crate::chain::Hash,
 ) -> rusqlite::Result<u64> {
+    crate::slow::mark("prepare");
     let tx = conn.transaction()?;
     let mut inserted = 0;
     let mut prev = *chain;
@@ -811,7 +818,9 @@ fn flush(
             touch_proc.execute(params![seen, id])?;
         }
     }
+    crate::slow::mark("insert");
     tx.commit()?;
+    crate::slow::mark("commit");
     *chain = prev;
     Ok(inserted)
 }

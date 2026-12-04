@@ -442,6 +442,8 @@ fn writer_loop(
 
     loop {
         if Instant::now() >= next_retention {
+            let started = Instant::now();
+            crate::slow::begin();
             if let Err(e) = record_volumes(&conn) {
                 crate::log!("images: recording volumes failed: {e}");
             }
@@ -456,6 +458,8 @@ fn writer_loop(
             }
             procs.forget_rows();
             crate::chain::log_head(&conn, "image_loads", "images", &chain_prev);
+            let ms = started.elapsed().as_millis() as u64;
+            crate::slow::end("images", "retention", 0, ms);
             next_retention = Instant::now() + RETENTION_CHECK;
         }
 
@@ -479,6 +483,7 @@ fn writer_loop(
         let due = deadline.is_some_and(|d| Instant::now() >= d);
         if !batch.is_empty() && (batch.len() >= BATCH_MAX || due || closed) {
             let t = Instant::now();
+            crate::slow::begin();
             let r = flush(
                 &mut conn,
                 session_id,
@@ -489,6 +494,7 @@ fn writer_loop(
                 &mut chain_prev,
             );
             let ms = t.elapsed().as_millis() as u64;
+            crate::slow::end("images", "batch", batch.len(), ms);
             stats.flush_ms += ms;
             stats.max_flush_ms = stats.max_flush_ms.max(ms);
             match r {
@@ -551,6 +557,7 @@ fn flush(
             _ => String::new(),
         })
         .collect();
+    crate::slow::mark("sha256");
     // 署名は、同じ中身を前に調べた結果が DB にあればそれを使う。無ければ NULL で入れて
     // 署名のスレッドに任せる (ファイルはここでは調べない)
     let mut unsigned = false;
@@ -567,6 +574,7 @@ fn flush(
         })
         .collect::<rusqlite::Result<_>>()?;
 
+    crate::slow::mark("prepare");
     let tx = conn.transaction()?;
     let mut inserted = 0;
     let mut prev = *chain;
@@ -654,7 +662,9 @@ fn flush(
             touch_proc.execute(params![seen, id])?;
         }
     }
+    crate::slow::mark("insert");
     tx.commit()?;
+    crate::slow::mark("commit");
     *chain = prev;
     Ok((inserted, unsigned))
 }
