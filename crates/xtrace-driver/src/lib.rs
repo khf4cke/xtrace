@@ -44,9 +44,9 @@ use wdk_sys::{
 use xtrace_common::{
     EventKind, IOCTL_XTRACE_READ_EVENTS, IOCTL_XTRACE_READ_FILE_EVENTS,
     IOCTL_XTRACE_READ_IMAGE_EVENTS, IOCTL_XTRACE_READ_NET_DATA, IOCTL_XTRACE_READ_NET_EVENTS,
-    IOCTL_XTRACE_READ_REG_EVENTS, IOCTL_XTRACE_REGISTER_EVENT, IOCTL_XTRACE_SET_NET_CONFIG,
-    MAX_COMMAND_LINE, MAX_IMAGE_PATH, MAX_SID, PROTOCOL_VERSION, ProcessEvent, ReadEventsHeader,
-    TOKEN_ELEVATED, TOKEN_INFO_VALID,
+    IOCTL_XTRACE_READ_NET_PACKETS, IOCTL_XTRACE_READ_REG_EVENTS, IOCTL_XTRACE_REGISTER_EVENT,
+    IOCTL_XTRACE_SET_NET_CONFIG, MAX_COMMAND_LINE, MAX_IMAGE_PATH, MAX_SID, PROTOCOL_VERSION,
+    ProcessEvent, ReadEventsHeader, TOKEN_ELEVATED, TOKEN_INFO_VALID,
 };
 
 const TRUE: BOOLEAN = 1;
@@ -459,6 +459,9 @@ unsafe extern "C" fn dispatch_device_control(_dev: *mut DEVICE_OBJECT, irp: *mut
         IOCTL_XTRACE_READ_NET_EVENTS => unsafe { netops::ioctl_read(buf, out_len) },
         IOCTL_XTRACE_READ_NET_DATA => unsafe {
             netops::ioctl_read_data((*irp).MdlAddress, out_len)
+        },
+        IOCTL_XTRACE_READ_NET_PACKETS => unsafe {
+            netops::ioctl_read_packets((*irp).MdlAddress, out_len)
         },
         IOCTL_XTRACE_SET_NET_CONFIG => unsafe { netops::ioctl_set_config(buf, in_len) },
         _ => (STATUS_INVALID_DEVICE_REQUEST, 0),

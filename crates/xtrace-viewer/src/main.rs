@@ -318,10 +318,12 @@ impl App {
             self.export_msg = Some(match r {
                 Ok((path, s)) => (
                     format!(
-                        "{} に書き出しました ({} 通信, {} パケット)",
+                        "{} に書き出しました ({} 通信, {} パケット。本物 {} パケット / {} 通信、残りは記録から作成)",
                         path.display(),
                         s.flows,
-                        s.packets
+                        s.packets,
+                        s.real_packets,
+                        s.real_flows
                     ),
                     Some(path),
                 ),

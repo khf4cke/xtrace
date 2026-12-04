@@ -56,13 +56,115 @@ pub struct ExportStats {
     pub flows: u64,
     pub packets: u64,
     pub bytes: u64,
+    /// そのうち本物のパケット (IP 層で取ったもの) の数。残りは記録から作ったもの
+    pub real_packets: u64,
+    /// 本物のパケットで書いた通信の数
+    pub real_flows: u64,
+}
+
+/// IP パケットの宛先などを読んだもの
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IpInfo {
+    pub version: u8,
+    /// トランスポートのプロトコル番号 (IPv6 は拡張ヘッダをたどった先)
+    pub protocol: u8,
+    pub src: IpAddr,
+    pub dst: IpAddr,
+    /// TCP / UDP のポート (それ以外は 0)
+    pub src_port: u16,
+    pub dst_port: u16,
+    /// IP ヘッダとトランスポートヘッダを合わせた長さ (この後ろがデータ)
+    pub header_len: usize,
+}
+
+/// IP ヘッダから始まるパケットを読む。足りなければ None
+pub fn parse_ip(p: &[u8]) -> Option<IpInfo> {
+    let version = p.first()? >> 4;
+    let (protocol, src, dst, mut pos) = match version {
+        4 => {
+            let ihl = ((p[0] & 0x0f) as usize) * 4;
+            if ihl < 20 || p.len() < ihl {
+                return None;
+            }
+            let src: [u8; 4] = p[12..16].try_into().ok()?;
+            let dst: [u8; 4] = p[16..20].try_into().ok()?;
+            // 先頭でない断片はトランスポートヘッダを持たない
+            let frag_offset = u16::from_be_bytes([p[6], p[7]]) & 0x1fff;
+            if frag_offset != 0 {
+                return Some(IpInfo {
+                    version,
+                    protocol: p[9],
+                    src: IpAddr::from(src),
+                    dst: IpAddr::from(dst),
+                    src_port: 0,
+                    dst_port: 0,
+                    header_len: ihl,
+                });
+            }
+            (p[9], IpAddr::from(src), IpAddr::from(dst), ihl)
+        }
+        6 => {
+            if p.len() < 40 {
+                return None;
+            }
+            let src: [u8; 16] = p[8..24].try_into().ok()?;
+            let dst: [u8; 16] = p[24..40].try_into().ok()?;
+            let mut next = p[6];
+            let mut pos = 40;
+            // 拡張ヘッダ: hop-by-hop 0、routing 43、fragment 44、destination options 60
+            for _ in 0..8 {
+                match next {
+                    0 | 43 | 60 => {
+                        let len = (*p.get(pos + 1)? as usize + 1) * 8;
+                        next = *p.get(pos)?;
+                        pos += len;
+                    }
+                    44 => {
+                        next = *p.get(pos)?;
+                        pos += 8;
+                    }
+                    _ => break,
+                }
+            }
+            (next, IpAddr::from(src), IpAddr::from(dst), pos)
+        }
+        _ => return None,
+    };
+    let (mut src_port, mut dst_port) = (0, 0);
+    match protocol {
+        6 | 17 => {
+            src_port = u16::from_be_bytes([*p.get(pos)?, *p.get(pos + 1)?]);
+            dst_port = u16::from_be_bytes([*p.get(pos + 2)?, *p.get(pos + 3)?]);
+            pos += if protocol == 6 {
+                ((*p.get(pos + 12)? >> 4) as usize * 4).max(20)
+            } else {
+                8
+            };
+        }
+        1 | 58 => pos += 8,
+        _ => {}
+    }
+    Some(IpInfo {
+        version,
+        protocol,
+        src,
+        dst,
+        src_port,
+        dst_port,
+        header_len: pos.min(p.len()),
+    })
 }
 
 /// network.db から `flow_ids` (flows.id) の通信を読み出して pcapng を書く
-pub fn export(conn: &Connection, flow_ids: &[i64], out: &mut impl Write) -> io::Result<ExportStats> {
+pub fn export(
+    conn: &Connection,
+    flow_ids: &[i64],
+    out: &mut impl Write,
+) -> io::Result<ExportStats> {
     let flows = load_flows(conn, flow_ids).map_err(io::Error::other)?;
     let chunks = load_chunks(conn, flow_ids).map_err(io::Error::other)?;
-    write_pcapng(out, &flows, &chunks)
+    let real = load_packets(conn, flow_ids).map_err(io::Error::other)?;
+    write_pcapng(out, &flows, &chunks, &real)
 }
 
 fn placeholders(n: usize) -> String {
@@ -123,6 +225,40 @@ fn load_flows(conn: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<Flow>> {
     Ok(out)
 }
 
+/// network.db の packets にある本物のパケット (表が無い古い DB なら空)
+fn load_packets(conn: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<RealPacket>> {
+    let exists: bool = conn.query_row(
+        "SELECT count(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'packets'",
+        [],
+        |r| r.get(0),
+    )?;
+    let mut out = Vec::new();
+    if !exists {
+        return Ok(out);
+    }
+    for part in ids.chunks(500) {
+        // bit3: IP ヘッダが無い (受信で IP ヘッダの前に戻れなかった) ものは書けない
+        let sql = format!(
+            "SELECT flow_ref, timestamp, original_length, data FROM packets
+             WHERE flow_ref IN ({}) AND flags & 8 = 0 ORDER BY id",
+            placeholders(part.len())
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(part), |r| {
+            Ok(RealPacket {
+                flow: r.get(0)?,
+                timestamp: r.get(1)?,
+                original_length: r.get::<_, i64>(2)? as u32,
+                data: r.get(3)?,
+            })
+        })?;
+        for p in rows {
+            out.push(p?);
+        }
+    }
+    Ok(out)
+}
+
 fn load_chunks(conn: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<Chunk>> {
     let mut out = Vec::new();
     for part in ids.chunks(500) {
@@ -148,12 +284,24 @@ fn load_chunks(conn: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<Chunk>> {
     Ok(out)
 }
 
-/// 合成した 1 パケット
+/// IP 層で取った本物のパケット (IP ヘッダから)
+#[derive(Clone, Debug)]
+pub struct RealPacket {
+    pub flow: i64,
+    pub timestamp: i64,
+    /// 本来の長さ (保存の上限で `data` より長いことがある)
+    pub original_length: u32,
+    pub data: Vec<u8>,
+}
+
+/// 書き出す 1 パケット (合成したもの、または本物)
 struct Packet {
     timestamp: i64,
     /// 同じ時刻の中での順番 (ハンドシェイク → データ → FIN)
     order: u64,
     data: Vec<u8>,
+    /// 本来の長さ (切り詰めていなければ data.len())
+    orig_len: u32,
     comment: Option<String>,
 }
 
@@ -165,8 +313,14 @@ struct TcpState {
     seen: [u64; 2],
 }
 
-/// pcapng を書く。`chunks` は時刻順でなくてよい
-pub fn write_pcapng(out: &mut impl Write, flows: &[Flow], chunks: &[Chunk]) -> io::Result<ExportStats> {
+/// pcapng を書く。`chunks` と `real` は時刻順でなくてよい。
+/// 本物のパケット (`real`) がある通信はそれを書き、無い通信だけ `chunks` からパケットを作る
+pub fn write_pcapng(
+    out: &mut impl Write,
+    flows: &[Flow],
+    chunks: &[Chunk],
+    real: &[RealPacket],
+) -> io::Result<ExportStats> {
     let mut packets: Vec<Packet> = Vec::new();
     let mut order = 0u64;
     let mut next = || {
@@ -177,7 +331,35 @@ pub fn write_pcapng(out: &mut impl Write, flows: &[Flow], chunks: &[Chunk]) -> i
     let mut tcp: HashMap<i64, TcpState> = HashMap::new();
     let mut first_comment: HashMap<i64, bool> = HashMap::new();
 
-    for f in flows {
+    // 本物のパケット: 通信ごとに時刻順、最初の 1 つにコメント
+    let mut real_sorted: Vec<&RealPacket> = real
+        .iter()
+        .filter(|p| by_id.contains_key(&p.flow))
+        .collect();
+    real_sorted.sort_by_key(|p| p.timestamp);
+    let mut has_real: HashMap<i64, ()> = HashMap::new();
+    for p in real_sorted {
+        let f = by_id[&p.flow];
+        let comment = if has_real.insert(f.id, ()).is_none() {
+            Some(f.comment.clone())
+        } else {
+            None
+        };
+        packets.push(Packet {
+            timestamp: p.timestamp,
+            order: next(),
+            data: p.data.clone(),
+            orig_len: p.original_length,
+            comment,
+        });
+    }
+    let real_count = packets.len() as u64;
+    let synth: Vec<&Flow> = flows
+        .iter()
+        .filter(|f| !has_real.contains_key(&f.id))
+        .collect();
+
+    for f in synth.iter().copied() {
         if f.protocol == 6 {
             let st = TcpState {
                 isn: [isn(f.id, 0), isn(f.id, 1)],
@@ -186,7 +368,14 @@ pub fn write_pcapng(out: &mut impl Write, flows: &[Flow], chunks: &[Chunk]) -> i
             // 始めた側 (direction) から SYN、相手から SYN-ACK、ACK
             let (a, b) = if f.direction == 0 { (0, 1) } else { (1, 0) };
             let syn = tcp_packet(f, a, st.isn[a], 0, TCP_SYN, &[]);
-            let synack = tcp_packet(f, b, st.isn[b], st.isn[a].wrapping_add(1), TCP_SYN | TCP_ACK, &[]);
+            let synack = tcp_packet(
+                f,
+                b,
+                st.isn[b],
+                st.isn[a].wrapping_add(1),
+                TCP_SYN | TCP_ACK,
+                &[],
+            );
             let ack = tcp_packet(
                 f,
                 a,
@@ -199,6 +388,7 @@ pub fn write_pcapng(out: &mut impl Write, flows: &[Flow], chunks: &[Chunk]) -> i
                 timestamp: f.timestamp,
                 order: next(),
                 data: syn,
+                orig_len: 0,
                 comment: Some(f.comment.clone()),
             });
             first_comment.insert(f.id, true);
@@ -207,6 +397,7 @@ pub fn write_pcapng(out: &mut impl Write, flows: &[Flow], chunks: &[Chunk]) -> i
                     timestamp: f.timestamp,
                     order: next(),
                     data: p,
+                    orig_len: 0,
                     comment: None,
                 });
             }
@@ -218,7 +409,12 @@ pub fn write_pcapng(out: &mut impl Write, flows: &[Flow], chunks: &[Chunk]) -> i
     let mut sorted: Vec<&Chunk> = chunks.iter().collect();
     sorted.sort_by_key(|c| c.timestamp);
     for c in sorted {
-        let Some(f) = by_id.get(&c.flow) else { continue };
+        let Some(f) = by_id.get(&c.flow) else {
+            continue;
+        };
+        if has_real.contains_key(&f.id) {
+            continue;
+        }
         let dir = (c.direction as usize).min(1);
         let comment = if first_comment.insert(f.id, true).is_none() {
             Some(f.comment.clone())
@@ -242,6 +438,7 @@ pub fn write_pcapng(out: &mut impl Write, flows: &[Flow], chunks: &[Chunk]) -> i
                     timestamp: c.timestamp,
                     order: next(),
                     data: p,
+                    orig_len: 0,
                     comment: comment.take(),
                 });
                 if end == pos {
@@ -255,13 +452,14 @@ pub fn write_pcapng(out: &mut impl Write, flows: &[Flow], chunks: &[Chunk]) -> i
                 timestamp: c.timestamp,
                 order: next(),
                 data: datagram(f, dir, &c.data),
+                orig_len: 0,
                 comment,
             });
         }
     }
 
     // TCP の終わり: 始めた側から FIN、相手から FIN-ACK、ACK
-    for f in flows {
+    for f in synth.iter().copied() {
         let (Some(end), Some(st)) = (f.ended_at, tcp.get(&f.id)) else {
             continue;
         };
@@ -285,6 +483,7 @@ pub fn write_pcapng(out: &mut impl Write, flows: &[Flow], chunks: &[Chunk]) -> i
                 timestamp: end,
                 order: next(),
                 data: tcp_packet(f, dir, s, ack, flags, &[]),
+                orig_len: 0,
                 comment: None,
             });
         }
@@ -293,6 +492,8 @@ pub fn write_pcapng(out: &mut impl Write, flows: &[Flow], chunks: &[Chunk]) -> i
     packets.sort_by_key(|p| (p.timestamp, p.order));
     let mut stats = ExportStats {
         flows: flows.len() as u64,
+        real_packets: real_count,
+        real_flows: has_real.len() as u64,
         ..Default::default()
     };
     write_header(out)?;
@@ -307,7 +508,9 @@ pub fn write_pcapng(out: &mut impl Write, flows: &[Flow], chunks: &[Chunk]) -> i
 
 /// 通信ごと・向きごとの初期シーケンス番号 (見分けやすいよう固定の式で決める)
 fn isn(flow: i64, dir: usize) -> u32 {
-    (flow as u32).wrapping_mul(2_654_435_761).wrapping_add(dir as u32 * 0x4000_0000)
+    (flow as u32)
+        .wrapping_mul(2_654_435_761)
+        .wrapping_add(dir as u32 * 0x4000_0000)
 }
 
 const TCP_FIN: u8 = 0x01;
@@ -489,8 +692,8 @@ fn write_packet(out: &mut impl Write, p: &Packet) -> io::Result<()> {
     epb.extend(0u32.to_le_bytes()); // interface 0
     epb.extend(((ts >> 32) as u32).to_le_bytes());
     epb.extend((ts as u32).to_le_bytes());
-    epb.extend((p.data.len() as u32).to_le_bytes());
-    epb.extend((p.data.len() as u32).to_le_bytes());
+    epb.extend((p.data.len() as u32).to_le_bytes()); // caplen
+    epb.extend(p.orig_len.max(p.data.len() as u32).to_le_bytes()); // origlen
     epb.extend(&p.data);
     epb.resize(pad4(epb.len()), 0);
     if let Some(c) = &p.comment {
@@ -541,7 +744,7 @@ mod tests {
             },
         ];
         let mut out = Vec::new();
-        let s = write_pcapng(&mut out, &[f], &chunks).unwrap();
+        let s = write_pcapng(&mut out, &[f], &chunks, &[]).unwrap();
         // SYN, SYN-ACK, ACK, データ 2, FIN 3
         assert_eq!(s.packets, 8);
         // SHB の先頭とブロック長の整合
@@ -575,5 +778,91 @@ mod tests {
         pseudo.extend([0, 6]);
         pseudo.extend((seg.len() as u16).to_be_bytes());
         assert_eq!(fold(sum16(&pseudo).wrapping_add(sum16(seg))), 0xffff);
+    }
+
+    #[test]
+    fn parse_ip_reads_synthesized() {
+        let f = flow();
+        let p = tcp_packet(&f, 0, 1, 2, TCP_ACK, b"hello");
+        let i = parse_ip(&p).unwrap();
+        assert_eq!(i.version, 4);
+        assert_eq!(i.protocol, 6);
+        assert_eq!(i.src, f.local);
+        assert_eq!(i.dst, f.remote);
+        assert_eq!((i.src_port, i.dst_port), (50000, f.remote_port));
+        assert_eq!(i.header_len, 40);
+        assert_eq!(&p[i.header_len..], b"hello");
+
+        let mut f6 = flow();
+        f6.protocol = 17;
+        f6.local = "fe80::1".parse().unwrap();
+        f6.remote = "2001:db8::2".parse().unwrap();
+        let u = datagram(&f6, 1, b"dns");
+        let i = parse_ip(&u).unwrap();
+        assert_eq!((i.version, i.protocol), (6, 17));
+        assert_eq!(i.src, f6.remote);
+        assert_eq!(i.header_len, 48);
+        assert!(parse_ip(&[0x45, 0]).is_none());
+    }
+
+    #[test]
+    fn real_packets_replace_synthesized() {
+        let f = flow();
+        let mut f2 = flow();
+        f2.id = 2;
+        f2.timestamp += 100;
+        let chunks = vec![
+            Chunk {
+                flow: 1,
+                timestamp: f.timestamp + 2,
+                direction: 0,
+                offset: 0,
+                data: b"GET ".to_vec(),
+            },
+            Chunk {
+                flow: 2,
+                timestamp: f.timestamp + 200,
+                direction: 0,
+                offset: 0,
+                data: b"GET ".to_vec(),
+            },
+        ];
+        let pkt = tcp_packet(&f, 0, 7, 0, TCP_SYN, &[]);
+        let real = vec![
+            RealPacket {
+                flow: 1,
+                timestamp: f.timestamp + 1,
+                original_length: 1500,
+                data: pkt.clone(),
+            },
+            RealPacket {
+                flow: 1,
+                timestamp: f.timestamp,
+                original_length: 0,
+                data: pkt.clone(),
+            },
+        ];
+        let mut out = Vec::new();
+        let s = write_pcapng(&mut out, &[f, f2], &chunks, &real).unwrap();
+        // flow 1: 本物 2、flow 2: 合成 (ハンドシェイク 3 + データ 1 + FIN 3)
+        assert_eq!(s.real_packets, 2);
+        assert_eq!(s.real_flows, 1);
+        assert_eq!(s.packets, 2 + 7);
+        // 先頭のブロック (SHB, IDB) の次が最も早い本物のパケット: origlen = caplen
+        let mut pos = 0;
+        for _ in 0..2 {
+            pos += u32::from_le_bytes(out[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        }
+        let cap = u32::from_le_bytes(out[pos + 20..pos + 24].try_into().unwrap());
+        let orig = u32::from_le_bytes(out[pos + 24..pos + 28].try_into().unwrap());
+        assert_eq!((cap, orig), (pkt.len() as u32, pkt.len() as u32));
+        let len = u32::from_le_bytes(out[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        assert!(
+            out[pos..pos + len].windows(5).any(|w| w == b"pid=1"),
+            "comment on first real"
+        );
+        pos += len;
+        let orig = u32::from_le_bytes(out[pos + 24..pos + 28].try_into().unwrap());
+        assert_eq!(orig, 1500);
     }
 }

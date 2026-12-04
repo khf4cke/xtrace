@@ -39,6 +39,8 @@ const DEFAULT_NET_DB: &str = r"C:\ProgramData\xtrace\network.db";
 const DEFAULT_NET_RETENTION_DAYS: u32 = 7;
 /// 1 通信・片方向あたり保存する中身のバイト数の既定
 const DEFAULT_NET_CAPTURE_BYTES: u32 = 1 << 20;
+/// IP パケットを 1 つあたり取る上限 (IPv6 ヘッダ + 最大の IP ペイロード)
+const DEFAULT_NET_PACKET_BYTES: u32 = 65_535 + 40;
 const SERVICE_LOG: &str = r"C:\ProgramData\xtrace\xtrace-svc.log";
 
 /// コンソール実行時の停止フラグ (Ctrl+C で立つ)
@@ -81,6 +83,7 @@ struct Args {
     no_net_db: bool,
     net_retention_days: Option<u32>,
     net_capture_bytes: Option<u32>,
+    net_packet_bytes: Option<u32>,
 }
 
 fn main() {
@@ -119,282 +122,303 @@ fn main() {
         .net_retention_days
         .unwrap_or(DEFAULT_NET_RETENTION_DAYS);
     let net_capture_bytes = args.net_capture_bytes.unwrap_or(DEFAULT_NET_CAPTURE_BYTES);
+    let net_packet_bytes = args.net_packet_bytes.unwrap_or(DEFAULT_NET_PACKET_BYTES);
 
-    let code =
-        match args.command {
-            Command::Show(n) => match db::show_recent(&db, n) {
+    let code = match args.command {
+        Command::Show(n) => match db::show_recent(&db, n) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("failed to read {}: {e}", db.display());
+                1
+            }
+        },
+        Command::ShowFiles(n) => {
+            let path = args
+                .file_db
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_FILE_DB));
+            match filedb::show_recent(&path, n) {
                 Ok(()) => 0,
                 Err(e) => {
-                    eprintln!("failed to read {}: {e}", db.display());
+                    eprintln!("failed to read {}: {e}", path.display());
                     1
                 }
-            },
-            Command::ShowFiles(n) => {
-                let path = args
-                    .file_db
-                    .clone()
-                    .unwrap_or_else(|| PathBuf::from(DEFAULT_FILE_DB));
-                match filedb::show_recent(&path, n) {
-                    Ok(()) => 0,
-                    Err(e) => {
-                        eprintln!("failed to read {}: {e}", path.display());
-                        1
-                    }
+            }
+        }
+        Command::ShowReg(n) => {
+            let path = args
+                .reg_db
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_REG_DB));
+            match regdb::show_recent(&path, n) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("failed to read {}: {e}", path.display());
+                    1
                 }
             }
-            Command::ShowReg(n) => {
-                let path = args
-                    .reg_db
-                    .clone()
-                    .unwrap_or_else(|| PathBuf::from(DEFAULT_REG_DB));
-                match regdb::show_recent(&path, n) {
-                    Ok(()) => 0,
-                    Err(e) => {
-                        eprintln!("failed to read {}: {e}", path.display());
-                        1
-                    }
+        }
+        Command::ShowImages(n) => {
+            let path = args
+                .image_db
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_IMAGE_DB));
+            match imagedb::show_recent(&path, n) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("failed to read {}: {e}", path.display());
+                    1
                 }
             }
-            Command::ShowImages(n) => {
-                let path = args
-                    .image_db
-                    .clone()
-                    .unwrap_or_else(|| PathBuf::from(DEFAULT_IMAGE_DB));
-                match imagedb::show_recent(&path, n) {
-                    Ok(()) => 0,
-                    Err(e) => {
-                        eprintln!("failed to read {}: {e}", path.display());
-                        1
-                    }
+        }
+        Command::ShowNet(n) => {
+            let path = args
+                .net_db
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB));
+            match netdb::show_recent(&path, n) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("failed to read {}: {e}", path.display());
+                    1
                 }
             }
-            Command::ShowNet(n) => {
-                let path = args
-                    .net_db
-                    .clone()
-                    .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB));
-                match netdb::show_recent(&path, n) {
-                    Ok(()) => 0,
-                    Err(e) => {
-                        eprintln!("failed to read {}: {e}", path.display());
-                        1
-                    }
+        }
+        Command::ExportPcap(ref out, ref ids) => {
+            let path = args
+                .net_db
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB));
+            match netdb::export_pcap(&path, ids, out) {
+                Ok(s) => {
+                    println!(
+                        "wrote {} ({} flows, {} packets, {} bytes; real packets {} in {} flows, the rest synthesized)",
+                        out.display(),
+                        s.flows,
+                        s.packets,
+                        s.bytes,
+                        s.real_packets,
+                        s.real_flows
+                    );
+                    0
+                }
+                Err(e) => {
+                    eprintln!("failed to export {}: {e}", path.display());
+                    1
                 }
             }
-            Command::ExportPcap(ref out, ref ids) => {
-                let path = args
-                    .net_db
+        }
+        Command::Verify => verify_all(&[
+            (db.clone(), "process_events", db::VERIFY_SELECT),
+            (
+                args.file_db
                     .clone()
-                    .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB));
-                match netdb::export_pcap(&path, ids, out) {
-                    Ok(s) => {
-                        println!(
-                            "wrote {} ({} flows, {} packets, {} bytes)",
-                            out.display(),
-                            s.flows,
-                            s.packets,
-                            s.bytes
-                        );
-                        0
-                    }
-                    Err(e) => {
-                        eprintln!("failed to export {}: {e}", path.display());
-                        1
-                    }
+                    .unwrap_or_else(|| PathBuf::from(DEFAULT_FILE_DB)),
+                "file_events",
+                filedb::VERIFY_SELECT,
+            ),
+            (
+                args.reg_db
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from(DEFAULT_REG_DB)),
+                "reg_events",
+                regdb::VERIFY_SELECT,
+            ),
+            (
+                args.image_db
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from(DEFAULT_IMAGE_DB)),
+                "image_loads",
+                imagedb::VERIFY_SELECT,
+            ),
+            (
+                args.net_db
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB)),
+                "flows",
+                netdb::VERIFY_SELECT,
+            ),
+            (
+                args.net_db
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB)),
+                "dns_queries",
+                netdb::DNS_VERIFY_SELECT,
+            ),
+            (
+                args.net_db
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB)),
+                "flow_data",
+                netdb::DATA_VERIFY_SELECT,
+            ),
+            (
+                args.net_db
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB)),
+                "flow_ends",
+                netdb::END_VERIFY_SELECT,
+            ),
+            (
+                args.net_db
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB)),
+                "packets",
+                netdb::PACKET_VERIFY_SELECT,
+            ),
+        ]),
+        Command::Install => {
+            // DB とログの置き場所を先に作ってアクセス権を絞る
+            let mut dirs = vec![PathBuf::from(DATA_DIR)];
+            for parent in [
+                Some(db.as_path()),
+                file_db.as_deref(),
+                reg_db.as_deref(),
+                image_db.as_deref(),
+                net_db.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .filter_map(std::path::Path::parent)
+            {
+                if !dirs.iter().any(|d| d == parent) {
+                    dirs.push(parent.to_path_buf());
                 }
             }
-            Command::Verify => verify_all(&[
-                (db.clone(), "process_events", db::VERIFY_SELECT),
-                (
+            for dir in &dirs {
+                if let Err(e) = service::secure_data_dir(dir) {
+                    eprintln!("error: cannot secure {}: {e}", dir.display());
+                    std::process::exit(1);
+                }
+            }
+            // --db を指定した場合だけ SCM の起動引数に入れる
+            let launch: Vec<OsString> = args
+                .db
+                .iter()
+                .flat_map(|p| [OsString::from("--db"), p.clone().into_os_string()])
+                .chain(
                     args.file_db
-                        .clone()
-                        .unwrap_or_else(|| PathBuf::from(DEFAULT_FILE_DB)),
-                    "file_events",
-                    filedb::VERIFY_SELECT,
-                ),
-                (
-                    args.reg_db
-                        .clone()
-                        .unwrap_or_else(|| PathBuf::from(DEFAULT_REG_DB)),
-                    "reg_events",
-                    regdb::VERIFY_SELECT,
-                ),
-                (
-                    args.image_db
-                        .clone()
-                        .unwrap_or_else(|| PathBuf::from(DEFAULT_IMAGE_DB)),
-                    "image_loads",
-                    imagedb::VERIFY_SELECT,
-                ),
-                (
-                    args.net_db
-                        .clone()
-                        .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB)),
-                    "flows",
-                    netdb::VERIFY_SELECT,
-                ),
-                (
-                    args.net_db
-                        .clone()
-                        .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB)),
-                    "dns_queries",
-                    netdb::DNS_VERIFY_SELECT,
-                ),
-                (
-                    args.net_db
-                        .clone()
-                        .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB)),
-                    "flow_data",
-                    netdb::DATA_VERIFY_SELECT,
-                ),
-                (
-                    args.net_db
-                        .clone()
-                        .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB)),
-                    "flow_ends",
-                    netdb::END_VERIFY_SELECT,
-                ),
-            ]),
-            Command::Install => {
-                // DB とログの置き場所を先に作ってアクセス権を絞る
-                let mut dirs = vec![PathBuf::from(DATA_DIR)];
-                for parent in [
-                    Some(db.as_path()),
-                    file_db.as_deref(),
-                    reg_db.as_deref(),
-                    image_db.as_deref(),
-                    net_db.as_deref(),
-                ]
-                .into_iter()
-                .flatten()
-                .filter_map(std::path::Path::parent)
-                {
-                    if !dirs.iter().any(|d| d == parent) {
-                        dirs.push(parent.to_path_buf());
-                    }
-                }
-                for dir in &dirs {
-                    if let Err(e) = service::secure_data_dir(dir) {
-                        eprintln!("error: cannot secure {}: {e}", dir.display());
-                        std::process::exit(1);
-                    }
-                }
-                // --db を指定した場合だけ SCM の起動引数に入れる
-                let launch: Vec<OsString> =
-                    args.db
                         .iter()
-                        .flat_map(|p| [OsString::from("--db"), p.clone().into_os_string()])
-                        .chain(args.file_db.iter().flat_map(|p| {
-                            [OsString::from("--file-db"), p.clone().into_os_string()]
-                        }))
-                        .chain(args.no_file_db.then(|| OsString::from("--no-file-db")))
-                        .chain(args.file_retention_days.iter().flat_map(|d| {
-                            [
-                                OsString::from("--file-retention-days"),
-                                OsString::from(d.to_string()),
-                            ]
-                        }))
-                        .chain(
-                            args.reg_db.iter().flat_map(|p| {
-                                [OsString::from("--reg-db"), p.clone().into_os_string()]
-                            }),
-                        )
-                        .chain(args.no_reg_db.then(|| OsString::from("--no-reg-db")))
-                        .chain(args.reg_retention_days.iter().flat_map(|d| {
-                            [
-                                OsString::from("--reg-retention-days"),
-                                OsString::from(d.to_string()),
-                            ]
-                        }))
-                        .chain(args.image_db.iter().flat_map(|p| {
-                            [OsString::from("--image-db"), p.clone().into_os_string()]
-                        }))
-                        .chain(args.no_image_db.then(|| OsString::from("--no-image-db")))
-                        .chain(args.image_retention_days.iter().flat_map(|d| {
-                            [
-                                OsString::from("--image-retention-days"),
-                                OsString::from(d.to_string()),
-                            ]
-                        }))
-                        .chain(
-                            args.net_db.iter().flat_map(|p| {
-                                [OsString::from("--net-db"), p.clone().into_os_string()]
-                            }),
-                        )
-                        .chain(args.no_net_db.then(|| OsString::from("--no-net-db")))
-                        .chain(args.net_retention_days.iter().flat_map(|d| {
-                            [
-                                OsString::from("--net-retention-days"),
-                                OsString::from(d.to_string()),
-                            ]
-                        }))
-                        .chain(args.net_capture_bytes.iter().flat_map(|d| {
-                            [
-                                OsString::from("--net-capture-bytes"),
-                                OsString::from(d.to_string()),
-                            ]
-                        }))
-                        .collect();
-                report(service::install(launch))
+                        .flat_map(|p| [OsString::from("--file-db"), p.clone().into_os_string()]),
+                )
+                .chain(args.no_file_db.then(|| OsString::from("--no-file-db")))
+                .chain(args.file_retention_days.iter().flat_map(|d| {
+                    [
+                        OsString::from("--file-retention-days"),
+                        OsString::from(d.to_string()),
+                    ]
+                }))
+                .chain(
+                    args.reg_db
+                        .iter()
+                        .flat_map(|p| [OsString::from("--reg-db"), p.clone().into_os_string()]),
+                )
+                .chain(args.no_reg_db.then(|| OsString::from("--no-reg-db")))
+                .chain(args.reg_retention_days.iter().flat_map(|d| {
+                    [
+                        OsString::from("--reg-retention-days"),
+                        OsString::from(d.to_string()),
+                    ]
+                }))
+                .chain(
+                    args.image_db
+                        .iter()
+                        .flat_map(|p| [OsString::from("--image-db"), p.clone().into_os_string()]),
+                )
+                .chain(args.no_image_db.then(|| OsString::from("--no-image-db")))
+                .chain(args.image_retention_days.iter().flat_map(|d| {
+                    [
+                        OsString::from("--image-retention-days"),
+                        OsString::from(d.to_string()),
+                    ]
+                }))
+                .chain(
+                    args.net_db
+                        .iter()
+                        .flat_map(|p| [OsString::from("--net-db"), p.clone().into_os_string()]),
+                )
+                .chain(args.no_net_db.then(|| OsString::from("--no-net-db")))
+                .chain(args.net_retention_days.iter().flat_map(|d| {
+                    [
+                        OsString::from("--net-retention-days"),
+                        OsString::from(d.to_string()),
+                    ]
+                }))
+                .chain(args.net_capture_bytes.iter().flat_map(|d| {
+                    [
+                        OsString::from("--net-capture-bytes"),
+                        OsString::from(d.to_string()),
+                    ]
+                }))
+                .chain(args.net_packet_bytes.iter().flat_map(|d| {
+                    [
+                        OsString::from("--net-packet-bytes"),
+                        OsString::from(d.to_string()),
+                    ]
+                }))
+                .collect();
+            report(service::install(launch))
+        }
+        Command::Uninstall => report(service::uninstall()),
+        Command::Service => {
+            if let Err(e) = log::init_file(std::path::Path::new(SERVICE_LOG)) {
+                eprintln!("cannot open log {SERVICE_LOG}: {e}");
             }
-            Command::Uninstall => report(service::uninstall()),
-            Command::Service => {
-                if let Err(e) = log::init_file(std::path::Path::new(SERVICE_LOG)) {
-                    eprintln!("cannot open log {SERVICE_LOG}: {e}");
-                }
-                let opts = recorder::RunOptions {
-                    db,
-                    duration: None,
-                    print: false,
-                    file_events: None,
-                    file_db,
-                    file_retention_days,
-                    reg_events: None,
-                    reg_db: reg_db.clone(),
-                    reg_retention_days,
-                    image_events: None,
-                    image_db,
-                    image_retention_days,
-                    net_events: None,
-                    net_db,
-                    net_retention_days,
-                    net_capture_bytes,
-                };
-                match service::run_dispatcher(opts) {
-                    Ok(()) => 0,
-                    Err(e) => {
-                        // SCM 以外から --service で起動した場合などはここに来る
-                        log!("failed to start service dispatcher: {e}");
-                        1
-                    }
-                }
-            }
-            Command::Console => {
-                install_ctrl_handler();
-                let opts = recorder::RunOptions {
-                    db,
-                    duration: args.duration,
-                    print: !args.quiet,
-                    file_events: args.file_events.clone(),
-                    file_db,
-                    file_retention_days,
-                    reg_events: args.reg_events.clone(),
-                    reg_db,
-                    reg_retention_days,
-                    image_events: args.image_events.clone(),
-                    image_db,
-                    image_retention_days,
-                    net_events: args.net_events.clone(),
-                    net_db,
-                    net_retention_days,
-                    net_capture_bytes,
-                };
-                match recorder::run(&opts, &CONSOLE_STOP) {
-                    Ok(()) => 0,
-                    Err(_) => 1, // 内容は recorder がログ済み
+            let opts = recorder::RunOptions {
+                db,
+                duration: None,
+                print: false,
+                file_events: None,
+                file_db,
+                file_retention_days,
+                reg_events: None,
+                reg_db: reg_db.clone(),
+                reg_retention_days,
+                image_events: None,
+                image_db,
+                image_retention_days,
+                net_events: None,
+                net_db,
+                net_retention_days,
+                net_capture_bytes,
+                net_packet_bytes,
+            };
+            match service::run_dispatcher(opts) {
+                Ok(()) => 0,
+                Err(e) => {
+                    // SCM 以外から --service で起動した場合などはここに来る
+                    log!("failed to start service dispatcher: {e}");
+                    1
                 }
             }
-        };
+        }
+        Command::Console => {
+            install_ctrl_handler();
+            let opts = recorder::RunOptions {
+                db,
+                duration: args.duration,
+                print: !args.quiet,
+                file_events: args.file_events.clone(),
+                file_db,
+                file_retention_days,
+                reg_events: args.reg_events.clone(),
+                reg_db,
+                reg_retention_days,
+                image_events: args.image_events.clone(),
+                image_db,
+                image_retention_days,
+                net_events: args.net_events.clone(),
+                net_db,
+                net_retention_days,
+                net_capture_bytes,
+                net_packet_bytes,
+            };
+            match recorder::run(&opts, &CONSOLE_STOP) {
+                Ok(()) => 0,
+                Err(_) => 1, // 内容は recorder がログ済み
+            }
+        }
+    };
     std::process::exit(code);
 }
 
@@ -478,6 +502,7 @@ fn parse_args() -> Args {
         no_net_db: false,
         net_retention_days: None,
         net_capture_bytes: None,
+        net_packet_bytes: None,
     };
     match it.peek().map(String::as_str) {
         Some("install") => {
@@ -595,6 +620,13 @@ fn parse_args() -> Args {
                             }
                         })
                         .unwrap_or_else(|| usage("--net-capture-bytes needs a number or all")),
+                )
+            }
+            "--net-packet-bytes" => {
+                args.net_packet_bytes = Some(
+                    it.next()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or_else(|| usage("--net-packet-bytes needs a number")),
                 )
             }
             "--show-net" => {
@@ -718,6 +750,9 @@ fn usage(msg: &str) -> ! {
     );
     eprintln!(
         "         --net-capture-bytes N     save up to N bytes of content per flow and direction (default {DEFAULT_NET_CAPTURE_BYTES}, 0 = none, all = no limit)"
+    );
+    eprintln!(
+        "         --net-packet-bytes N      save real IP packets, up to N bytes each (default {DEFAULT_NET_PACKET_BYTES}, 0 = off)"
     );
     eprintln!(
         "         --file-events [FILTER]    also print file operations whose path contains FILTER"

@@ -35,9 +35,15 @@ const NAME_TTL: i64 = 24 * 3600 * 10_000_000;
 const NAME_CACHE_MAX: usize = 100_000;
 /// 中身と終わりを紐付けるために覚えておく通信の数の上限
 const FLOW_ROWS_MAX: usize = 500_000;
+/// IP パケットを書く前に待つ時間。TCP の SYN などは通信の始まり (ALE) より先に届くので、
+/// 通信の行が先に書かれるよう NAME_WAIT より長く待つ
+const PACKET_WAIT: i64 = NAME_WAIT + 2 * 10_000_000;
+/// 通信に紐付かないパケット (サービスの起動前からの通信など) で IP ヘッダを読めないものに残すバイト数
+const UNPARSED_KEEP: usize = 64;
 
 /// 1: 初版
-pub const SCHEMA_VERSION: i64 = 1;
+/// 2: packets (IP 層で取った本物のパケット)
+pub const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
@@ -137,6 +143,28 @@ CREATE INDEX IF NOT EXISTS idx_dns_time ON dns_queries(timestamp);
 CREATE INDEX IF NOT EXISTS idx_dns_proc ON dns_queries(process_id);
 CREATE INDEX IF NOT EXISTS idx_dns_name ON dns_queries(name);
 
+-- IP 層で取った本物のパケット (IP ヘッダから)。flow_ref は 5 タプルで紐付けた flows.id (分からなければ NULL)。
+-- 中身は 1 通信・片方向あたり保存の上限 (flow_data と同じ) まで、それを超えた分と紐付かないものはヘッダだけ
+CREATE TABLE IF NOT EXISTS packets (
+    id               INTEGER PRIMARY KEY,
+    session_id       INTEGER NOT NULL REFERENCES sessions(id),
+    timestamp        INTEGER NOT NULL,
+    flow_ref         INTEGER,
+    direction        INTEGER NOT NULL,   -- 0 送信 / 1 受信
+    ip_version       INTEGER NOT NULL,   -- 4 / 6
+    protocol         INTEGER NOT NULL,   -- IP のプロトコル番号 (読めなければ 0)
+    local_addr       TEXT    NOT NULL,
+    local_port       INTEGER NOT NULL,
+    remote_addr      TEXT    NOT NULL,
+    remote_port      INTEGER NOT NULL,
+    flags            INTEGER NOT NULL,   -- bit1 切り詰め / bit3 IP ヘッダなし (受信で IP ヘッダまで戻れなかった)
+    original_length  INTEGER NOT NULL,   -- 本来のバイト数 (data より長いことがある)
+    data             BLOB    NOT NULL,
+    chain_hash       BLOB
+);
+CREATE INDEX IF NOT EXISTS idx_pk_flow ON packets(flow_ref);
+CREATE INDEX IF NOT EXISTS idx_pk_time ON packets(timestamp);
+
 CREATE TABLE IF NOT EXISTS drop_stats (
     id             INTEGER PRIMARY KEY,
     session_id     INTEGER NOT NULL REFERENCES sessions(id),
@@ -228,10 +256,23 @@ pub struct DataRecord {
     pub data: Vec<u8>,
 }
 
+/// IP 層で取ったパケットの 1 件
+pub struct PacketRecord {
+    pub timestamp: i64,
+    pub direction: u8,
+    /// 4 / 6
+    pub ip_version: u8,
+    pub flags: u16,
+    pub original_length: u32,
+    pub data: Vec<u8>,
+}
+
 enum Msg {
     Flow(FlowRecord),
     /// 通信の中身
     Data(DataRecord),
+    /// IP パケット
+    Packet(PacketRecord),
     /// 通信の終わり (flow_id, 時刻, 送信バイト数, 受信バイト数)
     End {
         flow_id: u64,
@@ -268,6 +309,10 @@ pub struct NetDbStats {
     pub orphans: u64,
     /// SNI / Host を取れた通信の数
     pub server_named: u64,
+    /// 書いたパケットの行数とバイト数、そのうち通信に紐付かなかったもの
+    pub packet_rows: u64,
+    pub packet_bytes: u64,
+    pub packets_unmatched: u64,
     pub batches: u64,
     pub app_dropped: u64,
     pub retention_deleted: u64,
@@ -285,7 +330,7 @@ pub struct NetDbWriter {
 }
 
 impl NetDbWriter {
-    pub fn start(path: &Path, retention_days: u32) -> rusqlite::Result<Self> {
+    pub fn start(path: &Path, retention_days: u32, capture_bytes: u32) -> rusqlite::Result<Self> {
         let conn = open(path)?;
         let now = filetime_now();
         conn.execute(
@@ -303,7 +348,7 @@ impl NetDbWriter {
         let (tx, rx) = sync_channel(QUEUE_MAX);
         let thread = std::thread::Builder::new()
             .name("netdb-writer".into())
-            .spawn(move || writer_loop(conn, session_id, retention_days, rx))
+            .spawn(move || writer_loop(conn, session_id, retention_days, capture_bytes, rx))
             .expect("spawn netdb-writer");
         let (stop_tx, stop_rx) = channel();
         let ckpt_conn = Connection::open(path)?;
@@ -344,6 +389,10 @@ impl NetDbWriter {
 
     pub fn push_data(&mut self, d: DataRecord) {
         self.send(Msg::Data(d));
+    }
+
+    pub fn push_packet(&mut self, p: PacketRecord) {
+        self.send(Msg::Packet(p));
     }
 
     /// プロセスの起動/終了も流して、通信を正しいプロセスに紐付ける
@@ -422,6 +471,7 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     crate::chain::load(&conn, "dns_queries")?;
     crate::chain::load(&conn, "flow_data")?;
     crate::chain::load(&conn, "flow_ends")?;
+    crate::chain::load(&conn, "packets")?;
     Ok(conn)
 }
 
@@ -429,6 +479,7 @@ fn writer_loop(
     mut conn: Connection,
     session_id: i64,
     retention_days: u32,
+    capture_bytes: u32,
     rx: Receiver<Msg>,
 ) -> rusqlite::Result<NetDbStats> {
     let mut stats = NetDbStats {
@@ -440,6 +491,13 @@ fn writer_loop(
         dns: crate::chain::load(&conn, "dns_queries")?,
         data: crate::chain::load(&conn, "flow_data")?,
         ends: crate::chain::load(&conn, "flow_ends")?,
+        packets: crate::chain::load(&conn, "packets")?,
+    };
+    // 通信を待つパケット (時刻順)
+    let mut packet_wait: VecDeque<PacketRecord> = VecDeque::new();
+    let mut matcher = PacketMatcher {
+        capture_bytes,
+        ..Default::default()
     };
     let mut procs = ProcTable::default();
     let mut names = Names::default();
@@ -474,10 +532,14 @@ fn writer_loop(
             let waited = filetime_now() - pending_time(m);
             Instant::now() + Duration::from_micros(((NAME_WAIT - waited).max(0) / 10) as u64)
         });
-        let wake = match (deadline, wait_pending) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
+        let wait_packet = packet_wait.front().map(|p| {
+            let waited = filetime_now() - p.timestamp;
+            Instant::now() + Duration::from_micros(((PACKET_WAIT - waited).max(0) / 10) as u64)
+        });
+        let wake = [deadline, wait_pending, wait_packet]
+            .into_iter()
+            .flatten()
+            .min();
         let msg = match wake {
             Some(d) => rx.recv_timeout(d.saturating_duration_since(Instant::now())),
             None => rx.recv_timeout(RETENTION_CHECK),
@@ -499,6 +561,10 @@ fn writer_loop(
                     stats.server_named += 1;
                 }
                 pending.push_back(Msg::Data(d));
+                false
+            }
+            Ok(Msg::Packet(p)) => {
+                packet_wait.push_back(p);
                 false
             }
             Ok(m @ (Msg::Flow(_) | Msg::End { .. })) => {
@@ -535,6 +601,13 @@ fn writer_loop(
             batch.push(m);
             deadline.get_or_insert_with(|| Instant::now() + BATCH_INTERVAL);
         }
+        while let Some(p) = packet_wait.front() {
+            if !closed && now - p.timestamp < PACKET_WAIT {
+                break;
+            }
+            batch.push(Msg::Packet(packet_wait.pop_front().expect("front")));
+            deadline.get_or_insert_with(|| Instant::now() + BATCH_INTERVAL);
+        }
 
         let due = deadline.is_some_and(|d| Instant::now() >= d);
         if !batch.is_empty() && (batch.len() >= BATCH_MAX || due || closed) {
@@ -545,6 +618,7 @@ fn writer_loop(
                 session_id,
                 &mut procs,
                 &mut flow_rows,
+                &mut matcher,
                 &batch,
                 &mut chains,
             );
@@ -560,6 +634,9 @@ fn writer_loop(
                     stats.data_bytes += c.data_bytes;
                     stats.ends += c.ends;
                     stats.orphans += c.orphans;
+                    stats.packet_rows += c.packet_rows;
+                    stats.packet_bytes += c.packet_bytes;
+                    stats.packets_unmatched += c.packets_unmatched;
                     stats.batches += 1;
                 }
                 Err(e) => {
@@ -567,6 +644,7 @@ fn writer_loop(
                     procs.forget_rows();
                     // ロールバックした行を指さないように (この後の中身は書けなくなる)
                     flow_rows.clear();
+                    matcher.rows.clear();
                 }
             }
             batch.clear();
@@ -574,6 +652,10 @@ fn writer_loop(
             procs.prune(filetime_now());
             if flow_rows.len() > FLOW_ROWS_MAX {
                 flow_rows.clear();
+            }
+            if matcher.rows.len() > FLOW_ROWS_MAX || matcher.saved.len() > FLOW_ROWS_MAX {
+                matcher.rows.clear();
+                matcher.saved.clear();
             }
         }
         if closed {
@@ -605,6 +687,35 @@ struct Chains {
     dns: crate::chain::Hash,
     data: crate::chain::Hash,
     ends: crate::chain::Hash,
+    packets: crate::chain::Hash,
+}
+
+/// パケットを通信に紐付ける 5 タプル (プロトコル, ローカル IP, ポート, 相手 IP, ポート)。ICMP はポート 0
+type TupleKey = (u8, IpAddr, u16, IpAddr, u16);
+
+fn tuple_key(
+    protocol: u8,
+    local: IpAddr,
+    local_port: u16,
+    remote: IpAddr,
+    remote_port: u16,
+) -> TupleKey {
+    if matches!(protocol, 6 | 17) {
+        (protocol, local, local_port, remote, remote_port)
+    } else {
+        (protocol, local, 0, remote, 0)
+    }
+}
+
+/// パケットと通信の紐付け
+#[derive(Default)]
+struct PacketMatcher {
+    /// 5 タプル → flows.id (同じ 5 タプルなら新しい通信)
+    rows: HashMap<TupleKey, i64>,
+    /// (flows.id, 向き) → これまでに保存したペイロードのバイト数
+    saved: HashMap<(i64, u8), u64>,
+    /// 1 通信・片方向あたり保存するペイロードのバイト数 (u32::MAX = 上限なし)
+    capture_bytes: u32,
 }
 
 /// 名前解決の応答: IP アドレス → (問い合わせたプロセス, 時刻, 名前)
@@ -716,6 +827,9 @@ struct Written {
     data_bytes: u64,
     ends: u64,
     orphans: u64,
+    packet_rows: u64,
+    packet_bytes: u64,
+    packets_unmatched: u64,
 }
 
 /// 待ち行列 (名前を待つ通信・中身・終わり) の要素の時刻
@@ -724,6 +838,7 @@ fn pending_time(m: &Msg) -> i64 {
         Msg::Flow(r) => r.timestamp,
         Msg::Data(d) => d.timestamp,
         Msg::End { time, .. } => *time,
+        Msg::Packet(p) => p.timestamp,
         _ => 0,
     }
 }
@@ -734,6 +849,7 @@ fn flush(
     session_id: i64,
     procs: &mut ProcTable,
     flow_rows: &mut HashMap<u64, i64>,
+    matcher: &mut PacketMatcher,
     batch: &[Msg],
     chains: &mut Chains,
 ) -> rusqlite::Result<Written> {
@@ -744,6 +860,7 @@ fn flush(
     // ロールバックした時に flow_rows を戻せるよう、このバッチで足したものは後で入れる
     let mut new_rows: Vec<(u64, i64)> = Vec::new();
     let mut ended: Vec<u64> = Vec::new();
+    let mut new_tuples: Vec<(TupleKey, i64)> = Vec::new();
     {
         let mut insert = tx.prepare_cached(
             "INSERT INTO flows
@@ -763,6 +880,13 @@ fn flush(
                (timestamp, flow_id, direction, offset, flags, original_length, data,
                 session_id, flow_ref, chain_hash)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        )?;
+        let mut insert_packet = tx.prepare_cached(
+            "INSERT INTO packets
+               (timestamp, direction, ip_version, protocol, local_addr, local_port,
+                remote_addr, remote_port, flags, original_length, data,
+                session_id, flow_ref, chain_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         )?;
         let mut insert_end = tx.prepare_cached(
             "INSERT INTO flow_ends (timestamp, flow_id, bytes_out, bytes_in, session_id, flow_ref, chain_hash)
@@ -807,7 +931,14 @@ fn flush(
                         Value::Blob(hash.to_vec()),
                     ]);
                     insert.execute(rusqlite::params_from_iter(values))?;
-                    new_rows.push((r.flow_id, tx.last_insert_rowid()));
+                    let row_id = tx.last_insert_rowid();
+                    new_rows.push((r.flow_id, row_id));
+                    if let (Ok(l), Ok(rem)) = (r.local_addr.parse(), r.remote_addr.parse()) {
+                        new_tuples.push((
+                            tuple_key(r.protocol, l, r.local_port, rem, r.remote_port),
+                            row_id,
+                        ));
+                    }
                     c.flows = hash;
                     w.flows += 1;
                 }
@@ -855,6 +986,23 @@ fn flush(
                     ended.push(*flow_id);
                     w.ends += 1;
                 }
+                Msg::Packet(p) => {
+                    let row = packet_row(p, matcher, &new_tuples);
+                    if row.flow_ref.is_none() {
+                        w.packets_unmatched += 1;
+                    }
+                    let mut values = canonical_packet(&row);
+                    let hash = crate::chain::link(&c.packets, &values);
+                    values.extend([
+                        Value::Integer(session_id),
+                        row.flow_ref.map_or(Value::Null, Value::Integer),
+                        Value::Blob(hash.to_vec()),
+                    ]);
+                    insert_packet.execute(rusqlite::params_from_iter(values))?;
+                    c.packets = hash;
+                    w.packet_rows += 1;
+                    w.packet_bytes += row.data.len() as u64;
+                }
                 Msg::Dns(q) => {
                     let (row, process) =
                         process_row(procs, &mut upsert_proc, &mut touched, q.pid, q.timestamp)?;
@@ -881,6 +1029,7 @@ fn flush(
     crate::slow::mark("commit");
     *chains = c;
     flow_rows.extend(new_rows);
+    matcher.rows.extend(new_tuples);
     for id in ended {
         flow_rows.remove(&id);
     }
@@ -905,6 +1054,121 @@ pub const DATA_VERIFY_SELECT: &str = "SELECT d.id, d.chain_hash,
     d.timestamp, d.flow_id, d.direction, d.offset, d.flags, d.original_length, d.data
     FROM flow_data d
     WHERE d.id > ?1 ORDER BY d.id";
+
+/// packets の 1 行 (ハッシュチェーンに入れる列)
+struct PacketRow<'a> {
+    timestamp: i64,
+    direction: u8,
+    ip_version: u8,
+    protocol: u8,
+    local: String,
+    local_port: u16,
+    remote: String,
+    remote_port: u16,
+    flags: u16,
+    original_length: u32,
+    data: &'a [u8],
+    flow_ref: Option<i64>,
+}
+
+/// パケットを読んで通信に紐付け、保存するバイト数を決める。
+/// 紐付いた通信で片方向のペイロードが保存の上限を超えたら、それ以降はヘッダだけにする
+fn packet_row<'a>(
+    p: &'a PacketRecord,
+    m: &mut PacketMatcher,
+    new: &[(TupleKey, i64)],
+) -> PacketRow<'a> {
+    let inbound = p.direction == xtrace_common::NET_DIR_INBOUND;
+    let info = if p.flags & xtrace_common::NET_DATA_NO_IP_HEADER == 0 {
+        xtrace_pcap::parse_ip(&p.data)
+    } else {
+        None
+    };
+    let mut row = PacketRow {
+        timestamp: p.timestamp,
+        direction: p.direction,
+        ip_version: p.ip_version,
+        protocol: 0,
+        local: String::new(),
+        local_port: 0,
+        remote: String::new(),
+        remote_port: 0,
+        flags: p.flags,
+        original_length: p.original_length,
+        data: &p.data[..p.data.len().min(UNPARSED_KEEP)],
+        flow_ref: None,
+    };
+    let Some(i) = info else {
+        if row.data.len() < p.data.len() {
+            row.flags |= xtrace_common::NET_DATA_TRUNCATED;
+        }
+        return row;
+    };
+    let (l, lp, r, rp) = if inbound {
+        (i.dst, i.dst_port, i.src, i.src_port)
+    } else {
+        (i.src, i.src_port, i.dst, i.dst_port)
+    };
+    let key = tuple_key(i.protocol, l, lp, r, rp);
+    row.flow_ref = new
+        .iter()
+        .rev()
+        .find(|(k, _)| *k == key)
+        .map(|(_, id)| *id)
+        .or_else(|| m.rows.get(&key).copied());
+    let keep_all = match row.flow_ref {
+        Some(id) => {
+            let used = m.saved.entry((id, p.direction)).or_insert(0);
+            if m.capture_bytes == u32::MAX || *used < m.capture_bytes as u64 {
+                *used += p.data.len().saturating_sub(i.header_len) as u64;
+                true
+            } else {
+                false
+            }
+        }
+        None => false,
+    };
+    let keep = if keep_all {
+        p.data.len()
+    } else {
+        i.header_len.min(p.data.len())
+    };
+    if keep < p.data.len() {
+        row.flags |= xtrace_common::NET_DATA_TRUNCATED;
+    }
+    row.ip_version = i.version;
+    row.protocol = i.protocol;
+    row.local = l.to_string();
+    row.local_port = lp;
+    row.remote = r.to_string();
+    row.remote_port = rp;
+    row.data = &p.data[..keep];
+    row
+}
+
+/// パケットの行のハッシュチェーンに入れる値の並び (INSERT の ?1..?11 と同じ)。`PACKET_VERIFY_SELECT` の 3 列目以降と同じ順・同じ型
+fn canonical_packet(r: &PacketRow) -> Vec<Value> {
+    vec![
+        Value::Integer(r.timestamp),
+        Value::Integer(r.direction as i64),
+        Value::Integer(r.ip_version as i64),
+        Value::Integer(r.protocol as i64),
+        Value::Text(r.local.clone()),
+        Value::Integer(r.local_port as i64),
+        Value::Text(r.remote.clone()),
+        Value::Integer(r.remote_port as i64),
+        Value::Integer(r.flags as i64),
+        Value::Integer(r.original_length as i64),
+        Value::Blob(r.data.to_vec()),
+    ]
+}
+
+/// 検証用 (パケット)
+pub const PACKET_VERIFY_SELECT: &str = "SELECT k.id, k.chain_hash,
+    k.timestamp, k.direction, k.ip_version, k.protocol, k.local_addr, k.local_port,
+    k.remote_addr, k.remote_port, k.flags, k.original_length, k.data
+    FROM packets k
+    WHERE k.id > ?1 ORDER BY k.id";
 
 /// 検証用 (通信の終わり)
 pub const END_VERIFY_SELECT: &str = "SELECT e.id, e.chain_hash,
@@ -987,7 +1251,8 @@ fn apply_retention(conn: &Connection, days: u32) -> rusqlite::Result<u64> {
     let total = crate::chain::delete_expired_prefix(conn, "flows", cutoff, DELETE_CHUNK)?
         + crate::chain::delete_expired_prefix(conn, "dns_queries", cutoff, DELETE_CHUNK)?
         + crate::chain::delete_expired_prefix(conn, "flow_data", cutoff, DELETE_CHUNK)?
-        + crate::chain::delete_expired_prefix(conn, "flow_ends", cutoff, DELETE_CHUNK)?;
+        + crate::chain::delete_expired_prefix(conn, "flow_ends", cutoff, DELETE_CHUNK)?
+        + crate::chain::delete_expired_prefix(conn, "packets", cutoff, DELETE_CHUNK)?;
     conn.execute(
         "DELETE FROM processes WHERE last_seen < ?1
            AND NOT EXISTS (SELECT 1 FROM flows f WHERE f.process_id = processes.id)
@@ -1001,6 +1266,7 @@ fn apply_retention(conn: &Connection, days: u32) -> rusqlite::Result<u64> {
            AND NOT EXISTS (SELECT 1 FROM dns_queries q WHERE q.session_id = sessions.id)
            AND NOT EXISTS (SELECT 1 FROM flow_data x WHERE x.session_id = sessions.id)
            AND NOT EXISTS (SELECT 1 FROM flow_ends y WHERE y.session_id = sessions.id)
+           AND NOT EXISTS (SELECT 1 FROM packets k WHERE k.session_id = sessions.id)
            AND NOT EXISTS (SELECT 1 FROM drop_stats d WHERE d.session_id = sessions.id)",
         [cutoff],
     )?;
@@ -1092,6 +1358,26 @@ pub fn show_recent(path: &Path, n: u32) -> rusqlite::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// テスト用の TCP パケット (xtrace-pcap で作ったものを IP 層のパケットとして使う)
+    fn test_tcp(f: &xtrace_pcap::Flow, dir: u8, payload: &[u8]) -> Vec<u8> {
+        let chunk = xtrace_pcap::Chunk {
+            flow: 0,
+            timestamp: 1,
+            direction: dir,
+            offset: 0,
+            data: payload.to_vec(),
+        };
+        let mut out = Vec::new();
+        xtrace_pcap::write_pcapng(&mut out, std::slice::from_ref(f), &[chunk], &[]).unwrap();
+        // SHB, IDB, SYN, SYN-ACK, ACK の後がデータのパケット (EPB の 28 バイト目から)
+        let mut pos = 0;
+        for _ in 0..5 {
+            pos += u32::from_le_bytes(out[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        }
+        let cap = u32::from_le_bytes(out[pos + 20..pos + 24].try_into().unwrap()) as usize;
+        out[pos + 28..pos + 28 + cap].to_vec()
+    }
 
     fn flow(pid: u32, ts: i64, remote: [u8; 4], port: u16) -> Msg {
         let mut ev = NetEvent {
@@ -1218,6 +1504,43 @@ Host: example.com
 ",
         ));
         batch.push(data(999, 0, 0, b"x"));
+        // 本物のパケット: 1 本目の SYN (送信) と SYN-ACK (受信)、知らない通信、IP ヘッダの無い受信
+        let f1 = xtrace_pcap::Flow {
+            id: 0,
+            timestamp: 0,
+            ended_at: None,
+            protocol: 6,
+            direction: 0,
+            local: "10.0.0.2".parse().unwrap(),
+            local_port: 50000,
+            remote: "93.184.215.14".parse().unwrap(),
+            remote_port: 443,
+            bytes_out: None,
+            bytes_in: None,
+            comment: String::new(),
+        };
+        let syn = test_tcp(&f1, 0, b"");
+        let synack = test_tcp(&f1, 1, b"hello");
+        let mut other = f1.clone();
+        other.remote_port = 8080;
+        let packet = |dir: u8, flags: u16, data: Vec<u8>| {
+            Msg::Packet(PacketRecord {
+                timestamp: 108,
+                direction: dir,
+                ip_version: 4,
+                flags,
+                original_length: data.len() as u32,
+                data,
+            })
+        };
+        batch.push(packet(0, 0, syn.clone()));
+        batch.push(packet(1, 0, synack.clone()));
+        batch.push(packet(0, 0, test_tcp(&other, 0, b"secret")));
+        batch.push(packet(
+            1,
+            xtrace_common::NET_DATA_NO_IP_HEADER,
+            vec![7; 100],
+        ));
         batch.push(Msg::End {
             flow_id: 110,
             time: 130,
@@ -1229,17 +1552,35 @@ Host: example.com
             dns: crate::chain::load(&conn, "dns_queries").unwrap(),
             data: crate::chain::load(&conn, "flow_data").unwrap(),
             ends: crate::chain::load(&conn, "flow_ends").unwrap(),
+            packets: crate::chain::load(&conn, "packets").unwrap(),
         };
         let mut rows = HashMap::new();
+        // 上限 3 バイト: SYN-ACK の 5 バイトは最初なので全部、それ以降はヘッダだけ
+        let mut matcher = PacketMatcher {
+            capture_bytes: 3,
+            ..Default::default()
+        };
         assert_eq!(
-            flush(&mut conn, 1, &mut procs, &mut rows, &batch, &mut chains).unwrap(),
+            flush(
+                &mut conn,
+                1,
+                &mut procs,
+                &mut rows,
+                &mut matcher,
+                &batch,
+                &mut chains
+            )
+            .unwrap(),
             Written {
                 flows: 3,
                 dns: 1,
                 data_rows: 2,
                 data_bytes: 51,
                 ends: 1,
-                orphans: 1
+                orphans: 1,
+                packet_rows: 4,
+                packet_bytes: (40 + 45 + 40 + 64) as u64,
+                packets_unmatched: 2
             }
         );
         // 終わった通信は忘れる
@@ -1247,6 +1588,7 @@ Host: example.com
         for (table, select, n) in [
             ("flow_data", DATA_VERIFY_SELECT, 2),
             ("flow_ends", END_VERIFY_SELECT, 1),
+            ("packets", PACKET_VERIFY_SELECT, 4),
         ] {
             let v = crate::chain::verify(&conn, table, select).unwrap();
             assert_eq!((v.checked, v.broken.is_none()), (n, true), "{table}");
@@ -1261,9 +1603,33 @@ Host: example.com
             .unwrap();
         assert_eq!((bytes_in, captured), (19, 51));
         // pcapng: 1 本目は SYN 3 + データ 2 + FIN 3、2 本目 (中身・終わりなし) は SYN 3 だけ
+        let refs: Vec<(Option<i64>, i64, i64)> = conn
+            .prepare("SELECT flow_ref, length(data), flags FROM packets ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            refs,
+            vec![
+                (Some(1), 40, 0),
+                (Some(1), 45, 0),
+                (None, 40, 2),
+                (None, 64, 2 | 8)
+            ]
+        );
+        // 1 本目は本物のパケット 2 つ、2 本目は合成した SYN 3 つ
         let mut pcap = Vec::new();
         let s = xtrace_pcap::export(&conn, &[1, 2], &mut pcap).unwrap();
-        assert_eq!((s.flows, s.packets), (2, 11));
+        assert_eq!(
+            (s.flows, s.packets, s.real_packets, s.real_flows),
+            (2, 5, 2, 1)
+        );
+        assert!(
+            pcap.windows(synack.len()).any(|w| w == synack),
+            "real packet as is"
+        );
         assert!(
             pcap.windows(11).any(|w| w == b"pid=7 x.exe"),
             "comment has the process"

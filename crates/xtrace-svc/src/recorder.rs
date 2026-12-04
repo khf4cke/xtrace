@@ -64,6 +64,8 @@ pub struct RunOptions {
     pub net_retention_days: u32,
     /// 1 通信・片方向あたり保存する中身のバイト数 (0 = 保存しない、u32::MAX = 上限なし)
     pub net_capture_bytes: u32,
+    /// IP パケットを 1 つあたり何バイトまで取るか (0 = 取らない)
+    pub net_packet_bytes: u32,
 }
 
 impl RunOptions {
@@ -148,10 +150,13 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
     // 古いドライバなどで読めなければ以後は読まない
     let mut net_enabled = opts.reads_net();
     let mut net_data_buf = device::NetDataBuffer::new(4 << 20);
+    let mut packet_buf = device::NetDataBuffer::new(4 << 20);
+    // 古いドライバならパケットだけ止める
+    let mut packets_enabled = net_enabled && opts.net_packet_bytes > 0;
     if net_enabled {
         let cfg = xtrace_common::NetConfig {
             capture_bytes: opts.net_capture_bytes,
-            _reserved: 0,
+            packet_bytes: opts.net_packet_bytes,
         };
         if let Err(e) = device.set_net_config(&cfg) {
             log!("network: setting capture size failed: {e}");
@@ -329,11 +334,24 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
                 log!("read network data failed: {e} (network capture is off)");
                 net_enabled = false;
             }
+            if net_enabled
+                && packets_enabled
+                && let Err(e) = drain_net_packets(
+                    &device,
+                    &mut packet_buf,
+                    print,
+                    net_db.as_mut(),
+                    &mut net_stats,
+                )
+            {
+                log!("read network packets failed: {e} (packet capture is off)");
+                packets_enabled = false;
+            }
         }
     }
     if opts.reads_net() {
         log!(
-            "network events: flows={} ends={} data={} records {} bytes, printed={} driver dropped={} (total {}), data dropped={} bytes (total {})",
+            "network events: flows={} ends={} data={} records {} bytes, printed={} driver dropped={} (total {}), data dropped={} bytes (total {}), packets={} {} bytes, packets dropped={} bytes (total {})",
             net_stats.received,
             net_stats.ends,
             net_stats.data_records,
@@ -342,7 +360,11 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
             net_stats.dropped - net_stats.dropped_at_start.unwrap_or(0),
             net_stats.dropped,
             net_stats.data_dropped - net_stats.data_dropped_at_start.unwrap_or(0),
-            net_stats.data_dropped
+            net_stats.data_dropped,
+            net_stats.packets,
+            net_stats.packet_bytes,
+            net_stats.packets_dropped - net_stats.packets_dropped_at_start.unwrap_or(0),
+            net_stats.packets_dropped
         );
     }
     if opts.reads_images() {
@@ -394,10 +416,13 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
     if let Some(n) = net_db {
         match n.finish() {
             Ok(s) => log!(
-                "network: inserted {} flows ({} named) and {} dns queries in {} batches (session {}), app dropped={}, retention removed={}, flush total={}ms max={}ms, checkpoint total={}ms max={}ms",
+                "network: inserted {} flows ({} named) and {} dns queries, {} packets {} bytes ({} unmatched) in {} batches (session {}), app dropped={}, retention removed={}, flush total={}ms max={}ms, checkpoint total={}ms max={}ms",
                 s.inserted,
                 s.named,
                 s.dns_inserted,
+                s.packet_rows,
+                s.packet_bytes,
+                s.packets_unmatched,
                 s.batches,
                 s.session_id,
                 s.app_dropped,
@@ -528,7 +553,7 @@ fn open(opts: &RunOptions) -> Result<Opened, String> {
     };
     let net_db = match &opts.net_db {
         Some(p) => Some(
-            NetDbWriter::start(p, opts.net_retention_days)
+            NetDbWriter::start(p, opts.net_retention_days, opts.net_capture_bytes)
                 .map_err(|e| format!("failed to open database {}: {e}", p.display()))?,
         ),
         None => None,
@@ -953,6 +978,10 @@ struct NetStats {
     data_bytes: u64,
     data_dropped_at_start: Option<u64>,
     data_dropped: u64,
+    packets: u64,
+    packet_bytes: u64,
+    packets_dropped_at_start: Option<u64>,
+    packets_dropped: u64,
     printed: u64,
     dropped_at_start: Option<u64>,
     dropped: u64,
@@ -1160,6 +1189,83 @@ fn drain_net_data(
             }
         }
         // 半分も埋まらなければ読み切った
+        if n == 0 || used < buf.byte_len() / 2 {
+            break;
+        }
+    }
+    out.flush()
+}
+
+/// IP パケットのリングを空になるまで読む
+fn drain_net_packets(
+    device: &Device,
+    buf: &mut device::NetDataBuffer,
+    filter: Option<&str>,
+    mut db: Option<&mut NetDbWriter>,
+    stats: &mut NetStats,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let filter = filter.map(str::to_lowercase);
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    for _ in 0..16 {
+        let (header, records) = device.read_net_packets(buf)?;
+        if stats.packets_dropped_at_start.is_none() {
+            stats.packets_dropped_at_start = Some(header.dropped_total);
+            stats.packets_dropped = header.dropped_total;
+        }
+        if header.dropped_total != stats.packets_dropped {
+            log!(
+                "driver dropped {} bytes of network packets (total {})",
+                header.dropped_total - stats.packets_dropped,
+                header.dropped_total
+            );
+            stats.packets_dropped = header.dropped_total;
+        }
+        let used: usize = records.iter().map(|r| r.header.record_len as usize).sum();
+        let n = records.len();
+        for r in records {
+            let h = r.header;
+            stats.packets += 1;
+            stats.packet_bytes += r.data.len() as u64;
+            if let Some(filter) = &filter {
+                let what = if h.flags & xtrace_common::NET_DATA_NO_IP_HEADER != 0 {
+                    "(no IP header)".to_string()
+                } else if let Some(i) = xtrace_pcap::parse_ip(r.data) {
+                    format!(
+                        "{} {} -> {}",
+                        protocol_name(i.protocol),
+                        std::net::SocketAddr::new(i.src, i.src_port),
+                        std::net::SocketAddr::new(i.dst, i.dst_port)
+                    )
+                } else {
+                    "(unknown)".to_string()
+                };
+                let line = format!(
+                    "{} PKT     {} IPv{} {what} {} bytes",
+                    device::format_filetime(h.timestamp),
+                    if h.direction == NET_DIR_INBOUND {
+                        "<-"
+                    } else {
+                        "->"
+                    },
+                    h.protocol,
+                    h.original_length
+                );
+                if filter.is_empty() || line.to_lowercase().contains(filter.as_str()) {
+                    writeln!(out, "{line}")?;
+                }
+            }
+            if let Some(db) = db.as_deref_mut() {
+                db.push_packet(crate::netdb::PacketRecord {
+                    timestamp: h.timestamp,
+                    direction: h.direction,
+                    ip_version: h.protocol,
+                    flags: h.flags,
+                    original_length: h.original_length,
+                    data: r.data.to_vec(),
+                });
+            }
+        }
         if n == 0 || used < buf.byte_len() / 2 {
             break;
         }

@@ -63,6 +63,8 @@ Windows のプロセス起動/終了をカーネルドライバで捕捉し、SQ
 - [x] N4: 通信の中身を STREAM / DATAGRAM_DATA のコールアウトで捕捉 (プロトコル v8、1 通信・片方向あたり既定 1MiB)、
   終わり (送受信バイト数)、TLS の SNI / HTTP の Host。`--export-pcap` で pcapng (Wireshark) に書き出す
 - [x] N5: ビューアの「通信」タブ (相手の名前・IP ごと / 時系列、Wireshark 用の書き出し)、横断検索に通信を追加
+- [x] N6: 本物の IP パケットを INBOUND/OUTBOUND_IPPACKET V4/V6 のコールアウトで捕捉 (プロトコル v9)、`packets` に保存して
+  5 タプルで通信に紐付け。書き出しは本物のパケットがある通信はそれを、無い通信 (古い記録など) は記録から作ったものを書く
 
 ## 配布パッケージを作る (ホスト)
 
@@ -148,6 +150,7 @@ $exe = 'C:\Program Files\xtrace\xtrace-svc.exe'
 `--image-db PATH` / `--no-image-db` / `--image-retention-days N` (既定 7) /
 `--net-db PATH` / `--no-net-db` / `--net-retention-days N` (既定 7) /
 `--net-capture-bytes N` (1 通信・片方向あたり保存する中身のバイト数。既定 1048576、0 で中身を保存しない、`all` で上限なし)
+`--net-packet-bytes N` (本物の IP パケットを 1 つあたり何バイトまで取るか。既定 65575 = 全部、0 でパケットを取らない)
 で変更できる。
 `install` に付けるとサービスの起動引数に入る。
 
@@ -338,13 +341,14 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 
 ### network.db スキーマ
 
-`C:\ProgramData\xtrace\network.db` (スキーマ v1)。fileops.db と同じく別ファイル・別スレッドで書く。
+`C:\ProgramData\xtrace\network.db` (スキーマ v2。v1 からは `packets` を足しただけなので、そのまま開ける)。fileops.db と同じく別ファイル・別スレッドで書く。
 
 | テーブル/ビュー | 内容 |
 |---|---|
 | `flows` | 通信の始まり 1 つ 1 行 (TCP は接続の確立、UDP などは最初のパケット)。`process_id`、`flow_id` (WFP のフローハンドル)、`ip_version`、`protocol` (6 TCP / 17 UDP / 1 ICMP / 58 ICMPv6)、`direction` (0 このマシンから / 1 相手から)、`flags` (bit0 ループバック / bit1 PID なし)、`local_addr` / `local_port` / `remote_addr` / `remote_port`、`remote_name` (DNS の応答から付けた相手の名前)、`server_name` (最初の送信データの TLS SNI / HTTP Host)、`chain_hash` |
 | `flow_data` | 通信の中身。`flow_ref` → `flows.id`、`direction` (0 送信 / 1 受信)、`offset` (その向きで何バイト目からか。TCP はストリーム上の位置)、`flags` (bit0 データグラム = 1 行 1 パケット / bit1 切り詰め)、`original_length`、`data` (BLOB)、`chain_hash` |
 | `flow_ends` | 通信の終わり (WFP がフローを消した時)。`flow_ref`、`bytes_out` / `bytes_in` (TCP はストリーム、UDP などはペイロードのバイト数。保存の上限と関係なく全体)、`chain_hash` |
+| `packets` | IP 層で取った本物のパケット 1 つ 1 行 (IP ヘッダから)。`flow_ref` (5 タプルで紐付けた `flows.id`。紐付かなければ NULL)、`direction` (0 送信 / 1 受信)、`ip_version`、`protocol`、`local_addr` / `local_port` / `remote_addr` / `remote_port` (パケットから読んだもの)、`flags` (bit1 切り詰め / bit3 IP ヘッダなし)、`original_length`、`data` (BLOB)、`chain_hash` |
 | `dns_queries` | 名前解決 1 回 1 行。`process_id` (名前解決を呼んだアプリ)、`name`、`qtype` (1 A / 28 AAAA / 65 HTTPS など)、`status` (0 成功 / 9003 名前なし / 1460 タイムアウトなど)、`addresses` (応答の IP、カンマ区切り)、`results` (CNAME を含む OS の結果の文字列)、`chain_hash` |
 | `processes` / `sessions` / `drop_stats` | fileops.db と同じ |
 | `net_flows` (ビュー) | `time_utc`、`pid`、`process`、`protocol` 名、`direction` (out / in)、アドレス・ポート、`remote_name`、`server_name`、`loopback`、終わりの `ended_at` / `bytes_out` / `bytes_in` |
@@ -359,13 +363,20 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 - 通信は 3 秒待ってから書き、その間に届いた DNS の応答のアドレスと突き合わせて `remote_name` を付ける
   (同じプロセスの問い合わせを優先。名前は 24 時間・10 万アドレスまで覚える)。同じ間に最初の送信データが届けば SNI / Host も入れる
 - 中身は 1 通信・片方向あたり `--net-capture-bytes` (既定 1MiB) まで。それより後は保存しないが、`flow_ends` のバイト数は全体
+- パケットは 5 秒待ってから書く (TCP の SYN は通信の始まり (ALE) より先に来るので、通信の行が先に書かれるように)。
+  紐付けは (プロトコル, ローカル IP・ポート, 相手 IP・ポート) で、ICMP はポートを見ない。
+  紐付いた通信は片方向のペイロードが `--net-capture-bytes` に達するまで全部、それ以降と紐付かないパケット
+  (サービスの起動前からの接続、確立しなかった接続の SYN など) は IP・TCP/UDP のヘッダだけ保存する (bit1 切り詰め)
+- 例 (ある通信の TCP のフラグを順に): `SELECT direction, original_length, hex(substr(data, 34, 1)) FROM packets WHERE flow_ref = 12 ORDER BY id;` (IPv4)
 - TLS (HTTPS など) の中身は暗号化されたまま保存する (復号しない)。SNI は暗号化前の ClientHello から取る
-- 保持期間 (既定 7 日) で `flows` / `flow_data` / `flow_ends` / `dns_queries` を消す
-- `--export-pcap` とビューアの書き出しは IP / TCP / UDP のヘッダを記録から作って pcapng (LINKTYPE_RAW、時刻は 100ns 単位) にする。
+- 保持期間 (既定 7 日) で `flows` / `flow_data` / `flow_ends` / `dns_queries` / `packets` を消す
+- `--export-pcap` とビューアの書き出しは、`packets` に本物のパケットがある通信はそれをそのまま書く
+  (本物のハンドシェイク・シーケンス番号・オプション・TTL など。送信の TCP / UDP のチェックサムは NIC のオフロードで未計算の
+  ことがあり、Wireshark で誤りと出ることがある)。本物が無い通信は IP / TCP / UDP のヘッダを記録から作って pcapng (LINKTYPE_RAW、時刻は 100ns 単位) にする。
   TCP は始まりに 3 ウェイハンドシェイク、終わりが分かれば FIN を足し、シーケンス番号はストリーム上の位置。
   保存の上限で切れた所は Wireshark で「前のセグメントが無い」と出る。各通信の最初のパケットのコメントに
   `xtrace flow #<flows.id> pid=<pid> <実行ファイル> remote=<DNS の名前> server_name=<SNI>` を入れる
-  (Wireshark の `frame.comment contains "powershell"` で絞れる)。MAC アドレス・IP の ID や TTL・TCP のオプションやウィンドウは本物ではない
+  (Wireshark の `frame.comment contains "powershell"` で絞れる)。作ったパケットの MAC アドレス・IP の ID や TTL・TCP のオプションやウィンドウは本物ではない
 
 ### 改ざん検出 (ハッシュチェーン)
 
@@ -422,6 +433,10 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 - 通信の始まり・終わりは固定長リング 16384 件 (あふれたら古い方を捨てる)、中身は 8MB の可変長レコードのリング
   (`IOCTL_XTRACE_READ_NET_DATA`, METHOD_OUT_DIRECT。あふれたら新しい方を捨てて数える)。
   保存の上限 (`IOCTL_XTRACE_SET_NET_CONFIG`) を超えた分はドライバで捨てる
+- 本物のパケットは INBOUND_IPPACKET / OUTBOUND_IPPACKET V4/V6 のコールアウト (フローに関係なくすべてのパケット) で、
+  NET_BUFFER_LIST の中の NET_BUFFER を 1 つずつコピーする。送信は IP ヘッダから始まるが、受信はトランスポートヘッダから
+  始まるので、メタデータの `ipHeaderSize` だけ同じ MDL の中で前に戻って IP ヘッダから取る (戻れなければ bit3 を立てる)。
+  この層には PID が無いので、通信への紐付けはサービスが 5 タプルで行う。16MB の可変長リング (`IOCTL_XTRACE_READ_NET_PACKETS`)
 - フローが消える時 (`flowDeleteFn`) に終わりと送受信のバイト数を積む。アンロードは残っているフローの文脈を
   `FwpsFlowRemoveContext0` で外してから、コールアウトの登録解除が通るまで待つ
 - 起動直後は WFP (BFE) がまだ動いていないので、BFE が動き出した時にフィルタを登録する (それまでの通信は捕捉しない)。
@@ -595,6 +610,17 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 - ビューア: powershell.exe の「通信」に example.com / 172.66.147.243 / TCP 443、sshd.exe に 192.168.100.10 / TCP 22 (受信) 7 回、
   横断検索の「example.com」で powershell.exe が出た。書き出しボタンで 1 通信 14 パケットの pcapng ができた
 - 未確認: 再起動直後 (BFE より前) の通信、大量の通信での中身のリングのあふれ、Driver Verifier 下での WFP
+
+### テスト結果 (N6: 本物のパケット, Win10 22H2 VM)
+
+- インストーラーで上書きすると、再起動なしでドライバがプロトコル v9 に入れ替わり、network.db に `packets` が足された
+- `Invoke-WebRequest https://example.com` と `ping 1.1.1.1` の後: 93 パケット中 57 が通信に紐付いた。紐付かなかったのは
+  サービスの起動前からの SSH (ローカル 22)、確立しなかった接続の SYN (neverssl.com:80 がタイムアウト、7680 番)、他の ICMP
+- example.com の HTTPS 1 通信に 16 パケット: SYN (通信の始まりの 3ms 前) → SYN-ACK → ACK → ClientHello (213B) → … → RST/ACK。
+  受信も IP ヘッダから取れた (IP ヘッダなし 0 件)
+- `--verify` は packets を含めすべて OK。`--export-pcap` で 3 通信 34 パケット (本物 20 / 2 通信、残り 1 通信は N4 時点の記録から作成)
+  の pcapng を書き、各パケットの IP の全長と caplen が一致すること・各通信の最初のパケットのコメントを確かめた (Wireshark では開いていない)
+- 未確認: 大量の通信でのパケットのリングのあふれ、IPv6 の実通信、ループバック
 
 ### トラブルシュート
 

@@ -18,9 +18,9 @@ use windows_sys::Win32::{
 use xtrace_common::{
     FileEvent, IOCTL_XTRACE_READ_EVENTS, IOCTL_XTRACE_READ_FILE_EVENTS,
     IOCTL_XTRACE_READ_IMAGE_EVENTS, IOCTL_XTRACE_READ_NET_DATA, IOCTL_XTRACE_READ_NET_EVENTS,
-    IOCTL_XTRACE_READ_REG_EVENTS, IOCTL_XTRACE_REGISTER_EVENT, IOCTL_XTRACE_SET_NET_CONFIG,
-    ImageEvent, NetConfig, NetDataHeader, NetEvent, PROTOCOL_VERSION, ProcessEvent, REG_MAX_RECORD,
-    ReadEventsHeader, RegEventHeader, USER_DEVICE_PATH,
+    IOCTL_XTRACE_READ_NET_PACKETS, IOCTL_XTRACE_READ_REG_EVENTS, IOCTL_XTRACE_REGISTER_EVENT,
+    IOCTL_XTRACE_SET_NET_CONFIG, ImageEvent, NetConfig, NetDataHeader, NetEvent, PROTOCOL_VERSION,
+    ProcessEvent, REG_MAX_RECORD, ReadEventsHeader, RegEventHeader, USER_DEVICE_PATH,
 };
 
 /// 所有権付きの HANDLE
@@ -134,6 +134,22 @@ impl Device {
         let returned = ioctl(
             self.file.0,
             IOCTL_XTRACE_READ_NET_DATA,
+            ptr::null(),
+            0,
+            buf.storage.as_mut_ptr().cast(),
+            buf.storage.len() * 8,
+        )?;
+        buf.parse(returned)
+    }
+
+    /// 溜まっている IP パケットを `buf` に入るだけ取り出す (形は通信内容と同じ)
+    pub fn read_net_packets<'a>(
+        &self,
+        buf: &'a mut NetDataBuffer,
+    ) -> io::Result<(ReadEventsHeader, Vec<NetData<'a>>)> {
+        let returned = ioctl(
+            self.file.0,
+            IOCTL_XTRACE_READ_NET_PACKETS,
             ptr::null(),
             0,
             buf.storage.as_mut_ptr().cast(),

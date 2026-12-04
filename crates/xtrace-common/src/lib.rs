@@ -11,7 +11,7 @@ pub const SYMLINK_NAME: &str = r"\DosDevices\XTrace";
 pub const USER_DEVICE_PATH: &str = r"\\.\XTrace";
 
 /// プロトコルのバージョン。構造体レイアウトを変えたら上げる。
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 9;
 
 /// 文字列フィールドの最大長 (UTF-16 コードユニット数)。超えた分は切り詰める。
 pub const MAX_IMAGE_PATH: usize = 520;
@@ -91,6 +91,16 @@ pub const IOCTL_XTRACE_READ_NET_EVENTS: u32 = ctl_code(
 pub const IOCTL_XTRACE_READ_NET_DATA: u32 = ctl_code(
     FILE_DEVICE_UNKNOWN,
     0x806,
+    METHOD_OUT_DIRECT,
+    FILE_READ_ACCESS,
+);
+
+/// 出力: `ReadEventsHeader` に続けて IP パケットのレコード (`NetDataHeader` + IP ヘッダから始まるパケット) が `count` 個。
+/// WFP の IP パケット層 (INBOUND/OUTBOUND_IPPACKET) で見た本物のパケット。`flow_id` と `offset` は 0、
+/// `protocol` は IP のバージョン (4 / 6)、`flags` に `NET_DATA_PACKET`。`dropped_total` は捨てたバイト数 (累計)
+pub const IOCTL_XTRACE_READ_NET_PACKETS: u32 = ctl_code(
+    FILE_DEVICE_UNKNOWN,
+    0x808,
     METHOD_OUT_DIRECT,
     FILE_READ_ACCESS,
 );
@@ -427,6 +437,10 @@ const _: () = assert!(core::mem::size_of::<NetDataHeader>() == 40);
 pub const NET_DATA_DATAGRAM: u16 = 1 << 0;
 /// 保存の上限などで後ろを切り詰めた
 pub const NET_DATA_TRUNCATED: u16 = 1 << 1;
+/// IP パケット層のパケット (`IOCTL_XTRACE_READ_NET_PACKETS`)
+pub const NET_DATA_PACKET: u16 = 1 << 2;
+/// 受信のパケットで IP ヘッダの前に戻れず、トランスポートヘッダから始まる
+pub const NET_DATA_NO_IP_HEADER: u16 = 1 << 3;
 
 /// `IOCTL_XTRACE_SET_NET_CONFIG` の入力
 #[repr(C)]
@@ -434,7 +448,8 @@ pub const NET_DATA_TRUNCATED: u16 = 1 << 1;
 pub struct NetConfig {
     /// 1 通信・片方向あたり保存するバイト数 (0 = 保存しない、u32::MAX = 上限なし)
     pub capture_bytes: u32,
-    pub _reserved: u32,
+    /// v9: IP パケットを 1 つあたり何バイトまで保存するか (0 = パケットを取らない)
+    pub packet_bytes: u32,
 }
 
 // ---- レジストリ操作イベント ------------------------------------------------
