@@ -1,0 +1,8 @@
+[package]
+name = "xtrace-common"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Shared definitions (event layout, IOCTL codes) between xtrace driver and service"
+
+[dependencies]

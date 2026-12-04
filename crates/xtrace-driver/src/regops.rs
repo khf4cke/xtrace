@@ -8,12 +8,6 @@
 
 use core::{mem::size_of, ptr};
 
-use proclog_common::{
-    PROTOCOL_VERSION, REG_FLAG_DATA_TRUNCATED, REG_FLAG_HAS_OLD, REG_FLAG_KEY_TRUNCATED,
-    REG_FLAG_NAME_TRUNCATED, REG_FLAG_NO_KEY_NAME, REG_FLAG_OLD_TRUNCATED,
-    REG_FLAG_SNAPSHOT_INCOMPLETE, REG_FLAG_UNREADABLE, REG_FLAG_WITH_KEY, REG_MAX_DATA,
-    REG_MAX_KEY, REG_MAX_VALUE_NAME, ReadEventsHeader, RegEventHeader, RegOp,
-};
 use wdk_sys::{
     _KEY_VALUE_INFORMATION_CLASS, _MEMORY_CACHING_TYPE, _MM_PAGE_PRIORITY, _MODE,
     _REG_NOTIFY_CLASS, CmKeyObjectType, DRIVER_OBJECT, HANDLE, KEY_QUERY_VALUE,
@@ -32,6 +26,12 @@ use wdk_sys::{
         ZwEnumerateValueKey, ZwQueryValueKey,
     },
 };
+use xtrace_common::{
+    PROTOCOL_VERSION, REG_FLAG_DATA_TRUNCATED, REG_FLAG_HAS_OLD, REG_FLAG_KEY_TRUNCATED,
+    REG_FLAG_NAME_TRUNCATED, REG_FLAG_NO_KEY_NAME, REG_FLAG_OLD_TRUNCATED,
+    REG_FLAG_SNAPSHOT_INCOMPLETE, REG_FLAG_UNREADABLE, REG_FLAG_WITH_KEY, REG_MAX_DATA,
+    REG_MAX_KEY, REG_MAX_VALUE_NAME, ReadEventsHeader, RegEventHeader, RegOp,
+};
 
 use crate::{POOL_TAG, now_filetime};
 
@@ -46,11 +46,11 @@ const SNAPSHOT_MAX_BYTES: usize = 4 << 20;
 
 /// リングのバイト数 (ページプール)
 const RING_BYTES: usize = 8 << 20;
-const _: () = assert!(RING_BYTES.is_multiple_of(8) && RING_BYTES > proclog_common::REG_MAX_RECORD);
+const _: () = assert!(RING_BYTES.is_multiple_of(8) && RING_BYTES > xtrace_common::REG_MAX_RECORD);
 
 /// CmRegisterCallbackEx の高度 (ミニフィルタと同じ値。レジストリコールバック間で一意なら良い)
 const ALTITUDE_STR: &str = "385217";
-static ALTITUDE_W: [u16; ALTITUDE_STR.len()] = proclog_common::ascii_to_utf16(ALTITUDE_STR);
+static ALTITUDE_W: [u16; ALTITUDE_STR.len()] = xtrace_common::ascii_to_utf16(ALTITUDE_STR);
 
 /// wdk-sys に無い定数 (ExAllocatePool2 の非ページ・実行不可プール)
 const POOL_FLAG_NON_PAGED: u64 = 0x40;
@@ -213,7 +213,7 @@ unsafe fn mdl_address(mdl: PMDL) -> PVOID {
     }
 }
 
-/// IOCTL_PROCLOG_READ_REG_EVENTS (METHOD_OUT_DIRECT): 出力バッファに入るだけレコードを取り出す
+/// IOCTL_XTRACE_READ_REG_EVENTS (METHOD_OUT_DIRECT): 出力バッファに入るだけレコードを取り出す
 pub(crate) unsafe fn ioctl_read(mdl: PMDL, out_len: usize) -> (NTSTATUS, usize) {
     const HDR: usize = size_of::<ReadEventsHeader>();
     if mdl.is_null() || out_len < HDR {

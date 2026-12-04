@@ -1,4 +1,4 @@
-//! proclog カーネルドライバ: プロセスの起動/終了をリングバッファに積み、IOCTL で渡す。
+//! xtrace カーネルドライバ: プロセスの起動/終了をリングバッファに積み、IOCTL で渡す。
 //! 文字列がページング可能なメモリにあり得るので、ロックはスピンロックでなく KGUARDED_MUTEX。
 
 #![no_std]
@@ -19,11 +19,6 @@ static GLOBAL_ALLOCATOR: WdkAllocator = WdkAllocator;
 
 use core::{mem::size_of, ptr};
 
-use proclog_common::{
-    EventKind, IOCTL_PROCLOG_READ_EVENTS, IOCTL_PROCLOG_READ_FILE_EVENTS,
-    IOCTL_PROCLOG_READ_REG_EVENTS, IOCTL_PROCLOG_REGISTER_EVENT, MAX_COMMAND_LINE, MAX_IMAGE_PATH,
-    MAX_SID, PROTOCOL_VERSION, ProcessEvent, ReadEventsHeader, TOKEN_ELEVATED, TOKEN_INFO_VALID,
-};
 use wdk_sys::{
     _MODE, _TOKEN_INFORMATION_CLASS, BOOLEAN, DEVICE_OBJECT, DRIVER_OBJECT, EVENT_MODIFY_STATE,
     ExEventObjectType, FILE_DEVICE_SECURE_OPEN, FILE_DEVICE_UNKNOWN, GUID, HANDLE, IO_NO_INCREMENT,
@@ -43,20 +38,24 @@ use wdk_sys::{
         ZwQueryInformationToken,
     },
 };
+use xtrace_common::{
+    EventKind, IOCTL_XTRACE_READ_EVENTS, IOCTL_XTRACE_READ_FILE_EVENTS,
+    IOCTL_XTRACE_READ_REG_EVENTS, IOCTL_XTRACE_REGISTER_EVENT, MAX_COMMAND_LINE, MAX_IMAGE_PATH,
+    MAX_SID, PROTOCOL_VERSION, ProcessEvent, ReadEventsHeader, TOKEN_ELEVATED, TOKEN_INFO_VALID,
+};
 
 const TRUE: BOOLEAN = 1;
 const FALSE: BOOLEAN = 0;
 
 /// リングバッファのイベント数。1 件 ~5KB なので 1024 件で ~5MB (ページプール)。
 const QUEUE_CAPACITY: usize = 1024;
-/// プールタグ (poolmon / !pool で "PLog" と表示される)
-const POOL_TAG: u32 = u32::from_le_bytes(*b"PLog");
+/// プールタグ (poolmon / !pool で "XTrc" と表示される)
+const POOL_TAG: u32 = u32::from_le_bytes(*b"XTrc");
 
 /// デバイスの ACL: SYSTEM と (昇格済みの) Administrators だけがフルアクセス。
-/// 一般ユーザーや UAC で昇格していない管理者は `\\.\ProcLog` を開けない。
+/// 一般ユーザーや UAC で昇格していない管理者は `\\.\XTrace` を開けない。
 const DEVICE_SDDL_STR: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
-static DEVICE_SDDL_W: [u16; DEVICE_SDDL_STR.len()] =
-    proclog_common::ascii_to_utf16(DEVICE_SDDL_STR);
+static DEVICE_SDDL_W: [u16; DEVICE_SDDL_STR.len()] = xtrace_common::ascii_to_utf16(DEVICE_SDDL_STR);
 
 /// このドライバ固有のデバイスクラス GUID {6b1f3c8e-4d2a-4f7b-9a51-2c7e8d0f1a37}
 static DEVICE_CLASS_GUID: GUID = GUID {
@@ -82,12 +81,11 @@ unsafe extern "C" {
     ) -> NTSTATUS;
 }
 
-const DEVICE_NAME_STR: &str = proclog_common::DEVICE_NAME;
-const SYMLINK_NAME_STR: &str = proclog_common::SYMLINK_NAME;
-static DEVICE_NAME_W: [u16; DEVICE_NAME_STR.len()] =
-    proclog_common::ascii_to_utf16(DEVICE_NAME_STR);
+const DEVICE_NAME_STR: &str = xtrace_common::DEVICE_NAME;
+const SYMLINK_NAME_STR: &str = xtrace_common::SYMLINK_NAME;
+static DEVICE_NAME_W: [u16; DEVICE_NAME_STR.len()] = xtrace_common::ascii_to_utf16(DEVICE_NAME_STR);
 static SYMLINK_NAME_W: [u16; SYMLINK_NAME_STR.len()] =
-    proclog_common::ascii_to_utf16(SYMLINK_NAME_STR);
+    xtrace_common::ascii_to_utf16(SYMLINK_NAME_STR);
 
 // ---- グローバル状態 ---------------------------------------------------------
 
@@ -448,10 +446,10 @@ unsafe extern "C" fn dispatch_device_control(_dev: *mut DEVICE_OBJECT, irp: *mut
     let buf = unsafe { (*irp).AssociatedIrp.SystemBuffer };
 
     let (status, info) = match params.IoControlCode {
-        IOCTL_PROCLOG_REGISTER_EVENT => unsafe { ioctl_register_event(irp, stack, buf, in_len) },
-        IOCTL_PROCLOG_READ_EVENTS => unsafe { ioctl_read_events(buf, out_len) },
-        IOCTL_PROCLOG_READ_FILE_EVENTS => unsafe { fileops::ioctl_read(buf, out_len) },
-        IOCTL_PROCLOG_READ_REG_EVENTS => unsafe { regops::ioctl_read((*irp).MdlAddress, out_len) },
+        IOCTL_XTRACE_REGISTER_EVENT => unsafe { ioctl_register_event(irp, stack, buf, in_len) },
+        IOCTL_XTRACE_READ_EVENTS => unsafe { ioctl_read_events(buf, out_len) },
+        IOCTL_XTRACE_READ_FILE_EVENTS => unsafe { fileops::ioctl_read(buf, out_len) },
+        IOCTL_XTRACE_READ_REG_EVENTS => unsafe { regops::ioctl_read((*irp).MdlAddress, out_len) },
         _ => (STATUS_INVALID_DEVICE_REQUEST, 0),
     };
     unsafe { complete(irp, status, info) }
@@ -490,7 +488,7 @@ unsafe fn ioctl_register_event(
         let old = st.event;
         st.event = object.cast();
         st.event_owner = stack.FileObject;
-        // 読み手 (proclog-svc) 自身のファイル操作は記録しない (DB 書き込みの無限ループ防止)
+        // 読み手 (xtrace-svc) 自身のファイル操作は記録しない (DB 書き込みの無限ループ防止)
         fileops::set_excluded_pid(handle_to_u32(unsafe { PsGetCurrentProcessId() }));
         // 既に溜まっていればすぐ知らせる (ファイル側は次の 1 秒タイムアウトで読まれる)
         if st.len > 0 {
@@ -586,7 +584,7 @@ unsafe extern "C" fn filter_unload(_flags: flt::FLT_FILTER_UNLOAD_FLAGS) -> NTST
     let dropped = unsafe { (*state()).dropped };
     unsafe {
         teardown();
-        DbgPrint(c"[proclog] unload (dropped=%llu)\n".as_ptr(), dropped);
+        DbgPrint(c"[xtrace] unload (dropped=%llu)\n".as_ptr(), dropped);
     }
     STATUS_SUCCESS
 }
@@ -615,14 +613,14 @@ pub unsafe extern "system" fn driver_entry(
     let status = unsafe { init(driver) };
     if status != STATUS_SUCCESS {
         unsafe {
-            DbgPrint(c"[proclog] DriverEntry failed: 0x%08X\n".as_ptr(), status);
+            DbgPrint(c"[xtrace] DriverEntry failed: 0x%08X\n".as_ptr(), status);
             teardown();
         }
         return status;
     }
     unsafe {
         DbgPrint(
-            c"[proclog] DriverEntry ok (protocol v%lu, queue=%lu, event=%lu bytes)\n".as_ptr(),
+            c"[xtrace] DriverEntry ok (protocol v%lu, queue=%lu, event=%lu bytes)\n".as_ptr(),
             PROTOCOL_VERSION,
             QUEUE_CAPACITY as u32,
             size_of::<ProcessEvent>() as u32,

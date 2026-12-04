@@ -1,5 +1,5 @@
-//! Windows サービス ProcLogSvc の実行と install / uninstall。
-//! 遅延自動開始でドライバ ProcLog に依存させ、ドライバ自体は手動開始のままにする。
+//! Windows サービス XTraceSvc の実行と install / uninstall。
+//! 自動開始 (遅延なし) でドライバ XTrace に依存させる。ドライバはシステム開始 (INF)。
 
 use std::{
     ffi::OsString,
@@ -27,11 +27,11 @@ use windows_service::{
 
 use crate::{log, recorder};
 
-pub const SERVICE_NAME: &str = "ProcLogSvc";
-const DISPLAY_NAME: &str = "ProcLog process event recorder";
+pub const SERVICE_NAME: &str = "XTraceSvc";
+const DISPLAY_NAME: &str = "XTrace process event recorder";
 const DESCRIPTION: &str =
-    "Records process creation/exit events from the ProcLog driver into SQLite.";
-const DRIVER_SERVICE_NAME: &str = "ProcLog";
+    "Records process creation/exit events from the XTrace driver into SQLite.";
+const DRIVER_SERVICE_NAME: &str = "XTrace";
 
 /// main で解析した引数をサービスのメイン関数に渡すため
 static OPTIONS: OnceLock<recorder::RunOptions> = OnceLock::new();

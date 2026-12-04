@@ -1,9 +1,9 @@
 [package]
-name = "proclog-gui"
+name = "xtrace-gui"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
-description = "Viewer that reads the proclog databases and draws the process tree and what each process touched"
+description = "Viewer that reads the xtrace databases and draws the process tree and what each process touched"
 
 [dependencies]
 eframe = "0.38.0"

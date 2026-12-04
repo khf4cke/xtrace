@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  [管理者] proclog をインストール/更新する。ドライバは Driver Store 経由、サービスは Program Files に配置。
+  [管理者] xtrace をインストール/更新する。ドライバは Driver Store 経由、サービスは Program Files に配置。
   例: .\install.ps1 [-DbPath D:\logs\proclog.db] [-EnableTestSigning]
 #>
 [CmdletBinding()]
@@ -24,18 +24,19 @@ if (-not (Test-TestSigning)) {
     exit 0
 }
 
-Set-TestCertTrust (Join-Path $PSScriptRoot 'ProcLogTestCert.cer')
+Set-TestCertTrust (Join-Path $PSScriptRoot 'XTraceTestCert.cer')
 
 # 既存のものを止めて外す (旧バージョン・sc create で作った開発版も含む)
-Remove-ProcLogService
-Remove-ProcLogDriver
+Remove-LegacyProcLog
+Remove-XTraceService
+Remove-XTraceDriver
 
-Install-ProcLogDriver (Join-Path $PSScriptRoot 'driver\proclog_driver.inf')
+Install-XTraceDriver (Join-Path $PSScriptRoot 'driver\xtrace_driver.inf')
 New-Item -ItemType Directory -Force $InstallDir | Out-Null
-Copy-Item (Join-Path $PSScriptRoot 'proclog-svc.exe') $InstallDir -Force
-Copy-Item (Join-Path $PSScriptRoot 'proclog-gui.exe') $InstallDir -Force
-Register-ProcLogService $DbPath
+Copy-Item (Join-Path $PSScriptRoot 'xtrace-svc.exe') $InstallDir -Force
+Copy-Item (Join-Path $PSScriptRoot 'xtrace-gui.exe') $InstallDir -Force
+Register-XTraceService $DbPath
 
 Start-Sleep -Seconds 2
-Show-ProcLogStatus
+Show-XTraceStatus
 Write-Host "Installed. DB/log: $DataDir"

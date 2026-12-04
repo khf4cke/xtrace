@@ -1,4 +1,4 @@
-# proclog
+# xtrace
 
 Windows のプロセス起動/終了をカーネルドライバで捕捉し、SQLite に記録する個人用ツール。
 テスト署名モードの VM で動かす前提。
@@ -7,12 +7,12 @@ Windows のプロセス起動/終了をカーネルドライバで捕捉し、SQ
 
 | パス | 内容 |
 |---|---|
-| `crates/proclog-common` | ドライバとサービスで共有する `#[repr(C)]` 構造体・IOCTL 定義 (`no_std`) |
-| `crates/proclog-driver` | WDM カーネルドライバ (windows-drivers-rs) |
-| `crates/proclog-svc` | ユーザーモード側 (受信 → SQLite) |
-| `crates/proclog-gui` | DB のビューア (egui)。プロセスの親子ツリーと、各プロセスが操作したファイル・レジストリ |
+| `crates/xtrace-common` | ドライバとサービスで共有する `#[repr(C)]` 構造体・IOCTL 定義 (`no_std`) |
+| `crates/xtrace-driver` | WDM カーネルドライバ (windows-drivers-rs) |
+| `crates/xtrace-svc` | ユーザーモード側 (受信 → SQLite) |
+| `crates/xtrace-gui` | DB のビューア (egui)。プロセスの親子ツリーと、各プロセスが操作したファイル・レジストリ |
 | `scripts/` | ビルド・署名、配布パッケージ作成、テスト VM の初期設定 |
-| `packaging/` | インストーラー定義 (`proclog.iss`) と、配布物に入れる PowerShell スクリプト |
+| `packaging/` | インストーラー定義 (`xtrace.iss`) と、配布物に入れる PowerShell スクリプト |
 
 ## 進捗
 
@@ -20,20 +20,20 @@ Windows のプロセス起動/終了をカーネルドライバで捕捉し、SQ
 - [x] フェーズ 3: デバイス + リングバッファ (1024 件) + IOCTL / 通知イベント、コンソール表示
 - [x] フェーズ 4: SQLite (WAL, バッチ INSERT, `processes` ビュー, `--show`)
 - [x] フェーズ 5: ユーザー SID・アカウント名 / 整合性レベル / 昇格 / セッション ID / SHA-256 (プロトコル v2, スキーマ v2)
-- [x] フェーズ 6: Windows サービス化 (`ProcLogSvc`, 自動開始, ドライバに依存, 異常終了時に再起動)
+- [x] フェーズ 6: Windows サービス化 (`XTraceSvc`, 自動開始, ドライバに依存, 異常終了時に再起動)
 - [x] フェーズ 7: デバイス/データフォルダの ACL、Program Files への配置、Driver Verifier・負荷テスト
 - [x] 配布形式: INF/CAT 付きの zip パッケージ、Driver Store 経由のインストール/アンインストール
-- [x] インストーラー: Inno Setup の `proclog-setup-<ver>.exe` (アプリと機能からアンインストール可)
+- [x] インストーラー: Inno Setup の `xtrace-setup-<ver>.exe` (アプリと機能からアンインストール可)
 - [x] F1: Filter Manager (fltKernel.h) のバインディングを build.rs の bindgen で生成
 - [x] F2: ミニフィルタとして登録 (FSFilter Activity Monitor, Altitude 385217)。ファイル操作の捕捉はまだ
-- [x] F3/F4: ファイル操作 (作成/オープン・書き込み・削除・名前変更) を捕捉し、専用リング + `IOCTL_PROCLOG_READ_FILE_EVENTS` (プロトコル v3) で受け渡し。
-  `proclog-svc --file-events [FILTER]` でコンソールに表示
+- [x] F3/F4: ファイル操作 (作成/オープン・書き込み・削除・名前変更) を捕捉し、専用リング + `IOCTL_XTRACE_READ_FILE_EVENTS` (プロトコル v3) で受け渡し。
+  `xtrace-svc --file-events [FILTER]` でコンソールに表示
 - [x] F5: `fileops.db` に保存 (プロセスへの紐付け、パスは NT 形式で保存、保持期間 7 日)、`--show-files`
 - [x] F6: 性能測定・長時間テスト・保持期間の実データ検証。見つかった問題 (チェックポイント待ち、受信の優先度、
   DB サイズ、空き領域の返却) を修正
 - [x] R1/R2: レジストリ操作 (キー作成・値の書き込み・キー削除・値削除) を `CmRegisterCallbackEx` で捕捉し、
-  可変長レコードのリング + `IOCTL_PROCLOG_READ_REG_EVENTS` (プロトコル v4, METHOD_OUT_DIRECT) で受け渡し。
-  `proclog-svc --reg-events [FILTER]` でコンソールに表示。
+  可変長レコードのリング + `IOCTL_XTRACE_READ_REG_EVENTS` (プロトコル v4, METHOD_OUT_DIRECT) で受け渡し。
+  `xtrace-svc --reg-events [FILTER]` でコンソールに表示。
 - [x] R3: `registry.db` に保存 (プロセスへの紐付け、キーは NT パスのまま、値のデータは BLOB + 読める形の `value` 列、保持期間 7 日)、`--show-reg`
 - [x] R5: Driver Verifier (standard) で負荷・アンロード/ロードを通す
 - [x] R6: オーバーヘッド測定・30 分の長時間テスト・バックグラウンド量の測定
@@ -43,7 +43,7 @@ Windows のプロセス起動/終了をカーネルドライバで捕捉し、SQ
     アクセス拒否された作成/オープン
   - レジストリ: キー名変更、上書き・削除で消える前の値、キー削除時にそのキーにあった値、アクセス拒否された操作
   - 3 つの DB すべてにハッシュチェーン (改ざん検出) と `--verify`
-- [x] G1: ビューア `proclog-gui.exe` (プロセスの親子ツリー、関係図、プロセスごとのファイル・レジストリ一覧)
+- [x] G1: ビューア `xtrace-gui.exe` (プロセスの親子ツリー、関係図、プロセスごとのファイル・レジストリ一覧)
 
 ## 配布パッケージを作る (ホスト)
 
@@ -54,17 +54,17 @@ winget install JRSoftware.InnoSetup    # 初回のみ (インストーラーを�
 
 リリースビルド → `stampinf` (DriverVer) → `inf2cat` → カタログ署名 を行い、`dist\` に次の 2 つを作る。
 
-- `proclog-setup-<ver>.exe` — インストーラー (テスト証明書で署名)。Inno Setup がなければ作らない
-- `proclog-<ver>.zip` — スクリプトで入れる版 (中身は下記)
+- `xtrace-setup-<ver>.exe` — インストーラー (テスト証明書で署名)。Inno Setup がなければ作らない
+- `xtrace-<ver>.zip` — スクリプトで入れる版 (中身は下記)
 
 ```
-proclog-0.1.0\
+xtrace-0.1.0\
   install.ps1 / uninstall.ps1 / common.ps1 / setup-actions.ps1 (インストーラー用)
-  proclog-svc.exe
-  proclog-gui.exe              ビューア
-  ProcLogTestCert.cer          テスト証明書 (初回に CN=ProcLog Test Cert を CurrentUser\My に作成)
-  driver\proclog_driver.inf / .sys / .cat
-  symbols\proclog_driver.pdb   WinDbg 用
+  xtrace-svc.exe
+  xtrace-gui.exe              ビューア
+  XTraceTestCert.cer          テスト証明書 (初回に CN=XTrace Test Cert を CurrentUser\My に作成)
+  driver\xtrace_driver.inf / .sys / .cat
+  symbols\xtrace_driver.pdb   WinDbg 用
 ```
 
 ドライバだけビルドするなら `.\scripts\build-driver.ps1` (`-Release` でリリース)。出力は `target\<profile>\package\`。
@@ -73,13 +73,17 @@ proclog-0.1.0\
 
 ### インストーラー
 
-`proclog-setup-<ver>.exe` を実行する (管理者権限を要求する)。更新も同じ exe を実行するだけ。
+`xtrace-setup-<ver>.exe` を実行する (管理者権限を要求する)。更新も同じ exe を実行するだけ。
 
 - テスト署名モードが無効なら、有効にするか確認される → 有効にしたら再起動してもう一度実行
-- 配置先は `C:\Program Files\proclog` 固定。ドライバ・サービス・証明書の登録は `setup\setup-actions.ps1` が行う
-- アンインストールは「アプリと機能」から。サービス・ドライバ・テスト証明書を外し、DB とログ (`C:\ProgramData\proclog`) は残す
-- サイレント: `proclog-setup-<ver>.exe /VERYSILENT /SUPPRESSMSGBOXES` (テスト署名モードが有効なマシンのみ)
-- 処理ログ: `%TEMP%\proclog-setup.log` (実行したユーザーの TEMP)
+- 配置先は `C:\Program Files\xtrace` 固定。ドライバ・サービス・証明書の登録は `setup\setup-actions.ps1` が行う
+- アンインストールは「アプリと機能」から。サービス・ドライバ・テスト証明書を外し、DB とログ (`C:\ProgramData\xtrace`) は残す
+- サイレント: `xtrace-setup-<ver>.exe /VERYSILENT /SUPPRESSMSGBOXES` (テスト署名モードが有効なマシンのみ)
+- 処理ログ: `%TEMP%\xtrace-setup.log` (実行したユーザーの TEMP)
+- 旧名 proclog から上げる場合: 旧サービス `ProcLogSvc`・旧ドライバ `ProcLog`・旧テスト証明書・
+  `C:\Program Files\proclog`・スタートメニューの「proclog ビューア」を外し、`C:\ProgramData\proclog` を
+  `C:\ProgramData\xtrace` に移す (zip 版の `install.ps1` も同じ)。DB のファイル名 (`proclog.db` など) は変えず、
+  ハッシュチェーンもそのまま続く。`proclog-svc.log` は `xtrace-svc.log` に名前を変えて引き継ぐ
 
 ### zip 版 (管理者 PowerShell)
 
@@ -93,7 +97,7 @@ zip を展開して実行する。
 
 - テスト証明書を LocalMachine の Root と TrustedPublisher に登録する
 - ドライバは `pnputil /add-driver /install` で Driver Store に入る (primitive driver)。
-  実体は `C:\Windows\System32\DriverStore\FileRepository\proclog_driver.inf_amd64_*\`
+  実体は `C:\Windows\System32\DriverStore\FileRepository\xtrace_driver.inf_amd64_*\`
 - 既存のインストール (旧版・`sc create` で作った開発版) は先に外してから入れ直す
 
 開発用 VM の追加設定 (DbgPrint 表示、完全メモリダンプ) は `.\scripts\vm-setup.ps1`。
@@ -101,26 +105,26 @@ zip を展開して実行する。
 ## 使い方 (管理者で実行)
 
 ```powershell
-$exe = 'C:\Program Files\proclog\proclog-svc.exe'
+$exe = 'C:\Program Files\xtrace\xtrace-svc.exe'
 & $exe --show 20                  # DB の直近 20 プロセスを表示
 & $exe --show-files 50            # fileops.db の直近 50 件のファイル操作を表示
 & $exe --show-reg 50              # registry.db の直近 50 件のレジストリ操作を表示
 & $exe --verify                   # 3 つの DB のハッシュチェーンを検証 (改ざんがあれば BROKEN と終了コード 1)
 & $exe --quiet --duration 10      # コンソールで 10 秒記録 (サービスを止めてから。Ctrl+C でも終了)
 & $exe --file-events work --duration 10   # パスに "work" を含むファイル操作も画面に出す
-& $exe --reg-events ProclogTest --duration 10   # キー/値の名前に "ProclogTest" を含むレジストリ操作も画面に出す
+& $exe --reg-events XtraceTest --duration 10   # キー/値の名前に "XtraceTest" を含むレジストリ操作も画面に出す
 ```
 
-既定の DB は `C:\ProgramData\proclog\proclog.db` (プロセス)、`C:\ProgramData\proclog\fileops.db` (ファイル操作)、
-`C:\ProgramData\proclog\registry.db` (レジストリ操作)。
+既定の DB は `C:\ProgramData\xtrace\proclog.db` (プロセス)、`C:\ProgramData\xtrace\fileops.db` (ファイル操作)、
+`C:\ProgramData\xtrace\registry.db` (レジストリ操作)。
 `--db` / `--file-db PATH` / `--no-file-db` / `--file-retention-days N` (既定 7、0 で消さない) /
 `--reg-db PATH` / `--no-reg-db` / `--reg-retention-days N` (既定 7) で変更できる。
 `install` に付けるとサービスの起動引数に入る。
 
-### ビューア (proclog-gui)
+### ビューア (xtrace-gui)
 
-スタートメニューの「proclog ビューア」、または `C:\Program Files\proclog\proclog-gui.exe [DB のフォルダ]`
-(既定 `C:\ProgramData\proclog`)。DB は管理者だけが読めるので、リリース版は管理者として起動する (UAC が出る)。
+スタートメニューの「xtrace ビューア」、または `C:\Program Files\xtrace\xtrace-gui.exe [DB のフォルダ]`
+(既定 `C:\ProgramData\xtrace`)。DB は管理者だけが読めるので、リリース版は管理者として起動する (UAC が出る)。
 DB は読み取り専用で開くので、サービスが動いたままでよい。
 
 - 上: DB のフォルダ、表示期間 (直近 1 時間 / 24 時間 / 7 日 / 全期間)、検索 (名前・PID・コマンドライン)
@@ -136,23 +140,23 @@ DB は読み取り専用で開くので、サービスが動いたままでよ�
 - 3 つの DB は (pid, 開始時刻) でつなぐ。サービスより前から動いていたプロセスは fileops.db / registry.db の
   記録から作るので親は分からない (ツリーの根に並ぶ)
 - 時刻はローカル時刻
-- 開発中はデバッグビルド (`cargo run -p proclog-gui -- <コピーした DB のフォルダ>`) を使う。
+- 開発中はデバッグビルド (`cargo run -p xtrace-gui -- <コピーした DB のフォルダ>`) を使う。
   リリースビルドは管理者マニフェスト付きなので、`cargo test --release` のテスト exe も昇格を求めて動かない。
-  実 DB での読み込みテスト: `$env:PROCLOG_DB_DIR='<フォルダ>'; cargo test -p proclog-gui real_db -- --ignored --nocapture`
+  実 DB での読み込みテスト: `$env:XTRACE_DB_DIR='<フォルダ>'; cargo test -p xtrace-gui real_db -- --ignored --nocapture`
 - 動いている DB をコピーするときは、本体と `-wal` を別々にコピーすると食い違って壊れる。
   `sql.exe <db> "VACUUM INTO 'C:\work\copy.db'"` のように SQLite で一貫したコピーを作る
 
 ### サービス
 
-- `proclog-svc.exe` は `C:\Program Files\proclog` に置かれる (一般ユーザーが書き換えられない場所)。サービス `ProcLogSvc` (LocalSystem) は `proclog-svc.exe --service` で動く
+- `xtrace-svc.exe` は `C:\Program Files\xtrace` に置かれる (一般ユーザーが書き換えられない場所)。サービス `XTraceSvc` (LocalSystem) は `xtrace-svc.exe --service` で動く
 - インストール直後に開始し、OS 起動時も自動開始 (遅延なし) で起動直後から記録する。
-  ドライバ `ProcLog` は OS 起動の早い段階で読み込まれ (システム開始)、サービスがつながるまでの分をリングに溜める。
+  ドライバ `XTrace` は OS 起動の早い段階で読み込まれ (システム開始)、サービスがつながるまでの分をリングに溜める。
   リングがあふれた分は古い方から捨てて `dropped_total` に数える
 - 異常終了時は 5s / 10s / 30s 後に再起動 (0 以外の終了コードでも再起動)
-- ログ: `C:\ProgramData\proclog\proclog-svc.log` (10MB を超えたら起動時に `.log.old` へ退避)
-- `C:\ProgramData\proclog` (DB・ログ) は install 時に SYSTEM と Administrators だけに絞る (全ユーザーのコマンドラインを含むため)
+- ログ: `C:\ProgramData\xtrace\xtrace-svc.log` (10MB を超えたら起動時に `.log.old` へ退避)
+- `C:\ProgramData\xtrace` (DB・ログ) は install 時に SYSTEM と Administrators だけに絞る (全ユーザーのコマンドラインを含むため)
 - 万一ブートのたびに BSOD する場合は、セーフモード (ドライバは読み込まれない) で起動して
-  `sc config ProcLog start= demand` と `sc config ProcLogSvc start= demand`
+  `sc config XTrace start= demand` と `sc config XTraceSvc start= demand`
 
 ### DB スキーマ
 
@@ -204,7 +208,7 @@ DB は読み取り専用で開くので、サービスが動いたままでよ�
   create 行の `flags & 8` (delete-on-close) で表れることがある (`file_ops.delete_on_close`)
 - `processes.source` 1 = ドライバの起動通知で知ったプロセス。この場合 `start_time` は proclog.db の起動行の `timestamp` と同じ値:
   ```sql
-  ATTACH 'C:\ProgramData\proclog\proclog.db' AS p;
+  ATTACH 'C:\ProgramData\xtrace\proclog.db' AS p;
   SELECT f.*, c.command_line FROM file_events f
     JOIN processes pr ON pr.id = f.process_id
     JOIN p.process_events c ON c.kind = 1 AND c.pid = pr.pid AND c.timestamp = pr.start_time;
@@ -220,13 +224,13 @@ DB は読み取り専用で開くので、サービスが動いたままでよ�
 DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だけが出る。
 
 > インストーラー版のドライバはシステム開始 (`start= system`)。開発用に `sc create` で作った場合は手動開始で、
-> サービス ProcLogSvc の開始時に依存関係で一緒に開始される。
-> コンソールのアプリが `\\.\ProcLog` を開いている間に `sc stop` すると `STOP_PENDING` になり、終了時にアンロードされる。
-> ProcLogSvc の実行中は依存関係により `sc stop ProcLog` が拒否される (先にサービスを止める)。
+> サービス XTraceSvc の開始時に依存関係で一緒に開始される。
+> コンソールのアプリが `\\.\XTrace` を開いている間に `sc stop` すると `STOP_PENDING` になり、終了時にアンロードされる。
+> XTraceSvc の実行中は依存関係により `sc stop XTrace` が拒否される (先にサービスを止める)。
 
 ### registry.db スキーマ
 
-`C:\ProgramData\proclog\registry.db` (スキーマ v2。v1 は起動時に列を足して移行)。fileops.db と同じく別ファイル・別スレッドで書く。
+`C:\ProgramData\xtrace\registry.db` (スキーマ v2。v1 は起動時に列を足して移行)。fileops.db と同じく別ファイル・別スレッドで書く。
 
 | テーブル/ビュー | 内容 |
 |---|---|
@@ -251,7 +255,7 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 - `process_events` / `file_events` / `reg_events` の各行に `chain_hash = SHA-256(前の行の chain_hash || 行の内容)` を持たせる。
   行の内容は id ではなく解決済みの値 (パス文字列、プロセスの pid・開始時刻・イメージパスなど) なので、
   `paths` / `keys` / `processes` 側を書き換えても検出できる
-- `proclog-svc --verify` で 3 つの DB を検証する。値の書き換え・途中の行の削除・参照先の書き換えは `BROKEN` (終了コード 1)
+- `xtrace-svc --verify` で 3 つの DB を検証する。値の書き換え・途中の行の削除・参照先の書き換えは `BROKEN` (終了コード 1)
 - 保持期間で消すときは id の小さい順に消し、最後に消した行のハッシュを `chain_state` に残してそこから検証する
 - 末尾の行をまとめて消されるとチェーンだけでは分からないので、各チェーンの先頭 (最新の id とハッシュ) を
   1 時間ごとと停止時にログ (`chain head id=... hash=...`) に出す。`--verify` の `head` と照合する
@@ -263,7 +267,7 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 - キューは 1024 件 (1 件 5272 バイト, ページプール ~5MB)。あふれたら最古を捨て、`dropped_total` に累計を返す
 - ロックは KGUARDED_MUTEX (PASSIVE_LEVEL のまま)。ImageFileName 等がページ可能メモリにあり得るため
 - デバイスは `IoCreateDeviceSecure` で SDDL `D:P(A;;GA;;;SY)(A;;GA;;;BA)`。非管理者・非昇格の管理者は開けない
-- ミニフィルタとしても登録する (`FltRegisterFilter`)。アンロードは Filter Manager 経由 (`filter_unload`) で、`sc stop ProcLog` か `fltmc unload ProcLog`
+- ミニフィルタとしても登録する (`FltRegisterFilter`)。アンロードは Filter Manager 経由 (`filter_unload`) で、`sc stop XTrace` か `fltmc unload XTrace`
 - インスタンス設定 (Altitude 385217, 全ボリューム) は INF でサービスキーの `Instances` と `Parameters\Instances` の両方に書く
   (Windows 11 24H2 より前は前者しか読まない)。そのため `infverif /w` は ERROR 1323 になるが、`/v` は通る
 - `fltmc unload` はサービスが接続中でも外せる。その場合サービスは読み取りエラーで異常終了し、回復動作で再起動を試みる
@@ -293,7 +297,7 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 
 - Driver Verifier (`/standard`) 下でロード/アンロード 20 回、`cmd.exe` 3000 個を 8 並列で起動 (41 秒)
   → BSOD なし、6049 イベントをすべて記録、ドロップ 0、プール割り当て失敗 0、サービスのメモリ ~8MB
-- `LOCAL SERVICE` から `\\.\ProcLog` を開くとアクセス拒否 (os error 5)。DB・ログも読めない
+- `LOCAL SERVICE` から `\\.\XTrace` を開くとアクセス拒否 (os error 5)。DB・ログも読めない
 
 ### テスト結果 (F3/F4, Win10 22H2 VM)
 
@@ -310,7 +314,7 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 
 ### テスト結果 (F6, Win10 22H2 VM, 4 vCPU)
 
-計測用の開発ツール (配布物には入らない): `cargo build --release -p proclog-svc --examples`
+計測用の開発ツール (配布物には入らない): `cargo build --release -p xtrace-svc --examples`
 
 - `fsbench DIR [files] [threads] [procs]`: 作成・書き込み・追記・名前変更・読み込み・削除の組と `cmd.exe` 起動の速さ
 - `sql DB "SQL;SQL" [--write]`: sqlite3 の代わり (`;` 区切りなら最後の文の結果を表示。ATTACH 用)
@@ -351,7 +355,7 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 
 ### テスト結果 (R5: Driver Verifier, Win10 22H2 VM)
 
-- `verifier /standard /driver proclog_driver.sys` (Special pool, IRQL checking, Pool tracking, I/O verification,
+- `verifier /standard /driver xtrace_driver.sys` (Special pool, IRQL checking, Pool tracking, I/O verification,
   Deadlock detection, DDI compliance など) で、ファイル 4 並列 (作成・名前変更・ハードリンク・属性・時刻・切り詰め・削除)、
   レジストリ 2 並列 (上書き・値削除・200KB の値・キー名変更・値つきキー削除)、メモリマップ書き込み、削除の取り消し、
   アクセス拒否、その後アンロード/ロード 5 回
@@ -362,7 +366,7 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 
 ### テスト結果 (R6: 負荷・オーバーヘッド・長時間, Win10 22H2 VM, 4 vCPU / 12GB)
 
-`fsbench` (ファイル) と `regbench` (レジストリ, `crates/proclog-svc/examples`) を、ドライバをアンロードした状態 (OFF) と
+`fsbench` (ファイル) と `regbench` (レジストリ, `crates/xtrace-svc/examples`) を、ドライバをアンロードした状態 (OFF) と
 サービス稼働中 (ON) で交互に 2 回ずつ:
 
 | 項目 | OFF | ON |
@@ -382,7 +386,7 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
   非ページプールは 1.6KB → 10KB 前後 (開いているハンドルのコンテキスト、増減あり)。
   fileops.db の WAL は 64MB で頭打ち。バースト中のファイル操作は 136 組/秒 (普段の負荷と DB 書き込みが重なるため)
 - 何もしない 40 分 (ログオンなし):
-  - 非ページプール (`PLog`): 2000 ハンドルを開いた間は 2069 件まで増え、閉じてから 8 分で 70 件 (約 10KB) に戻った。
+  - 非ページプール (プールタグ `PLog`、今の `XTrc`): 2000 ハンドルを開いた間は 2069 件まで増え、閉じてから 8 分で 70 件 (約 10KB) に戻った。
     その後 30 分以上 70～72 件で横ばいで、リークはない
   - DB の増え方: registry.db 毎分 345 行・74KB、fileops.db 毎分 235 行・34KB、proclog.db 毎分 17 行。
     保持期間 7 日で registry.db 約 0.74GB、fileops.db 約 0.34GB

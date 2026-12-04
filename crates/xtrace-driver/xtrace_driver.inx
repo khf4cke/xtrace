@@ -1,5 +1,5 @@
 ;
-; proclog_driver.inf
+; xtrace_driver.inf
 ; Primitive (non-PnP) minifilter. scripts\package.ps1 stamps DriverVer and copies this to .inf.
 ;
 
@@ -8,7 +8,7 @@ Signature   = "$WINDOWS NT$"
 Class       = ActivityMonitor
 ClassGuid   = {b86dff51-a31e-4bac-b3cf-e8cfe75c9fc2}
 Provider    = %ProviderName%
-CatalogFile = proclog_driver.cat
+CatalogFile = xtrace_driver.cat
 DriverVer   =
 PnpLockdown = 1
 
@@ -16,33 +16,33 @@ PnpLockdown = 1
 DefaultDestDir = 13
 
 [DefaultInstall.NTamd64]
-CopyFiles = ProcLog.CopyFiles
+CopyFiles = XTrace.CopyFiles
 
 [DefaultInstall.NTamd64.Services]
-AddService = ProcLog, , ProcLog.Service
+AddService = XTrace, , XTrace.Service
 
 [DefaultUninstall.NTamd64]
 LegacyUninstall = 1
 
 [DefaultUninstall.NTamd64.Services]
-DelService = ProcLog, 0x200
+DelService = XTrace, 0x200
 
-[ProcLog.CopyFiles]
-proclog_driver.sys
+[XTrace.CopyFiles]
+xtrace_driver.sys
 
-[ProcLog.Service]
+[XTrace.Service]
 DisplayName      = %ServiceDesc%
 ServiceType      = 2 ; SERVICE_FILE_SYSTEM_DRIVER
 StartType        = 1 ; SERVICE_SYSTEM_START (record from early boot; not loaded in Safe Mode)
 ErrorControl     = 1 ; SERVICE_ERROR_NORMAL
-ServiceBinary    = %13%\proclog_driver.sys
+ServiceBinary    = %13%\xtrace_driver.sys
 LoadOrderGroup   = "FSFilter Activity Monitor"
 Dependencies     = FltMgr
-AddReg           = ProcLog.AddRegistry
+AddReg           = XTrace.AddRegistry
 
 ; Instance settings read by Filter Manager (HKR = service key).
 ; Windows 11 24H2+ reads Parameters\Instances; older versions read Instances directly.
-[ProcLog.AddRegistry]
+[XTrace.AddRegistry]
 HKR, "Instances", "DefaultInstance", 0x00000000, %DefaultInstance%
 HKR, "Instances\"%Instance1.Name%, "Altitude", 0x00000000, %Instance1.Altitude%
 HKR, "Instances\"%Instance1.Name%, "Flags", 0x00010001, %Instance1.Flags%
@@ -54,14 +54,14 @@ HKR, "Parameters\Instances\"%Instance1.Name%, "Flags", 0x00010001, %Instance1.Fl
 1 = %DiskName%,,,""
 
 [SourceDisksFiles]
-proclog_driver.sys = 1,,
+xtrace_driver.sys = 1,,
 
 [Strings]
-ProviderName       = "proclog"
-ServiceDesc        = "ProcLog process and file activity monitor"
-DiskName           = "proclog Installation Disk"
-DefaultInstance    = "ProcLog Instance"
-Instance1.Name     = "ProcLog Instance"
+ProviderName       = "xtrace"
+ServiceDesc        = "XTrace process and file activity monitor"
+DiskName           = "xtrace Installation Disk"
+DefaultInstance    = "XTrace Instance"
+Instance1.Name     = "XTrace Instance"
 ; FSFilter Activity Monitor range (360000-389999); unregistered value for personal use
 Instance1.Altitude = "385217"
 Instance1.Flags    = 0x0 ; attach to all volumes automatically

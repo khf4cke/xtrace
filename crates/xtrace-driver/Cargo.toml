@@ -1,5 +1,5 @@
 [package]
-name = "proclog-driver"
+name = "xtrace-driver"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
@@ -14,7 +14,7 @@ crate-type = ["cdylib"]
 test = false
 
 [dependencies]
-proclog-common.workspace = true
+xtrace-common.workspace = true
 wdk = "0.5.0"
 wdk-alloc = "0.4.2"
 wdk-panic = "0.5.0"

@@ -1,12 +1,12 @@
 [package]
-name = "proclog-svc"
+name = "xtrace-svc"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
 description = "User-mode service that receives process events from the driver and stores them in SQLite"
 
 [dependencies]
-proclog-common.workspace = true
+xtrace-common.workspace = true
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 sha2 = "0.11.3"
 windows-service = "0.8.1"

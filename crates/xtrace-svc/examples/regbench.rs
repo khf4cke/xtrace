@@ -12,7 +12,7 @@ use windows_sys::Win32::System::Registry::{
     RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 
-const ROOT: &str = r"SOFTWARE\ProclogBench";
+const ROOT: &str = r"SOFTWARE\XtraceBench";
 
 fn w(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()

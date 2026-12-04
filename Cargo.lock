@@ -3047,45 +3047,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "proclog-common"
-version = "0.1.0"
-
-[[package]]
-name = "proclog-driver"
-version = "0.1.0"
-dependencies = [
- "bindgen",
- "proclog-common",
- "wdk",
- "wdk-alloc",
- "wdk-build",
- "wdk-panic",
- "wdk-sys",
-]
-
-[[package]]
-name = "proclog-gui"
-version = "0.1.0"
-dependencies = [
- "eframe",
- "egui",
- "egui_extras",
- "embed-manifest",
- "rusqlite",
-]
-
-[[package]]
-name = "proclog-svc"
-version = "0.1.0"
-dependencies = [
- "proclog-common",
- "rusqlite",
- "sha2",
- "windows-service",
- "windows-sys 0.101.0",
-]
-
-[[package]]
 name = "profiling"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5011,6 +4972,45 @@ name = "xml-rs"
 version = "0.8.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
+
+[[package]]
+name = "xtrace-common"
+version = "0.1.0"
+
+[[package]]
+name = "xtrace-driver"
+version = "0.1.0"
+dependencies = [
+ "bindgen",
+ "wdk",
+ "wdk-alloc",
+ "wdk-build",
+ "wdk-panic",
+ "wdk-sys",
+ "xtrace-common",
+]
+
+[[package]]
+name = "xtrace-gui"
+version = "0.1.0"
+dependencies = [
+ "eframe",
+ "egui",
+ "egui_extras",
+ "embed-manifest",
+ "rusqlite",
+]
+
+[[package]]
+name = "xtrace-svc"
+version = "0.1.0"
+dependencies = [
+ "rusqlite",
+ "sha2",
+ "windows-service",
+ "windows-sys 0.101.0",
+ "xtrace-common",
+]
 
 [[package]]
 name = "yeslogic-fontconfig-sys"

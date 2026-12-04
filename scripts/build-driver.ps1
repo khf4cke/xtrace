@@ -11,12 +11,12 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $profileName = if ($Release) { 'release' } else { 'debug' }
-$certSubject = 'CN=ProcLog Test Cert'
+$certSubject = 'CN=XTrace Test Cert'
 
 # ---- 1. ビルド --------------------------------------------------------------
 Push-Location $root
 try {
-    $cargoArgs = @('build', '-p', 'proclog-driver')
+    $cargoArgs = @('build', '-p', 'xtrace-driver')
     if ($Release) { $cargoArgs += '--release' }
     & cargo @cargoArgs
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
@@ -28,8 +28,8 @@ $outDir = Join-Path $root "target\$profileName"
 $pkgDir = Join-Path $outDir 'package'
 New-Item -ItemType Directory -Force $pkgDir | Out-Null
 
-Copy-Item (Join-Path $outDir 'proclog_driver.dll') (Join-Path $pkgDir 'proclog_driver.sys') -Force
-Copy-Item (Join-Path $outDir 'proclog_driver.pdb') (Join-Path $pkgDir 'proclog_driver.pdb') -Force
+Copy-Item (Join-Path $outDir 'xtrace_driver.dll') (Join-Path $pkgDir 'xtrace_driver.sys') -Force
+Copy-Item (Join-Path $outDir 'xtrace_driver.pdb') (Join-Path $pkgDir 'xtrace_driver.pdb') -Force
 
 # ---- 2. テスト証明書 ---------------------------------------------------------
 $cert = Get-ChildItem Cert:\CurrentUser\My |
@@ -41,7 +41,7 @@ if (-not $cert) {
         -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 `
         -CertStoreLocation Cert:\CurrentUser\My -NotAfter (Get-Date).AddYears(5)
 }
-Export-Certificate -Cert $cert -FilePath (Join-Path $pkgDir 'ProcLogTestCert.cer') | Out-Null
+Export-Certificate -Cert $cert -FilePath (Join-Path $pkgDir 'XTraceTestCert.cer') | Out-Null
 
 # ---- 3. 署名 -----------------------------------------------------------------
 $kitsBin = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
@@ -51,7 +51,7 @@ $signtool = Get-ChildItem $kitsBin -Directory |
     Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $signtool) { throw 'signtool.exe not found in Windows Kits' }
 
-$sys = Join-Path $pkgDir 'proclog_driver.sys'
+$sys = Join-Path $pkgDir 'xtrace_driver.sys'
 & $signtool sign /fd SHA256 /s My /sha1 $cert.Thumbprint $sys
 if ($LASTEXITCODE -ne 0) { throw "signtool sign failed ($LASTEXITCODE)" }
 

@@ -1,10 +1,10 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/proclog-common",
-    "crates/proclog-driver",
-    "crates/proclog-svc",
-    "crates/proclog-gui",
+    "crates/xtrace-common",
+    "crates/xtrace-driver",
+    "crates/xtrace-svc",
+    "crates/xtrace-gui",
 ]
 
 [workspace.package]
@@ -13,7 +13,7 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
-proclog-common = { path = "crates/proclog-common" }
+xtrace-common = { path = "crates/xtrace-common" }
 
 # カーネルモードでは unwinding できないため abort にする（ユーザーモード側も合わせる）
 [profile.dev]

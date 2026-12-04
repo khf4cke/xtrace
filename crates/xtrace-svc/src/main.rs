@@ -1,5 +1,5 @@
-//! proclog ユーザーモード側: ドライバからイベントを受け取り SQLite に記録する。
-//! 使い方は `proclog-svc --help` を参照。
+//! xtrace ユーザーモード側: ドライバからイベントを受け取り SQLite に記録する。
+//! 使い方は `xtrace-svc --help` を参照。
 
 mod chain;
 mod db;
@@ -21,13 +21,13 @@ use std::{
 
 use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
 
-const DATA_DIR: &str = r"C:\ProgramData\proclog";
-const DEFAULT_DB: &str = r"C:\ProgramData\proclog\proclog.db";
-const DEFAULT_FILE_DB: &str = r"C:\ProgramData\proclog\fileops.db";
+const DATA_DIR: &str = r"C:\ProgramData\xtrace";
+const DEFAULT_DB: &str = r"C:\ProgramData\xtrace\proclog.db";
+const DEFAULT_FILE_DB: &str = r"C:\ProgramData\xtrace\fileops.db";
 const DEFAULT_FILE_RETENTION_DAYS: u32 = 7;
-const DEFAULT_REG_DB: &str = r"C:\ProgramData\proclog\registry.db";
+const DEFAULT_REG_DB: &str = r"C:\ProgramData\xtrace\registry.db";
 const DEFAULT_REG_RETENTION_DAYS: u32 = 7;
-const SERVICE_LOG: &str = r"C:\ProgramData\proclog\proclog-svc.log";
+const SERVICE_LOG: &str = r"C:\ProgramData\xtrace\xtrace-svc.log";
 
 /// コンソール実行時の停止フラグ (Ctrl+C で立つ)
 static CONSOLE_STOP: AtomicBool = AtomicBool::new(false);
@@ -401,21 +401,21 @@ fn usage(msg: &str) -> ! {
     if !msg.is_empty() {
         eprintln!("{msg}");
     }
-    eprintln!("usage: proclog-svc [OPTIONS] [--duration SECONDS] [--quiet]  record in console");
-    eprintln!("       proclog-svc --show N [--db PATH]                     show recent processes");
+    eprintln!("usage: xtrace-svc [OPTIONS] [--duration SECONDS] [--quiet]  record in console");
+    eprintln!("       xtrace-svc --show N [--db PATH]                     show recent processes");
     eprintln!(
-        "       proclog-svc --show-files N [--file-db PATH]          show recent file operations"
+        "       xtrace-svc --show-files N [--file-db PATH]          show recent file operations"
     );
     eprintln!(
-        "       proclog-svc --show-reg N [--reg-db PATH]             show recent registry operations"
+        "       xtrace-svc --show-reg N [--reg-db PATH]             show recent registry operations"
     );
     eprintln!(
-        "       proclog-svc --verify [--db P] [--file-db P] [--reg-db P] check hash chains of all DBs"
+        "       xtrace-svc --verify [--db P] [--file-db P] [--reg-db P] check hash chains of all DBs"
     );
     eprintln!(
-        "       proclog-svc install [OPTIONS]                        register Windows service"
+        "       xtrace-svc install [OPTIONS]                        register Windows service"
     );
-    eprintln!("       proclog-svc uninstall                                remove Windows service");
+    eprintln!("       xtrace-svc uninstall                                remove Windows service");
     eprintln!("options: --db PATH                 process DB");
     eprintln!("         --file-db PATH            file operation DB");
     eprintln!("         --no-file-db              do not record file operations");
@@ -433,6 +433,6 @@ fn usage(msg: &str) -> ! {
     eprintln!(
         "         --reg-events [FILTER]     also print registry operations whose key/value name contains FILTER"
     );
-    eprintln!("data dir: {DATA_DIR} (proclog.db, fileops.db, registry.db, proclog-svc.log)");
+    eprintln!("data dir: {DATA_DIR} (proclog.db, fileops.db, registry.db, xtrace-svc.log)");
     std::process::exit(2);
 }

@@ -4,11 +4,11 @@
 #![no_std]
 
 /// デバイス名 (カーネル側)
-pub const DEVICE_NAME: &str = r"\Device\ProcLog";
+pub const DEVICE_NAME: &str = r"\Device\XTrace";
 /// シンボリックリンク (カーネル側)
-pub const SYMLINK_NAME: &str = r"\DosDevices\ProcLog";
+pub const SYMLINK_NAME: &str = r"\DosDevices\XTrace";
 /// ユーザーモードから CreateFile で開くパス
-pub const USER_DEVICE_PATH: &str = r"\\.\ProcLog";
+pub const USER_DEVICE_PATH: &str = r"\\.\XTrace";
 
 /// プロトコルのバージョン。構造体レイアウトを変えたら上げる。
 pub const PROTOCOL_VERSION: u32 = 5;
@@ -37,7 +37,7 @@ pub const fn ctl_code(device_type: u32, function: u32, method: u32, access: u32)
 }
 
 /// 入力: `u64` (ユーザーモードの Event HANDLE)。新着イベントがあるとドライバがシグナルする。
-pub const IOCTL_PROCLOG_REGISTER_EVENT: u32 = ctl_code(
+pub const IOCTL_XTRACE_REGISTER_EVENT: u32 = ctl_code(
     FILE_DEVICE_UNKNOWN,
     0x800,
     METHOD_BUFFERED,
@@ -45,7 +45,7 @@ pub const IOCTL_PROCLOG_REGISTER_EVENT: u32 = ctl_code(
 );
 
 /// 出力: `ReadEventsHeader` に続けて `ProcessEvent` が `count` 個。
-pub const IOCTL_PROCLOG_READ_EVENTS: u32 = ctl_code(
+pub const IOCTL_XTRACE_READ_EVENTS: u32 = ctl_code(
     FILE_DEVICE_UNKNOWN,
     0x801,
     METHOD_BUFFERED,
@@ -53,7 +53,7 @@ pub const IOCTL_PROCLOG_READ_EVENTS: u32 = ctl_code(
 );
 
 /// 出力: `ReadEventsHeader` に続けて `FileEvent` が `count` 個。通知は REGISTER_EVENT と同じ Event。
-pub const IOCTL_PROCLOG_READ_FILE_EVENTS: u32 = ctl_code(
+pub const IOCTL_XTRACE_READ_FILE_EVENTS: u32 = ctl_code(
     FILE_DEVICE_UNKNOWN,
     0x802,
     METHOD_BUFFERED,
@@ -62,7 +62,7 @@ pub const IOCTL_PROCLOG_READ_FILE_EVENTS: u32 = ctl_code(
 
 /// 出力: `ReadEventsHeader` に続けて可変長の `RegEventHeader` レコードが `count` 個。
 /// 出力バッファは `REG_MAX_RECORD` 以上にすること。大きいので METHOD_OUT_DIRECT (MDL) で受け渡す。
-pub const IOCTL_PROCLOG_READ_REG_EVENTS: u32 = ctl_code(
+pub const IOCTL_XTRACE_READ_REG_EVENTS: u32 = ctl_code(
     FILE_DEVICE_UNKNOWN,
     0x803,
     METHOD_OUT_DIRECT,
@@ -155,7 +155,7 @@ impl ProcessEvent {
     }
 }
 
-/// `IOCTL_PROCLOG_READ_EVENTS` の出力バッファ先頭
+/// `IOCTL_XTRACE_READ_EVENTS` の出力バッファ先頭
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
 pub struct ReadEventsHeader {

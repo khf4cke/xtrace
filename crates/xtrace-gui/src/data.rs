@@ -761,11 +761,11 @@ mod tests {
         assert_eq!((pr[2].subtree, pr[0].subtree), (3, 2));
     }
 
-    /// 実 DB で読み込みを試す: `PROCLOG_DB_DIR=<フォルダ> cargo test -p proclog-gui real_db -- --ignored --nocapture`
+    /// 実 DB で読み込みを試す: `XTRACE_DB_DIR=<フォルダ> cargo test -p xtrace-gui real_db -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn real_db() {
-        let dir = PathBuf::from(std::env::var("PROCLOG_DB_DIR").expect("PROCLOG_DB_DIR"));
+        let dir = PathBuf::from(std::env::var("XTRACE_DB_DIR").expect("XTRACE_DB_DIR"));
         for from in [None, Some(filetime_now() - 86_400 * FILETIME_SEC)] {
             let s = load(&dir, from);
             let linked = s.procs.iter().filter(|p| p.parent.is_some()).count();

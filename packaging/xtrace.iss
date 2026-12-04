@@ -1,14 +1,16 @@
-﻿; proclog インストーラー (Inno Setup 6)。scripts\package.ps1 から ISCC で呼ぶ。
+﻿; xtrace インストーラー (Inno Setup 6)。scripts\package.ps1 から ISCC で呼ぶ。
 ; /DAppVersion=... /DStageDir=... /DOutDir=... を渡す。
 
 [Setup]
 AppId={{D3B6F0A2-7C41-4E8B-9F25-61A0C4E7B913}
-AppName=proclog
+AppName=xtrace
 AppVersion={#AppVersion}
-AppVerName=proclog {#AppVersion}
-AppPublisher=proclog
-; スクリプトは C:\Program Files\proclog 固定を前提にしているので場所は選ばせない
-DefaultDirName={autopf}\proclog
+AppVerName=xtrace {#AppVersion}
+AppPublisher=xtrace
+; スクリプトは C:\Program Files\xtrace 固定を前提にしているので場所は選ばせない
+DefaultDirName={autopf}\xtrace
+; 旧名 proclog の版から上げるとき (AppId は同じ) も前のフォルダを使わない
+UsePreviousAppDir=no
 DisableDirPage=yes
 DisableProgramGroupPage=yes
 PrivilegesRequired=admin
@@ -17,29 +19,33 @@ ArchitecturesInstallIn64BitMode=x64compatible
 ; primitive driver は Windows 10 1903 以降
 MinVersion=10.0.18362
 OutputDir={#OutDir}
-OutputBaseFilename=proclog-setup-{#AppVersion}
+OutputBaseFilename=xtrace-setup-{#AppVersion}
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 SetupLogging=yes
-UninstallDisplayName=proclog {#AppVersion}
+UninstallDisplayName=xtrace {#AppVersion}
 
 [Languages]
 Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Files]
-Source: "{#StageDir}\proclog-svc.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#StageDir}\proclog-gui.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#StageDir}\ProcLogTestCert.cer"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\xtrace-svc.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\xtrace-gui.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\XTraceTestCert.cer"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\driver\*"; DestDir: "{app}\driver"; Flags: ignoreversion
 Source: "{#StageDir}\symbols\*"; DestDir: "{app}\symbols"; Flags: ignoreversion
 Source: "{#StageDir}\common.ps1"; DestDir: "{app}\setup"; Flags: ignoreversion
 Source: "{#StageDir}\setup-actions.ps1"; DestDir: "{app}\setup"; Flags: ignoreversion
 
+; 旧名 proclog のショートカット (フォルダとサービスは setup-actions.ps1 の Prepare で外す)
+[InstallDelete]
+Type: files; Name: "{autoprograms}\proclog ビューア.lnk"
+
 ; DB のビューア (DB は管理者だけが読めるので、管理者として実行する)
 [Icons]
-Name: "{autoprograms}\proclog ビューア"; Filename: "{app}\proclog-gui.exe"
+Name: "{autoprograms}\xtrace ビューア"; Filename: "{app}\xtrace-gui.exe"
 
 [CustomMessages]
 japanese.TestSigningOff=テスト署名モードが無効なため、ドライバを読み込めません。%n%nテスト署名モードを有効にしますか? (有効にした後、再起動してからもう一度セットアップを実行してください)
@@ -67,7 +73,7 @@ end;
 
 function SetupLogPath(): String;
 begin
-  Result := ExpandConstant('{%TEMP}\proclog-setup.log');
+  Result := ExpandConstant('{%TEMP}\xtrace-setup.log');
 end;
 
 // ファイルを置く前: テスト署名モードの確認と、動いているサービスの停止

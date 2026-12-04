@@ -11,7 +11,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use proclog_common::{EventKind, FILE_FLAG_HAS_FILE_ID, FileEvent, ProcessEvent};
 use rusqlite::{Connection, params, types::Value};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, FILETIME},
@@ -22,6 +21,7 @@ use windows_sys::Win32::{
         THREAD_PRIORITY_ABOVE_NORMAL,
     },
 };
+use xtrace_common::{EventKind, FILE_FLAG_HAS_FILE_ID, FileEvent, ProcessEvent};
 
 use crate::device::{filetime_now, format_filetime};
 
@@ -265,7 +265,7 @@ impl FileDbWriter {
                 format_filetime(now),
                 std::env::var("COMPUTERNAME").ok(),
                 env!("CARGO_PKG_VERSION"),
-                proclog_common::PROTOCOL_VERSION,
+                xtrace_common::PROTOCOL_VERSION,
             ],
         )?;
         let session_id = conn.last_insert_rowid();
@@ -1030,7 +1030,7 @@ mod tests {
     #[test]
     #[ignore]
     fn bench_flush() {
-        let dir = std::env::temp_dir().join(format!("proclog-filedb-bench-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("xtrace-filedb-bench-{}", std::process::id()));
         let path = dir.join("fileops.db");
         let _ = std::fs::remove_dir_all(&dir);
         let mut conn = open(&path).unwrap();
@@ -1088,7 +1088,7 @@ mod tests {
 
     #[test]
     fn writes_and_links_processes() {
-        let dir = std::env::temp_dir().join(format!("proclog-filedb-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("xtrace-filedb-test-{}", std::process::id()));
         let path = dir.join("fileops.db");
         let _ = std::fs::remove_dir_all(&dir);
         let mut conn = open(&path).unwrap();

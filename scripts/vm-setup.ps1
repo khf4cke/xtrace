@@ -1,7 +1,7 @@
 ﻿<#
 .SYNOPSIS
   [VM・管理者・初回のみ] テスト署名モード、DbgPrint 表示、ダンプ設定、証明書登録を行う。
-  例: .\vm-setup.ps1 -CertPath ..\package\ProcLogTestCert.cer (実行後に再起動)
+  例: .\vm-setup.ps1 -CertPath ..\package\XTraceTestCert.cer (実行後に再起動)
 #>
 [CmdletBinding()]
 param(

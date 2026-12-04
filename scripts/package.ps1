@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  リリースビルドして、INF/CAT 付きの配布パッケージ dist\proclog-<ver>.zip を作る。
+  リリースビルドして、INF/CAT 付きの配布パッケージ dist\xtrace-<ver>.zip を作る。
   中身の install.ps1 を対象マシン (テスト署名モード) で管理者として実行する。
 #>
 [CmdletBinding()]
@@ -8,10 +8,10 @@ param()
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$certSubject = 'CN=ProcLog Test Cert'
+$certSubject = 'CN=XTrace Test Cert'
 
 $version = (Select-String -Path (Join-Path $root 'Cargo.toml') -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
-$name = "proclog-$version"
+$name = "xtrace-$version"
 $distDir = Join-Path $root 'dist'
 $stage = Join-Path $distDir $name
 $zip = Join-Path $distDir "$name.zip"
@@ -19,8 +19,8 @@ $zip = Join-Path $distDir "$name.zip"
 # ---- ビルド (ドライバは build-driver.ps1 で .sys に署名済みになる) ----
 cmd /c "powershell -NoProfile -ExecutionPolicy Bypass -File `"$PSScriptRoot\build-driver.ps1`" -Release 2>&1" | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "build-driver.ps1 failed ($LASTEXITCODE)" }
-cmd /c "cargo build --release --manifest-path `"$root\Cargo.toml`" -p proclog-svc -p proclog-gui 2>&1" | Select-Object -Last 1
-if ($LASTEXITCODE -ne 0) { throw "cargo build proclog-svc/proclog-gui failed ($LASTEXITCODE)" }
+cmd /c "cargo build --release --manifest-path `"$root\Cargo.toml`" -p xtrace-svc -p xtrace-gui 2>&1" | Select-Object -Last 1
+if ($LASTEXITCODE -ne 0) { throw "cargo build xtrace-svc/xtrace-gui failed ($LASTEXITCODE)" }
 $rel = Join-Path $root 'target\release'
 
 # ---- WDK ツールと証明書 ----
@@ -44,21 +44,21 @@ if (-not $cert) { throw "certificate '$certSubject' not found (build-driver.ps1 
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 $drvDir = New-Item -ItemType Directory (Join-Path $stage 'driver')
 $symDir = New-Item -ItemType Directory (Join-Path $stage 'symbols')
-Copy-Item (Join-Path $rel 'package\proclog_driver.sys') $drvDir
-Copy-Item (Join-Path $rel 'package\proclog_driver.pdb') $symDir
-Copy-Item (Join-Path $rel 'package\ProcLogTestCert.cer') $stage
-Copy-Item (Join-Path $rel 'proclog-svc.exe') $stage
-Copy-Item (Join-Path $rel 'proclog-gui.exe') $stage
+Copy-Item (Join-Path $rel 'package\xtrace_driver.sys') $drvDir
+Copy-Item (Join-Path $rel 'package\xtrace_driver.pdb') $symDir
+Copy-Item (Join-Path $rel 'package\XTraceTestCert.cer') $stage
+Copy-Item (Join-Path $rel 'xtrace-svc.exe') $stage
+Copy-Item (Join-Path $rel 'xtrace-gui.exe') $stage
 Copy-Item (Join-Path $root 'packaging\*.ps1') $stage
 
 # ---- INF (DriverVer を埋める) → CAT → 署名 ----
-$inf = Join-Path $drvDir 'proclog_driver.inf'
-Copy-Item (Join-Path $root 'crates\proclog-driver\proclog_driver.inx') $inf
+$inf = Join-Path $drvDir 'xtrace_driver.inf'
+Copy-Item (Join-Path $root 'crates\xtrace-driver\xtrace_driver.inx') $inf
 & $stampinf -f $inf -d * -a amd64 -v "$version.0" | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "stampinf failed ($LASTEXITCODE)" }
 & $inf2cat "/driver:$drvDir" /os:10_X64 /uselocaltime | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "inf2cat failed ($LASTEXITCODE)" }
-& $signtool sign /q /fd SHA256 /s My /sha1 $cert.Thumbprint (Join-Path $drvDir 'proclog_driver.cat')
+& $signtool sign /q /fd SHA256 /s My /sha1 $cert.Thumbprint (Join-Path $drvDir 'xtrace_driver.cat')
 if ($LASTEXITCODE -ne 0) { throw "signtool failed ($LASTEXITCODE)" }
 
 if (Test-Path $zip) { Remove-Item $zip -Force }
@@ -73,9 +73,9 @@ if (-not $iscc) {
     Write-Warning 'Inno Setup 6 (ISCC.exe) が見つからないのでインストーラーは作りません (winget install JRSoftware.InnoSetup)'
     return
 }
-& $iscc /Q "/DAppVersion=$version" "/DStageDir=$stage" "/DOutDir=$distDir" (Join-Path $root 'packaging\proclog.iss')
+& $iscc /Q "/DAppVersion=$version" "/DStageDir=$stage" "/DOutDir=$distDir" (Join-Path $root 'packaging\xtrace.iss')
 if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
-$setup = Join-Path $distDir "proclog-setup-$version.exe"
+$setup = Join-Path $distDir "xtrace-setup-$version.exe"
 & $signtool sign /q /fd SHA256 /s My /sha1 $cert.Thumbprint $setup
 if ($LASTEXITCODE -ne 0) { throw "signtool (setup) failed ($LASTEXITCODE)" }
 Write-Host ("Installer: {0} ({1:N0} bytes)" -f $setup, (Get-Item $setup).Length)

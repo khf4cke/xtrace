@@ -10,13 +10,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use proclog_common::{
-    EventKind, ProcessEvent, REG_FLAG_DATA_TRUNCATED, REG_FLAG_HAS_OLD, REG_FLAG_OLD_TRUNCATED,
-    REG_FLAG_UNREADABLE, RegOp,
-};
 use rusqlite::{Connection, params, types::Value};
 use windows_sys::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+};
+use xtrace_common::{
+    EventKind, ProcessEvent, REG_FLAG_DATA_TRUNCATED, REG_FLAG_HAS_OLD, REG_FLAG_OLD_TRUNCATED,
+    REG_FLAG_UNREADABLE, RegOp,
 };
 
 use crate::{
@@ -270,7 +270,7 @@ impl RegDbWriter {
                 format_filetime(now),
                 std::env::var("COMPUTERNAME").ok(),
                 env!("CARGO_PKG_VERSION"),
-                proclog_common::PROTOCOL_VERSION,
+                xtrace_common::PROTOCOL_VERSION,
             ],
         )?;
         let session_id = conn.last_insert_rowid();
@@ -827,7 +827,7 @@ pub fn show_recent(path: &Path, n: u32) -> rusqlite::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proclog_common::RegEventHeader;
+    use xtrace_common::RegEventHeader;
 
     fn row(
         op: RegOp,
@@ -956,7 +956,7 @@ mod tests {
 
     #[test]
     fn writes_values_and_applies_retention() {
-        let dir = std::env::temp_dir().join(format!("proclog-regdb-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("xtrace-regdb-test-{}", std::process::id()));
         let path = dir.join("registry.db");
         let _ = std::fs::remove_dir_all(&dir);
         let mut conn = open(&path).unwrap();

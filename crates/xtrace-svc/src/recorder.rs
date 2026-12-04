@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use proclog_common::{
+use xtrace_common::{
     EventKind, FILE_FLAG_DELETE_CLEARED, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_DIRECTORY,
     FILE_FLAG_HAS_FILE_ID, FILE_FLAG_MAPPED_WRITE, FileEvent, FileOp, ProcessEvent,
     REG_FLAG_DATA_TRUNCATED, REG_FLAG_HAS_OLD, REG_FLAG_UNREADABLE, REG_FLAG_WITH_KEY, RegOp,
@@ -63,12 +63,12 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
     // 負荷が高い時もドライバのリングを先に空けられるよう、受信スレッドは優先度を上げる
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
     let (device, writer, mut file_db, mut reg_db) =
-        open(opts).inspect_err(|e| log!("proclog-svc: {e}"))?;
+        open(opts).inspect_err(|e| log!("xtrace-svc: {e}"))?;
     log!(
-        "proclog-svc {}: connected to {} (protocol v{}), db={}{}{}{}",
+        "xtrace-svc {}: connected to {} (protocol v{}), db={}{}{}{}",
         env!("CARGO_PKG_VERSION"),
-        proclog_common::USER_DEVICE_PATH,
-        proclog_common::PROTOCOL_VERSION,
+        xtrace_common::USER_DEVICE_PATH,
+        xtrace_common::PROTOCOL_VERSION,
         opts.db.display(),
         opts.file_db
             .as_ref()
@@ -260,7 +260,7 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
     }
     match writer.finish() {
         Ok(s) => log!(
-            "proclog-svc: stopped after {}s; received {total} events, inserted {} in {} batches \
+            "xtrace-svc: stopped after {}s; received {total} events, inserted {} in {} batches \
              (session {}), driver dropped_total={}, sha256 computed={} cached={} failed={}",
             start.elapsed().as_secs(),
             s.inserted,
@@ -271,10 +271,10 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
             s.hash_cache_hits,
             s.hash_failed
         ),
-        Err(e) => log!("proclog-svc: failed to close session: {e}"),
+        Err(e) => log!("xtrace-svc: failed to close session: {e}"),
     }
     if let Err(e) = &result {
-        log!("proclog-svc: {e}");
+        log!("xtrace-svc: {e}");
     }
     result
 }
@@ -285,7 +285,7 @@ fn open(
     let device = Device::open().map_err(|e| {
         format!(
             "failed to open {}: {e} (ドライバがロードされているか、管理者/SYSTEM で実行しているか確認)",
-            proclog_common::USER_DEVICE_PATH
+            xtrace_common::USER_DEVICE_PATH
         )
     })?;
     let writer = DbWriter::start(&opts.db)

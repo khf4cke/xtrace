@@ -1,7 +1,7 @@
-//! proclog-gui: 保存した DB を読んで、プロセスの親子ツリーと
+//! xtrace-gui: 保存した DB を読んで、プロセスの親子ツリーと
 //! 各プロセスが操作したファイル・レジストリを図と一覧で見る。
 //!
-//! 使い方: `proclog-gui.exe [DB のフォルダ]` (既定は C:\ProgramData\proclog)。
+//! 使い方: `xtrace-gui.exe [DB のフォルダ]` (既定は C:\ProgramData\xtrace)。
 //! DB は読み取り専用で開くので、サービスが動いたままでも使える (読むには管理者権限が要る)。
 
 #![windows_subsystem = "windows"]
@@ -22,7 +22,7 @@ use data::{Detail, Op, Snapshot, Target};
 use egui::{Color32, RichText, Ui};
 use egui_extras::{Column, TableBuilder};
 
-const DEFAULT_DIR: &str = r"C:\ProgramData\proclog";
+const DEFAULT_DIR: &str = r"C:\ProgramData\xtrace";
 
 fn main() -> eframe::Result {
     let dir = std::env::args()
@@ -31,11 +31,11 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1400.0, 900.0])
-            .with_title("proclog ビューア"),
+            .with_title("xtrace ビューア"),
         ..Default::default()
     };
     eframe::run_native(
-        "proclog-gui",
+        "xtrace-gui",
         options,
         Box::new(move |_cc| Ok(Box::new(App::new(dir)))),
     )

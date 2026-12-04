@@ -1,12 +1,7 @@
-//! `\\.\ProcLog` デバイスとの通信 (Win32 API の薄いラッパ)
+//! `\\.\XTrace` デバイスとの通信 (Win32 API の薄いラッパ)
 
 use std::{io, marker::PhantomData, mem::size_of, ptr, time::Duration};
 
-use proclog_common::{
-    FileEvent, IOCTL_PROCLOG_READ_EVENTS, IOCTL_PROCLOG_READ_FILE_EVENTS,
-    IOCTL_PROCLOG_READ_REG_EVENTS, IOCTL_PROCLOG_REGISTER_EVENT, PROTOCOL_VERSION, ProcessEvent,
-    REG_MAX_RECORD, ReadEventsHeader, RegEventHeader, USER_DEVICE_PATH,
-};
 use windows_sys::Win32::{
     Foundation::{
         CloseHandle, FILETIME, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
@@ -19,6 +14,11 @@ use windows_sys::Win32::{
         Threading::{CreateEventW, WaitForSingleObject},
         Time::FileTimeToSystemTime,
     },
+};
+use xtrace_common::{
+    FileEvent, IOCTL_XTRACE_READ_EVENTS, IOCTL_XTRACE_READ_FILE_EVENTS,
+    IOCTL_XTRACE_READ_REG_EVENTS, IOCTL_XTRACE_REGISTER_EVENT, PROTOCOL_VERSION, ProcessEvent,
+    REG_MAX_RECORD, ReadEventsHeader, RegEventHeader, USER_DEVICE_PATH,
 };
 
 /// 所有権付きの HANDLE
@@ -71,7 +71,7 @@ impl Device {
         let handle_value: u64 = event.0 as usize as u64;
         ioctl(
             file.0,
-            IOCTL_PROCLOG_REGISTER_EVENT,
+            IOCTL_XTRACE_REGISTER_EVENT,
             (&raw const handle_value).cast(),
             size_of::<u64>(),
             ptr::null_mut(),
@@ -97,7 +97,7 @@ impl Device {
         &self,
         buf: &'a mut EventBuffer<ProcessEvent>,
     ) -> io::Result<(ReadEventsHeader, &'a [ProcessEvent])> {
-        self.read(IOCTL_PROCLOG_READ_EVENTS, buf)
+        self.read(IOCTL_XTRACE_READ_EVENTS, buf)
     }
 
     /// 溜まっているファイル操作イベントを `buf` に入るだけ取り出す
@@ -105,7 +105,7 @@ impl Device {
         &self,
         buf: &'a mut EventBuffer<FileEvent>,
     ) -> io::Result<(ReadEventsHeader, &'a [FileEvent])> {
-        self.read(IOCTL_PROCLOG_READ_FILE_EVENTS, buf)
+        self.read(IOCTL_XTRACE_READ_FILE_EVENTS, buf)
     }
 
     /// 溜まっているレジストリ操作レコードを `buf` に入るだけ取り出す
@@ -115,7 +115,7 @@ impl Device {
     ) -> io::Result<(ReadEventsHeader, RegRecords<'a>)> {
         let returned = ioctl(
             self.file.0,
-            IOCTL_PROCLOG_READ_REG_EVENTS,
+            IOCTL_XTRACE_READ_REG_EVENTS,
             ptr::null(),
             0,
             buf.storage.as_mut_ptr().cast(),

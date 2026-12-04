@@ -9,8 +9,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use proclog_common::{EventKind, ProcessEvent, TOKEN_ELEVATED, TOKEN_INFO_VALID};
 use rusqlite::{Connection, OptionalExtension, params, types::Value};
+use xtrace_common::{EventKind, ProcessEvent, TOKEN_ELEVATED, TOKEN_INFO_VALID};
 
 use crate::{
     chain,
@@ -198,7 +198,7 @@ impl DbWriter {
                 format_filetime(now),
                 std::env::var("COMPUTERNAME").ok(),
                 env!("CARGO_PKG_VERSION"),
-                proclog_common::PROTOCOL_VERSION,
+                xtrace_common::PROTOCOL_VERSION,
             ],
         )?;
         let session_id = conn.last_insert_rowid();

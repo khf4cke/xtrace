@@ -7,12 +7,6 @@ use core::{
     sync::atomic::{AtomicU32, AtomicU64, Ordering},
 };
 
-use proclog_common::{
-    FILE_FLAG_DELETE_CLEARED, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_DIRECTORY,
-    FILE_FLAG_HAS_FILE_ID, FILE_FLAG_MAPPED_WRITE, FILE_FLAG_NEW_PATH_TRUNCATED,
-    FILE_FLAG_PATH_TRUNCATED, FILE_FLAG_RAW_NAME, FileEvent, FileOp, PROTOCOL_VERSION,
-    ReadEventsHeader,
-};
 use wdk_sys::{
     _FILE_INFORMATION_CLASS, _FS_FILTER_SECTION_SYNC_TYPE, _POOL_TYPE, BOOLEAN,
     FILE_BASIC_INFORMATION, FILE_DISPOSITION_INFORMATION, FILE_DISPOSITION_INFORMATION_EX,
@@ -24,6 +18,12 @@ use wdk_sys::{
         ExAllocatePool2, ExFreePoolWithTag, KeAcquireGuardedMutex, KeInitializeGuardedMutex,
         KeReleaseGuardedMutex,
     },
+};
+use xtrace_common::{
+    FILE_FLAG_DELETE_CLEARED, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_DIRECTORY,
+    FILE_FLAG_HAS_FILE_ID, FILE_FLAG_MAPPED_WRITE, FILE_FLAG_NEW_PATH_TRUNCATED,
+    FILE_FLAG_PATH_TRUNCATED, FILE_FLAG_RAW_NAME, FileEvent, FileOp, PROTOCOL_VERSION,
+    ReadEventsHeader,
 };
 
 use crate::{POOL_TAG, copy_unicode, flt, now_filetime};
@@ -56,7 +56,7 @@ const POST_FINISHED: PostStatus = flt::_FLT_POSTOP_CALLBACK_STATUS::FLT_POSTOP_F
 
 // ---- 除外 PID ----------------------------------------------------------------
 
-/// 通知 Event を登録したプロセス (= proclog-svc)。自分の DB 書き込みを記録しないため除外する。
+/// 通知 Event を登録したプロセス (= xtrace-svc)。自分の DB 書き込みを記録しないため除外する。
 static EXCLUDED_PID: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) fn set_excluded_pid(pid: u32) {
@@ -222,7 +222,7 @@ unsafe fn push(rec: &Record) {
     }
 }
 
-/// IOCTL_PROCLOG_READ_FILE_EVENTS: 出力バッファに入るだけ取り出す
+/// IOCTL_XTRACE_READ_FILE_EVENTS: 出力バッファに入るだけ取り出す
 pub(crate) unsafe fn ioctl_read(buf: PVOID, out_len: usize) -> (NTSTATUS, usize) {
     const HDR: usize = size_of::<ReadEventsHeader>();
     const EV: usize = size_of::<FileEvent>();
