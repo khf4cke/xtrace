@@ -5,11 +5,13 @@ mod chain;
 mod db;
 mod device;
 mod dns;
+mod dnsmsg;
 mod enrich;
 mod filedb;
 mod imagedb;
 mod log;
 mod netdb;
+mod peers;
 mod recorder;
 mod regdb;
 mod regval;
@@ -17,6 +19,7 @@ mod service;
 mod sign;
 mod slow;
 mod sniff;
+mod tlscert;
 
 use std::{
     ffi::OsString,
@@ -53,6 +56,8 @@ enum Command {
     ShowReg(u32),
     ShowImages(u32),
     ShowNet(u32),
+    /// 通信の相手 (IP アドレスか名前) の詳しい情報
+    ShowPeer(String),
     /// 出力先と flows.id (空なら直近の通信)
     ExportPcap(PathBuf, Vec<i64>),
     Verify,
@@ -84,6 +89,11 @@ struct Args {
     net_retention_days: Option<u32>,
     net_capture_bytes: Option<u32>,
     net_packet_bytes: Option<u32>,
+    /// 相手を自分から調べない
+    no_net_lookup: bool,
+    /// RDAP を使わない
+    no_rdap: bool,
+    rdap_url: Option<String>,
 }
 
 fn main() {
@@ -123,6 +133,14 @@ fn main() {
         .unwrap_or(DEFAULT_NET_RETENTION_DAYS);
     let net_capture_bytes = args.net_capture_bytes.unwrap_or(DEFAULT_NET_CAPTURE_BYTES);
     let net_packet_bytes = args.net_packet_bytes.unwrap_or(DEFAULT_NET_PACKET_BYTES);
+    let net_lookup = (!args.no_net_lookup).then(|| peers::LookupOptions {
+        dns: true,
+        rdap_url: (!args.no_rdap).then(|| {
+            args.rdap_url
+                .clone()
+                .unwrap_or_else(|| peers::DEFAULT_RDAP_URL.to_string())
+        }),
+    });
 
     let code = match args.command {
         Command::Show(n) => match db::show_recent(&db, n) {
@@ -171,6 +189,19 @@ fn main() {
                 }
             }
         }
+        Command::ShowPeer(ref target) => {
+            let path = args
+                .net_db
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB));
+            match netdb::show_peer(&path, target) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("failed to read {}: {e}", path.display());
+                    1
+                }
+            }
+        }
         Command::ShowNet(n) => {
             let path = args
                 .net_db
@@ -208,65 +239,77 @@ fn main() {
                 }
             }
         }
-        Command::Verify => verify_all(&[
-            (db.clone(), "process_events", db::VERIFY_SELECT),
-            (
-                args.file_db
-                    .clone()
-                    .unwrap_or_else(|| PathBuf::from(DEFAULT_FILE_DB)),
-                "file_events",
-                filedb::VERIFY_SELECT,
-            ),
-            (
-                args.reg_db
-                    .clone()
-                    .unwrap_or_else(|| PathBuf::from(DEFAULT_REG_DB)),
-                "reg_events",
-                regdb::VERIFY_SELECT,
-            ),
-            (
-                args.image_db
-                    .clone()
-                    .unwrap_or_else(|| PathBuf::from(DEFAULT_IMAGE_DB)),
-                "image_loads",
-                imagedb::VERIFY_SELECT,
-            ),
-            (
-                args.net_db
-                    .clone()
-                    .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB)),
-                "flows",
-                netdb::VERIFY_SELECT,
-            ),
-            (
-                args.net_db
-                    .clone()
-                    .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB)),
-                "dns_queries",
-                netdb::DNS_VERIFY_SELECT,
-            ),
-            (
-                args.net_db
-                    .clone()
-                    .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB)),
-                "flow_data",
-                netdb::DATA_VERIFY_SELECT,
-            ),
-            (
-                args.net_db
-                    .clone()
-                    .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB)),
-                "flow_ends",
-                netdb::END_VERIFY_SELECT,
-            ),
-            (
-                args.net_db
-                    .clone()
-                    .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB)),
-                "packets",
-                netdb::PACKET_VERIFY_SELECT,
-            ),
-        ]),
+        Command::Verify => verify_all(&{
+            let net = args
+                .net_db
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB));
+            let mut v = vec![
+                (db.clone(), "process_events", db::VERIFY_SELECT),
+                (
+                    args.file_db
+                        .clone()
+                        .unwrap_or_else(|| PathBuf::from(DEFAULT_FILE_DB)),
+                    "file_events",
+                    filedb::VERIFY_SELECT,
+                ),
+                (
+                    args.reg_db
+                        .clone()
+                        .unwrap_or_else(|| PathBuf::from(DEFAULT_REG_DB)),
+                    "reg_events",
+                    regdb::VERIFY_SELECT,
+                ),
+                (
+                    args.image_db
+                        .clone()
+                        .unwrap_or_else(|| PathBuf::from(DEFAULT_IMAGE_DB)),
+                    "image_loads",
+                    imagedb::VERIFY_SELECT,
+                ),
+                (
+                    args.net_db
+                        .clone()
+                        .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB)),
+                    "flows",
+                    netdb::VERIFY_SELECT,
+                ),
+                (
+                    args.net_db
+                        .clone()
+                        .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB)),
+                    "dns_queries",
+                    netdb::DNS_VERIFY_SELECT,
+                ),
+                (
+                    args.net_db
+                        .clone()
+                        .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB)),
+                    "flow_data",
+                    netdb::DATA_VERIFY_SELECT,
+                ),
+                (
+                    args.net_db
+                        .clone()
+                        .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB)),
+                    "flow_ends",
+                    netdb::END_VERIFY_SELECT,
+                ),
+                (
+                    args.net_db
+                        .clone()
+                        .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB)),
+                    "packets",
+                    netdb::PACKET_VERIFY_SELECT,
+                ),
+            ];
+            v.extend(
+                netdb::PEER_VERIFY
+                    .iter()
+                    .map(|(t, s)| (net.clone(), *t, *s)),
+            );
+            v
+        }),
         Command::Install => {
             // DB とログの置き場所を先に作ってアクセス権を絞る
             let mut dirs = vec![PathBuf::from(DATA_DIR)];
@@ -356,6 +399,16 @@ fn main() {
                         OsString::from(d.to_string()),
                     ]
                 }))
+                .chain(
+                    args.no_net_lookup
+                        .then(|| OsString::from("--no-net-lookup")),
+                )
+                .chain(args.no_rdap.then(|| OsString::from("--no-rdap")))
+                .chain(
+                    args.rdap_url
+                        .iter()
+                        .flat_map(|u| [OsString::from("--rdap-url"), OsString::from(u)]),
+                )
                 .collect();
             report(service::install(launch))
         }
@@ -382,6 +435,7 @@ fn main() {
                 net_retention_days,
                 net_capture_bytes,
                 net_packet_bytes,
+                net_lookup: net_lookup.clone(),
             };
             match service::run_dispatcher(opts) {
                 Ok(()) => 0,
@@ -412,6 +466,7 @@ fn main() {
                 net_retention_days,
                 net_capture_bytes,
                 net_packet_bytes,
+                net_lookup: net_lookup.clone(),
             };
             match recorder::run(&opts, &CONSOLE_STOP) {
                 Ok(()) => 0,
@@ -503,6 +558,9 @@ fn parse_args() -> Args {
         net_retention_days: None,
         net_capture_bytes: None,
         net_packet_bytes: None,
+        no_net_lookup: false,
+        no_rdap: false,
+        rdap_url: None,
     };
     match it.peek().map(String::as_str) {
         Some("install") => {
@@ -629,6 +687,21 @@ fn parse_args() -> Args {
                         .unwrap_or_else(|| usage("--net-packet-bytes needs a number")),
                 )
             }
+            "--no-net-lookup" => args.no_net_lookup = true,
+            "--no-rdap" => args.no_rdap = true,
+            "--rdap-url" => {
+                args.rdap_url = Some(
+                    it.next()
+                        .filter(|u| u.starts_with("https://"))
+                        .unwrap_or_else(|| usage("--rdap-url needs an https:// URL")),
+                )
+            }
+            "--show-peer" => {
+                args.command = Command::ShowPeer(
+                    it.next()
+                        .unwrap_or_else(|| usage("--show-peer needs an IP address or a name")),
+                )
+            }
             "--show-net" => {
                 args.command = Command::ShowNet(
                     it.next()
@@ -718,6 +791,9 @@ fn usage(msg: &str) -> ! {
         "       xtrace-svc --show-net N [--net-db PATH]             show recent network flows"
     );
     eprintln!(
+        "       xtrace-svc --show-peer ADDR|NAME [--net-db PATH]   show what is known about a peer (DNS, owner, TLS)"
+    );
+    eprintln!(
         "       xtrace-svc --export-pcap OUT [ID,..] [--net-db P]  write flows (default: recent 200) as pcapng"
     );
     eprintln!(
@@ -753,6 +829,14 @@ fn usage(msg: &str) -> ! {
     );
     eprintln!(
         "         --net-packet-bytes N      save real IP packets, up to N bytes each (default {DEFAULT_NET_PACKET_BYTES}, 0 = off)"
+    );
+    eprintln!(
+        "         --no-net-lookup           do not look up peers (DNS: A/AAAA/MX/TXT/SOA/NS of names, PTR of addresses; RDAP)"
+    );
+    eprintln!("         --no-rdap                 do not ask RDAP who owns peer addresses");
+    eprintln!(
+        "         --rdap-url URL            RDAP entry point, the address is appended (default {})",
+        peers::DEFAULT_RDAP_URL
     );
     eprintln!(
         "         --file-events [FILTER]    also print file operations whose path contains FILTER"

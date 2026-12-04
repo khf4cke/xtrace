@@ -66,6 +66,8 @@ pub struct RunOptions {
     pub net_capture_bytes: u32,
     /// IP パケットを 1 つあたり何バイトまで取るか (0 = 取らない)
     pub net_packet_bytes: u32,
+    /// 通信の相手を自分から調べる (None なら調べない)
+    pub net_lookup: Option<crate::peers::LookupOptions>,
 }
 
 impl RunOptions {
@@ -416,13 +418,19 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
     if let Some(n) = net_db {
         match n.finish() {
             Ok(s) => log!(
-                "network: inserted {} flows ({} named) and {} dns queries, {} packets {} bytes ({} unmatched) in {} batches (session {}), app dropped={}, retention removed={}, flush total={}ms max={}ms, checkpoint total={}ms max={}ms",
+                "network: inserted {} flows ({} named) and {} dns queries, {} packets {} bytes ({} unmatched), dns answers {} captured / {} looked up ({} records), ip owners {}, tls {} handshakes / {} certs in {} batches (session {}), app dropped={}, retention removed={}, flush total={}ms max={}ms, checkpoint total={}ms max={}ms",
                 s.inserted,
                 s.named,
                 s.dns_inserted,
                 s.packet_rows,
                 s.packet_bytes,
                 s.packets_unmatched,
+                s.dns_captured,
+                s.dns_looked_up,
+                s.dns_records,
+                s.ip_owners,
+                s.tls_handshakes,
+                s.tls_certs,
                 s.batches,
                 s.session_id,
                 s.app_dropped,
@@ -553,8 +561,13 @@ fn open(opts: &RunOptions) -> Result<Opened, String> {
     };
     let net_db = match &opts.net_db {
         Some(p) => Some(
-            NetDbWriter::start(p, opts.net_retention_days, opts.net_capture_bytes)
-                .map_err(|e| format!("failed to open database {}: {e}", p.display()))?,
+            NetDbWriter::start(
+                p,
+                opts.net_retention_days,
+                opts.net_capture_bytes,
+                opts.net_lookup.clone(),
+            )
+            .map_err(|e| format!("failed to open database {}: {e}", p.display()))?,
         ),
         None => None,
     };

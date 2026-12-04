@@ -65,6 +65,8 @@ Windows のプロセス起動/終了をカーネルドライバで捕捉し、SQ
 - [x] N5: ビューアの「通信」タブ (相手の名前・IP ごと / 時系列、Wireshark 用の書き出し)、横断検索に通信を追加
 - [x] N6: 本物の IP パケットを INBOUND/OUTBOUND_IPPACKET V4/V6 のコールアウトで捕捉 (プロトコル v9)、`packets` に保存して
   5 タプルで通信に紐付け。書き出しは本物のパケットがある通信はそれを、無い通信 (古い記録など) は記録から作ったものを書く
+- [x] N7: 通信の相手の詳しい情報 (dig のような)。取った DNS の応答をレコードごとに保存し、新しい相手は自分から
+  DNS (A / AAAA / MX / TXT / SOA と zone の NS、IP の逆引き) と RDAP (IP の持ち主) で調べる。TLS 1.2 のサーバー証明書も保存。`--show-peer`
 
 ## 配布パッケージを作る (ホスト)
 
@@ -134,6 +136,7 @@ $exe = 'C:\Program Files\xtrace\xtrace-svc.exe'
 & $exe --show-net 50              # network.db の直近 50 件の通信 (プロセス・相手の名前・IP・ポート) と DNS の問い合わせを表示
 & $exe --export-pcap C:\work\cap.pcapng         # 直近 200 件の通信を pcapng (Wireshark) に書き出す
 & $exe --export-pcap C:\work\cap.pcapng 12,15   # flows.id を指定して書き出す
+& $exe --show-peer example.com                  # 相手 (名前か IP) の DNS・持ち主・TLS 証明書・通信したプロセス
 & $exe --verify                   # 5 つの DB のハッシュチェーンを検証 (改ざんがあれば BROKEN と終了コード 1)
 & $exe --quiet --duration 10      # コンソールで 10 秒記録 (サービスを止めてから。Ctrl+C でも終了)
 & $exe --file-events work --duration 10   # パスに "work" を含むファイル操作も画面に出す
@@ -151,6 +154,7 @@ $exe = 'C:\Program Files\xtrace\xtrace-svc.exe'
 `--net-db PATH` / `--no-net-db` / `--net-retention-days N` (既定 7) /
 `--net-capture-bytes N` (1 通信・片方向あたり保存する中身のバイト数。既定 1048576、0 で中身を保存しない、`all` で上限なし)
 `--net-packet-bytes N` (本物の IP パケットを 1 つあたり何バイトまで取るか。既定 65575 = 全部、0 でパケットを取らない)
+`--no-net-lookup` (相手を自分から調べない) / `--no-rdap` (RDAP を使わない) / `--rdap-url URL` (RDAP の入口。既定 `https://rdap.org/ip/`)
 で変更できる。
 `install` に付けるとサービスの起動引数に入る。
 
@@ -341,7 +345,7 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 
 ### network.db スキーマ
 
-`C:\ProgramData\xtrace\network.db` (スキーマ v2。v1 からは `packets` を足しただけなので、そのまま開ける)。fileops.db と同じく別ファイル・別スレッドで書く。
+`C:\ProgramData\xtrace\network.db` (スキーマ v3。v1 から表を足しただけなので、古い DB もそのまま開ける)。fileops.db と同じく別ファイル・別スレッドで書く。
 
 | テーブル/ビュー | 内容 |
 |---|---|
@@ -349,6 +353,11 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 | `flow_data` | 通信の中身。`flow_ref` → `flows.id`、`direction` (0 送信 / 1 受信)、`offset` (その向きで何バイト目からか。TCP はストリーム上の位置)、`flags` (bit0 データグラム = 1 行 1 パケット / bit1 切り詰め)、`original_length`、`data` (BLOB)、`chain_hash` |
 | `flow_ends` | 通信の終わり (WFP がフローを消した時)。`flow_ref`、`bytes_out` / `bytes_in` (TCP はストリーム、UDP などはペイロードのバイト数。保存の上限と関係なく全体)、`chain_hash` |
 | `packets` | IP 層で取った本物のパケット 1 つ 1 行 (IP ヘッダから)。`flow_ref` (5 タプルで紐付けた `flows.id`。紐付かなければ NULL)、`direction` (0 送信 / 1 受信)、`ip_version`、`protocol`、`local_addr` / `local_port` / `remote_addr` / `remote_port` (パケットから読んだもの)、`flags` (bit1 切り詰め / bit3 IP ヘッダなし)、`original_length`、`data` (BLOB)、`chain_hash` |
+| `dns_messages` | DNS の応答 1 つ 1 行 (dig の 1 回分)。`source` (1 取った通信の中の応答、`flow_ref` はその通信 / 2 xtrace が自分で問い合わせた)、`server`、`qname`、`qtype`、`rcode` (0 NOERROR / 3 NXDOMAIN など)、`flags`、`raw` (応答そのまま)、`chain_hash` |
+| `dns_records` | 応答のレコード。`message_ref` → `dns_messages.id`、`section` (1 ANSWER / 2 AUTHORITY / 3 ADDITIONAL)、`name`、`type`、`ttl`、`data` (dig と同じような書き方)、`chain_hash` |
+| `ip_owners` | IP アドレスの持ち主 (RDAP)。`addr`、`url`、`status` (HTTP、0 は通信できなかった)、`handle`、`name`、`org`、`country`、`cidr`、`start_addr` / `end_addr`、`asn` (ARIN の拡張がある時だけ)、`raw` (JSON)、`chain_hash` |
+| `tls_handshakes` | サーバーの ServerHello。`flow_ref`、`version` (0x0303 TLS 1.2 / 0x0304 TLS 1.3)、`cipher`、`cert_count`、`chain_hash` |
+| `tls_certs` | サーバーの証明書 (TLS 1.2 以前)。`flow_ref`、`depth` (0 がサーバー)、`subject`、`issuer`、`serial`、`not_before` / `not_after`、`san`、`sha256`、`der`、`chain_hash` |
 | `dns_queries` | 名前解決 1 回 1 行。`process_id` (名前解決を呼んだアプリ)、`name`、`qtype` (1 A / 28 AAAA / 65 HTTPS など)、`status` (0 成功 / 9003 名前なし / 1460 タイムアウトなど)、`addresses` (応答の IP、カンマ区切り)、`results` (CNAME を含む OS の結果の文字列)、`chain_hash` |
 | `processes` / `sessions` / `drop_stats` | fileops.db と同じ |
 | `net_flows` (ビュー) | `time_utc`、`pid`、`process`、`protocol` 名、`direction` (out / in)、アドレス・ポート、`remote_name`、`server_name`、`loopback`、終わりの `ended_at` / `bytes_out` / `bytes_in` |
@@ -368,8 +377,17 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
   紐付いた通信は片方向のペイロードが `--net-capture-bytes` に達するまで全部、それ以降と紐付かないパケット
   (サービスの起動前からの接続、確立しなかった接続の SYN など) は IP・TCP/UDP のヘッダだけ保存する (bit1 切り詰め)
 - 例 (ある通信の TCP のフラグを順に): `SELECT direction, original_length, hex(substr(data, 34, 1)) FROM packets WHERE flow_ref = 12 ORDER BY id;` (IPv4)
+- 相手の詳しい情報: (1) UDP 53 番の通信の受信データを DNS の応答として読み、`dns_messages` / `dns_records` に入れる
+  (Dnscache などが実際に受け取った答え。xtrace 自身の問い合わせは除く)。(2) 名前・アドレスの付いた新しい通信の相手を
+  別スレッドで調べる: 名前は A / AAAA / MX / TXT / SOA (SOA の持ち主を zone として NS も)、アドレスは PTR を、
+  このマシンの DNS サーバー (GetAdaptersAddresses) に直接 UDP で問い合わせ (切り詰められたら TCP)、同じ相手は 24 時間調べ直さない。
+  グローバルなアドレスは RDAP (WinHTTP、既定 rdap.org が各 RIR へ転送) で持ち主を調べ、7 日・分かった範囲の中は調べ直さない。
+  RDAP は 2 秒に 1 回まで。(3) 外向きの TCP の受信の先頭からサーバーの TLS のハンドシェイクを読み、
+  バージョン・暗号スイートと、TLS 1.2 以前なら証明書のチェーン (subject / issuer / 期限 / SAN / SHA-256) を入れる
+  (TLS 1.3 は証明書が暗号化されているので読めない)
+- 例 (ある IP アドレスを答えに持つ名前): `SELECT DISTINCT m.qname FROM dns_records r JOIN dns_messages m ON m.id = r.message_ref WHERE r.data = '93.184.215.14';`
 - TLS (HTTPS など) の中身は暗号化されたまま保存する (復号しない)。SNI は暗号化前の ClientHello から取る
-- 保持期間 (既定 7 日) で `flows` / `flow_data` / `flow_ends` / `dns_queries` / `packets` を消す
+- 保持期間 (既定 7 日) で `flows` / `flow_data` / `flow_ends` / `dns_queries` / `packets` と相手の情報の表を消す
 - `--export-pcap` とビューアの書き出しは、`packets` に本物のパケットがある通信はそれをそのまま書く
   (本物のハンドシェイク・シーケンス番号・オプション・TTL など。送信の TCP / UDP のチェックサムは NIC のオフロードで未計算の
   ことがあり、Wireshark で誤りと出ることがある)。本物が無い通信は IP / TCP / UDP のヘッダを記録から作って pcapng (LINKTYPE_RAW、時刻は 100ns 単位) にする。
@@ -630,6 +648,19 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 - 直した版で再起動: 起動 25 秒後から記録され、起動後 950 パケット中 877 が通信に紐付き、IP ヘッダなしは 0 件。
   example.com の通信は SYN (02) → SYN-ACK (12) → ACK (10) → データ (18) の順で 15 パケット、`--verify` は全 DB で OK
 - 未確認: 大量の通信でのパケットのリングのあふれ、IPv6 の実通信、ループバック
+
+### テスト結果 (N7: 通信の相手の詳しい情報, Win10 22H2 VM)
+
+- example.com / www.wikipedia.org / github.com に PowerShell でつなぐと、それぞれ A / AAAA / MX / TXT / SOA / NS と逆引きを
+  10.10.10.1 に問い合わせて保存し、RDAP で Cloudflare, Inc. (172.64.0.0/13)・Wikimedia Foundation, Inc. (103.102.166.0/24、APNIC)・
+  Microsoft Corporation (20.0.0.0/11) が分かった
+- Win10 の PowerShell は TLS 1.2 なので証明書が読めた (example.com は CN=example.com ← Cloudflare TLS Issuing ECC CA 3 ← … の 4 枚、
+  SAN・期限・SHA-256)。xtrace 自身の RDAP の通信 (rdap.org → rdap.arin.net など) の証明書も入るが、その相手は調べない
+- `Resolve-DnsName` の応答 (Dnscache の UDP 53 番) が取ったもの (source 1) として入り、www.bing.com の CNAME の連なりが
+  dig と同じように出た。最初は 0 件だった: Dnscache は応答を受けてすぐソケットを閉じるので、通信の終わりが中身より先に届き、
+  同じバッチの中で DNS の通信として忘れていた。忘れるのをバッチの後にして直した
+- github.com の TXT は応答が切り詰められ (tc)、TCP での問い合わせも答えが無かった (ルーターが TCP の DNS に答えない) ので、レコード 0 件で残った
+- `--verify` は新しい 5 つの表も含めすべて OK
 
 ### トラブルシュート
 

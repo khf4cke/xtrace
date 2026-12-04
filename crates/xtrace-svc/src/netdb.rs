@@ -43,7 +43,8 @@ const UNPARSED_KEEP: usize = 64;
 
 /// 1: 初版
 /// 2: packets (IP 層で取った本物のパケット)
-pub const SCHEMA_VERSION: i64 = 2;
+/// 3: dns_messages / dns_records / ip_owners / tls_handshakes / tls_certs (通信の相手の詳しい情報)
+pub const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
@@ -165,6 +166,97 @@ CREATE TABLE IF NOT EXISTS packets (
 CREATE INDEX IF NOT EXISTS idx_pk_flow ON packets(flow_ref);
 CREATE INDEX IF NOT EXISTS idx_pk_time ON packets(timestamp);
 
+-- DNS の応答 1 つ 1 行 (dig の 1 回分)。source 1 = 取った通信の中の応答 (flow_ref はその通信)、2 = xtrace が自分で問い合わせた
+CREATE TABLE IF NOT EXISTS dns_messages (
+    id          INTEGER PRIMARY KEY,
+    session_id  INTEGER NOT NULL REFERENCES sessions(id),
+    timestamp   INTEGER NOT NULL,
+    source      INTEGER NOT NULL,
+    flow_ref    INTEGER,
+    server      TEXT    NOT NULL,   -- 応答した DNS サーバー
+    qname       TEXT    NOT NULL,
+    qtype       INTEGER NOT NULL,
+    rcode       INTEGER NOT NULL,   -- 0 NOERROR / 2 SERVFAIL / 3 NXDOMAIN など
+    flags       INTEGER NOT NULL,   -- ヘッダの 2 バイト目 (QR AA TC RD RA AD CD)
+    raw         BLOB    NOT NULL,   -- 応答のメッセージそのまま
+    chain_hash  BLOB
+);
+CREATE INDEX IF NOT EXISTS idx_dm_qname ON dns_messages(qname);
+CREATE INDEX IF NOT EXISTS idx_dm_time ON dns_messages(timestamp);
+
+-- 応答の各レコード (dig の ANSWER / AUTHORITY / ADDITIONAL)。message_ref は dns_messages.id
+CREATE TABLE IF NOT EXISTS dns_records (
+    id           INTEGER PRIMARY KEY,
+    message_ref  INTEGER NOT NULL,
+    timestamp    INTEGER NOT NULL,
+    section      INTEGER NOT NULL,   -- 1 ANSWER / 2 AUTHORITY / 3 ADDITIONAL
+    name         TEXT    NOT NULL,
+    type         INTEGER NOT NULL,
+    ttl          INTEGER NOT NULL,
+    data         TEXT    NOT NULL,   -- dig と同じような書き方
+    chain_hash   BLOB
+);
+CREATE INDEX IF NOT EXISTS idx_dr_msg ON dns_records(message_ref);
+CREATE INDEX IF NOT EXISTS idx_dr_name ON dns_records(name);
+CREATE INDEX IF NOT EXISTS idx_dr_data ON dns_records(data);
+CREATE INDEX IF NOT EXISTS idx_dr_time ON dns_records(timestamp);
+
+-- IP アドレスの持ち主 (RDAP)
+CREATE TABLE IF NOT EXISTS ip_owners (
+    id          INTEGER PRIMARY KEY,
+    session_id  INTEGER NOT NULL REFERENCES sessions(id),
+    timestamp   INTEGER NOT NULL,
+    addr        TEXT    NOT NULL,   -- 調べたアドレス
+    url         TEXT    NOT NULL,
+    status      INTEGER NOT NULL,   -- HTTP のステータス (0 は通信できなかった)
+    handle      TEXT,
+    name        TEXT,               -- ネットワークの名前
+    org         TEXT,               -- 登録者 (registrant) の名前
+    country     TEXT,
+    cidr        TEXT,
+    start_addr  TEXT,
+    end_addr    TEXT,
+    asn         TEXT,               -- ARIN の originas0 拡張がある時だけ
+    raw         TEXT    NOT NULL,   -- 応答の JSON (エラーならその内容)
+    chain_hash  BLOB
+);
+CREATE INDEX IF NOT EXISTS idx_io_addr ON ip_owners(addr);
+CREATE INDEX IF NOT EXISTS idx_io_time ON ip_owners(timestamp);
+
+-- サーバーの TLS のハンドシェイク (ServerHello)
+CREATE TABLE IF NOT EXISTS tls_handshakes (
+    id          INTEGER PRIMARY KEY,
+    session_id  INTEGER NOT NULL REFERENCES sessions(id),
+    timestamp   INTEGER NOT NULL,
+    flow_ref    INTEGER NOT NULL,
+    version     INTEGER NOT NULL,   -- 0x0303 TLS 1.2 / 0x0304 TLS 1.3
+    cipher      INTEGER NOT NULL,
+    cert_count  INTEGER NOT NULL,   -- TLS 1.3 は暗号化されているので 0
+    chain_hash  BLOB
+);
+CREATE INDEX IF NOT EXISTS idx_th_flow ON tls_handshakes(flow_ref);
+CREATE INDEX IF NOT EXISTS idx_th_time ON tls_handshakes(timestamp);
+
+-- サーバーの証明書 (TLS 1.2 以前)。depth 0 がサーバーの証明書
+CREATE TABLE IF NOT EXISTS tls_certs (
+    id          INTEGER PRIMARY KEY,
+    session_id  INTEGER NOT NULL REFERENCES sessions(id),
+    timestamp   INTEGER NOT NULL,
+    flow_ref    INTEGER NOT NULL,
+    depth       INTEGER NOT NULL,
+    subject     TEXT    NOT NULL,
+    issuer      TEXT    NOT NULL,
+    serial      TEXT    NOT NULL,
+    not_before  TEXT    NOT NULL,
+    not_after   TEXT    NOT NULL,
+    san         TEXT    NOT NULL,   -- subjectAltName (カンマ区切り)
+    sha256      TEXT    NOT NULL,   -- 証明書 (DER) の SHA-256
+    der         BLOB    NOT NULL,
+    chain_hash  BLOB
+);
+CREATE INDEX IF NOT EXISTS idx_tc_flow ON tls_certs(flow_ref);
+CREATE INDEX IF NOT EXISTS idx_tc_time ON tls_certs(timestamp);
+
 CREATE TABLE IF NOT EXISTS drop_stats (
     id             INTEGER PRIMARY KEY,
     session_id     INTEGER NOT NULL REFERENCES sessions(id),
@@ -273,6 +365,8 @@ enum Msg {
     Data(DataRecord),
     /// IP パケット
     Packet(PacketRecord),
+    /// 相手を自分から調べた結果
+    Found(crate::peers::Found),
     /// 通信の終わり (flow_id, 時刻, 送信バイト数, 受信バイト数)
     End {
         flow_id: u64,
@@ -313,6 +407,13 @@ pub struct NetDbStats {
     pub packet_rows: u64,
     pub packet_bytes: u64,
     pub packets_unmatched: u64,
+    /// 書いた DNS の応答 (取ったもの / 自分で問い合わせたもの) とそのレコード、RDAP、TLS
+    pub dns_captured: u64,
+    pub dns_looked_up: u64,
+    pub dns_records: u64,
+    pub ip_owners: u64,
+    pub tls_handshakes: u64,
+    pub tls_certs: u64,
     pub batches: u64,
     pub app_dropped: u64,
     pub retention_deleted: u64,
@@ -330,7 +431,12 @@ pub struct NetDbWriter {
 }
 
 impl NetDbWriter {
-    pub fn start(path: &Path, retention_days: u32, capture_bytes: u32) -> rusqlite::Result<Self> {
+    pub fn start(
+        path: &Path,
+        retention_days: u32,
+        capture_bytes: u32,
+        lookup: Option<crate::peers::LookupOptions>,
+    ) -> rusqlite::Result<Self> {
         let conn = open(path)?;
         let now = filetime_now();
         conn.execute(
@@ -348,7 +454,7 @@ impl NetDbWriter {
         let (tx, rx) = sync_channel(QUEUE_MAX);
         let thread = std::thread::Builder::new()
             .name("netdb-writer".into())
-            .spawn(move || writer_loop(conn, session_id, retention_days, capture_bytes, rx))
+            .spawn(move || writer_loop(conn, session_id, retention_days, capture_bytes, lookup, rx))
             .expect("spawn netdb-writer");
         let (stop_tx, stop_rx) = channel();
         let ckpt_conn = Connection::open(path)?;
@@ -472,6 +578,9 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     crate::chain::load(&conn, "flow_data")?;
     crate::chain::load(&conn, "flow_ends")?;
     crate::chain::load(&conn, "packets")?;
+    for t in PEER_TABLES {
+        crate::chain::load(&conn, t)?;
+    }
     Ok(conn)
 }
 
@@ -480,19 +589,16 @@ fn writer_loop(
     session_id: i64,
     retention_days: u32,
     capture_bytes: u32,
+    lookup: Option<crate::peers::LookupOptions>,
     rx: Receiver<Msg>,
 ) -> rusqlite::Result<NetDbStats> {
     let mut stats = NetDbStats {
         session_id,
         ..Default::default()
     };
-    let mut chains = Chains {
-        flows: crate::chain::load(&conn, "flows")?,
-        dns: crate::chain::load(&conn, "dns_queries")?,
-        data: crate::chain::load(&conn, "flow_data")?,
-        ends: crate::chain::load(&conn, "flow_ends")?,
-        packets: crate::chain::load(&conn, "packets")?,
-    };
+    let mut chains = Chains::load(&conn)?;
+    let mut lookup = lookup.map(crate::peers::PeerLookup::start);
+    let mut sniff = Sniffers::default();
     // 通信を待つパケット (時刻順)
     let mut packet_wait: VecDeque<PacketRecord> = VecDeque::new();
     let mut matcher = PacketMatcher {
@@ -536,7 +642,11 @@ fn writer_loop(
             let waited = filetime_now() - p.timestamp;
             Instant::now() + Duration::from_micros(((PACKET_WAIT - waited).max(0) / 10) as u64)
         });
-        let wake = [deadline, wait_pending, wait_packet]
+        // 調べた結果を拾うため 1 秒ごとに起きる
+        let wait_lookup = lookup
+            .as_ref()
+            .map(|_| Instant::now() + Duration::from_secs(1));
+        let wake = [deadline, wait_pending, wait_packet, wait_lookup]
             .into_iter()
             .flatten()
             .min();
@@ -597,9 +707,30 @@ fn writer_loop(
                 if r.remote_name.is_some() {
                     stats.named += 1;
                 }
+                // 相手を調べる (自分の問い合わせの通信とループバックは除く)
+                if let Some(l) = &lookup
+                    && r.pid != sniff.own_pid
+                    && r.flags & 1 == 0
+                {
+                    if let Ok(ip) = r.remote_addr.parse() {
+                        l.addr(ip);
+                    }
+                    for n in [&r.remote_name, &r.server_name].into_iter().flatten() {
+                        l.name(n);
+                    }
+                }
             }
             batch.push(m);
             deadline.get_or_insert_with(|| Instant::now() + BATCH_INTERVAL);
+        }
+        if let Some(l) = &mut lookup {
+            if closed {
+                l.stop();
+            }
+            while let Ok(f) = l.results.try_recv() {
+                batch.push(Msg::Found(f));
+                deadline.get_or_insert_with(|| Instant::now() + BATCH_INTERVAL);
+            }
         }
         while let Some(p) = packet_wait.front() {
             if !closed && now - p.timestamp < PACKET_WAIT {
@@ -619,6 +750,7 @@ fn writer_loop(
                 &mut procs,
                 &mut flow_rows,
                 &mut matcher,
+                &mut sniff,
                 &batch,
                 &mut chains,
             );
@@ -637,6 +769,12 @@ fn writer_loop(
                     stats.packet_rows += c.packet_rows;
                     stats.packet_bytes += c.packet_bytes;
                     stats.packets_unmatched += c.packets_unmatched;
+                    stats.dns_captured += c.dns_captured;
+                    stats.dns_looked_up += c.dns_looked_up;
+                    stats.dns_records += c.dns_records;
+                    stats.ip_owners += c.ip_owners;
+                    stats.tls_handshakes += c.tls_handshakes;
+                    stats.tls_certs += c.tls_certs;
                     stats.batches += 1;
                 }
                 Err(e) => {
@@ -688,7 +826,62 @@ struct Chains {
     data: crate::chain::Hash,
     ends: crate::chain::Hash,
     packets: crate::chain::Hash,
+    dns_msgs: crate::chain::Hash,
+    dns_recs: crate::chain::Hash,
+    owners: crate::chain::Hash,
+    tls_hs: crate::chain::Hash,
+    tls_certs: crate::chain::Hash,
 }
+
+impl Chains {
+    fn load(conn: &Connection) -> rusqlite::Result<Self> {
+        use crate::chain::load;
+        Ok(Self {
+            flows: load(conn, "flows")?,
+            dns: load(conn, "dns_queries")?,
+            data: load(conn, "flow_data")?,
+            ends: load(conn, "flow_ends")?,
+            packets: load(conn, "packets")?,
+            dns_msgs: load(conn, "dns_messages")?,
+            dns_recs: load(conn, "dns_records")?,
+            owners: load(conn, "ip_owners")?,
+            tls_hs: load(conn, "tls_handshakes")?,
+            tls_certs: load(conn, "tls_certs")?,
+        })
+    }
+}
+
+/// 相手の詳しい情報の表 (ハッシュチェーン・保持期間の対象)
+const PEER_TABLES: [&str; 5] = [
+    "dns_messages",
+    "dns_records",
+    "ip_owners",
+    "tls_handshakes",
+    "tls_certs",
+];
+
+/// 通信の中身から相手の情報を読むための状態
+struct Sniffers {
+    /// このサービスの PID (自分で問い合わせた DNS は取ったものとして二重に入れない)
+    own_pid: u32,
+    /// DNS (UDP 53 番) の通信: flow_id → サーバーのアドレス
+    dns_flows: HashMap<u64, String>,
+    /// 外向きの TCP の通信: flow_id → 受信ストリームの先頭 (サーバーの TLS ハンドシェイクを読み終えるまで)
+    tls: HashMap<u64, Vec<u8>>,
+}
+
+impl Default for Sniffers {
+    fn default() -> Self {
+        Self {
+            own_pid: std::process::id(),
+            dns_flows: HashMap::new(),
+            tls: HashMap::new(),
+        }
+    }
+}
+
+/// 証明書のチェーンを読むために溜める受信の上限
+const TLS_BUF_MAX: usize = 64 * 1024;
 
 /// パケットを通信に紐付ける 5 タプル (プロトコル, ローカル IP, ポート, 相手 IP, ポート)。ICMP はポート 0
 type TupleKey = (u8, IpAddr, u16, IpAddr, u16);
@@ -706,6 +899,253 @@ fn tuple_key(
         (protocol, local, 0, remote, 0)
     }
 }
+
+/// 外向きの通信の受信データから相手の情報を読む: DNS の応答、サーバーの TLS のハンドシェイク
+fn sniff_data(
+    tx: &rusqlite::Transaction<'_>,
+    c: &mut Chains,
+    w: &mut Written,
+    session_id: i64,
+    sniff: &mut Sniffers,
+    d: &DataRecord,
+    flow_ref: i64,
+) -> rusqlite::Result<()> {
+    if let Some(server) = sniff.dns_flows.get(&d.flow_id)
+        && let Some(n) = insert_dns_message(
+            tx,
+            c,
+            session_id,
+            d.timestamp,
+            1,
+            Some(flow_ref),
+            server,
+            &d.data,
+        )?
+    {
+        w.dns_captured += 1;
+        w.dns_records += n;
+    }
+    let Some(buf) = sniff.tls.get_mut(&d.flow_id) else {
+        return Ok(());
+    };
+    if d.offset != buf.len() as u64 {
+        // 途中が抜けた (保存の上限など)
+        sniff.tls.remove(&d.flow_id);
+        return Ok(());
+    }
+    buf.extend_from_slice(&d.data[..d.data.len().min(TLS_BUF_MAX.saturating_sub(buf.len()))]);
+    match crate::tlscert::read_server(buf) {
+        crate::tlscert::Progress::NeedMore if buf.len() < TLS_BUF_MAX => {}
+        crate::tlscert::Progress::Done(hs) => {
+            sniff.tls.remove(&d.flow_id);
+            w.tls_certs += insert_tls(tx, c, session_id, d.timestamp, flow_ref, &hs)?;
+            w.tls_handshakes += 1;
+        }
+        _ => {
+            sniff.tls.remove(&d.flow_id);
+        }
+    }
+    Ok(())
+}
+
+/// `own` の値でハッシュチェーンをつなぎ、`own` + `extra` + chain_hash の順で INSERT する
+fn insert_chained(
+    tx: &rusqlite::Transaction<'_>,
+    sql: &str,
+    chain: &mut crate::chain::Hash,
+    own: Vec<Value>,
+    extra: Vec<Value>,
+) -> rusqlite::Result<i64> {
+    let hash = crate::chain::link(chain, &own);
+    let mut values = own;
+    values.extend(extra);
+    values.push(Value::Blob(hash.to_vec()));
+    tx.prepare_cached(sql)?
+        .execute(rusqlite::params_from_iter(values))?;
+    *chain = hash;
+    Ok(tx.last_insert_rowid())
+}
+
+fn opt_text(s: &Option<String>) -> Value {
+    s.clone().map_or(Value::Null, Value::Text)
+}
+
+/// DNS の応答を dns_messages と dns_records に入れる。応答として読めなければ何もしない (None)。レコード数を返す
+#[allow(clippy::too_many_arguments)]
+fn insert_dns_message(
+    tx: &rusqlite::Transaction<'_>,
+    c: &mut Chains,
+    session_id: i64,
+    timestamp: i64,
+    source: u8,
+    flow_ref: Option<i64>,
+    server: &str,
+    raw: &[u8],
+) -> rusqlite::Result<Option<u64>> {
+    let Some(m) = crate::dnsmsg::parse(raw).filter(|m| m.is_response()) else {
+        return Ok(None);
+    };
+    let id = insert_chained(
+        tx,
+        "INSERT INTO dns_messages (timestamp, source, server, qname, qtype, rcode, flags, raw,
+                                   session_id, flow_ref, chain_hash)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        &mut c.dns_msgs,
+        vec![
+            Value::Integer(timestamp),
+            Value::Integer(source as i64),
+            Value::Text(server.to_string()),
+            Value::Text(m.qname.clone()),
+            Value::Integer(m.qtype as i64),
+            Value::Integer(m.rcode as i64),
+            Value::Integer(m.flags as i64),
+            Value::Blob(raw.to_vec()),
+        ],
+        vec![
+            Value::Integer(session_id),
+            flow_ref.map_or(Value::Null, Value::Integer),
+        ],
+    )?;
+    for r in &m.records {
+        insert_chained(
+            tx,
+            "INSERT INTO dns_records (timestamp, section, name, type, ttl, data, message_ref, chain_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            &mut c.dns_recs,
+            vec![
+                Value::Integer(timestamp),
+                Value::Integer(r.section as i64),
+                Value::Text(r.name.clone()),
+                Value::Integer(r.rtype as i64),
+                Value::Integer(r.ttl as i64),
+                Value::Text(r.data.clone()),
+            ],
+            vec![Value::Integer(id)],
+        )?;
+    }
+    Ok(Some(m.records.len() as u64))
+}
+
+/// TLS のハンドシェイクと証明書を入れる。入れた証明書の数を返す
+fn insert_tls(
+    tx: &rusqlite::Transaction<'_>,
+    c: &mut Chains,
+    session_id: i64,
+    timestamp: i64,
+    flow_ref: i64,
+    hs: &crate::tlscert::ServerHandshake,
+) -> rusqlite::Result<u64> {
+    use sha2::Digest;
+    insert_chained(
+        tx,
+        "INSERT INTO tls_handshakes (timestamp, version, cipher, cert_count, session_id, flow_ref, chain_hash)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        &mut c.tls_hs,
+        vec![
+            Value::Integer(timestamp),
+            Value::Integer(hs.version as i64),
+            Value::Integer(hs.cipher as i64),
+            Value::Integer(hs.certs.len() as i64),
+        ],
+        vec![Value::Integer(session_id), Value::Integer(flow_ref)],
+    )?;
+    let mut n = 0;
+    for (depth, der) in hs.certs.iter().enumerate() {
+        let info = crate::tlscert::parse_cert(der).unwrap_or_default();
+        let sha: String = sha2::Sha256::digest(der)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        insert_chained(
+            tx,
+            "INSERT INTO tls_certs (timestamp, depth, subject, issuer, serial, not_before, not_after, san, sha256, der,
+                                    session_id, flow_ref, chain_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            &mut c.tls_certs,
+            vec![
+                Value::Integer(timestamp),
+                Value::Integer(depth as i64),
+                Value::Text(info.subject),
+                Value::Text(info.issuer),
+                Value::Text(info.serial),
+                Value::Text(info.not_before),
+                Value::Text(info.not_after),
+                Value::Text(info.san),
+                Value::Text(sha),
+                Value::Blob(der.clone()),
+            ],
+            vec![Value::Integer(session_id), Value::Integer(flow_ref)],
+        )?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+/// RDAP の結果を入れる
+fn insert_owner(
+    tx: &rusqlite::Transaction<'_>,
+    c: &mut Chains,
+    session_id: i64,
+    r: &crate::peers::RdapResult,
+) -> rusqlite::Result<()> {
+    insert_chained(
+        tx,
+        "INSERT INTO ip_owners (timestamp, addr, url, status, handle, name, org, country, cidr,
+                                start_addr, end_addr, asn, raw, session_id, chain_hash)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+        &mut c.owners,
+        vec![
+            Value::Integer(r.timestamp),
+            Value::Text(r.addr.clone()),
+            Value::Text(r.url.clone()),
+            Value::Integer(r.status as i64),
+            opt_text(&r.handle),
+            opt_text(&r.name),
+            opt_text(&r.org),
+            opt_text(&r.country),
+            opt_text(&r.cidr),
+            opt_text(&r.start_addr),
+            opt_text(&r.end_addr),
+            opt_text(&r.asn),
+            Value::Text(r.raw.clone()),
+        ],
+        vec![Value::Integer(session_id)],
+    )?;
+    Ok(())
+}
+
+/// 検証用 (相手の情報の各表): (表, `SELECT id, chain_hash, <INSERT の own と同じ列>`)
+pub const PEER_VERIFY: [(&str, &str); 5] = [
+    (
+        "dns_messages",
+        "SELECT id, chain_hash, timestamp, source, server, qname, qtype, rcode, flags, raw
+         FROM dns_messages WHERE id > ?1 ORDER BY id",
+    ),
+    (
+        "dns_records",
+        "SELECT id, chain_hash, timestamp, section, name, type, ttl, data
+         FROM dns_records WHERE id > ?1 ORDER BY id",
+    ),
+    (
+        "ip_owners",
+        "SELECT id, chain_hash, timestamp, addr, url, status, handle, name, org, country, cidr,
+                start_addr, end_addr, asn, raw
+         FROM ip_owners WHERE id > ?1 ORDER BY id",
+    ),
+    (
+        "tls_handshakes",
+        "SELECT id, chain_hash, timestamp, version, cipher, cert_count
+         FROM tls_handshakes WHERE id > ?1 ORDER BY id",
+    ),
+    (
+        "tls_certs",
+        "SELECT id, chain_hash, timestamp, depth, subject, issuer, serial, not_before, not_after, san, sha256, der
+         FROM tls_certs WHERE id > ?1 ORDER BY id",
+    ),
+];
+
+/// 覚えておく DNS / TLS の通信の数の上限
+const SNIFF_MAX: usize = 50_000;
 
 /// パケットと通信の紐付け
 #[derive(Default)]
@@ -830,6 +1270,12 @@ struct Written {
     packet_rows: u64,
     packet_bytes: u64,
     packets_unmatched: u64,
+    dns_captured: u64,
+    dns_looked_up: u64,
+    dns_records: u64,
+    ip_owners: u64,
+    tls_handshakes: u64,
+    tls_certs: u64,
 }
 
 /// 待ち行列 (名前を待つ通信・中身・終わり) の要素の時刻
@@ -844,12 +1290,14 @@ fn pending_time(m: &Msg) -> i64 {
 }
 
 /// 1 バッチを書く
+#[allow(clippy::too_many_arguments)]
 fn flush(
     conn: &mut Connection,
     session_id: i64,
     procs: &mut ProcTable,
     flow_rows: &mut HashMap<u64, i64>,
     matcher: &mut PacketMatcher,
+    sniff: &mut Sniffers,
     batch: &[Msg],
     chains: &mut Chains,
 ) -> rusqlite::Result<Written> {
@@ -933,6 +1381,18 @@ fn flush(
                     insert.execute(rusqlite::params_from_iter(values))?;
                     let row_id = tx.last_insert_rowid();
                     new_rows.push((r.flow_id, row_id));
+                    if r.protocol == 17 && r.remote_port == 53 && r.pid != sniff.own_pid {
+                        if sniff.dns_flows.len() > SNIFF_MAX {
+                            sniff.dns_flows.clear();
+                        }
+                        sniff.dns_flows.insert(r.flow_id, r.remote_addr.clone());
+                    }
+                    if r.protocol == 6 && r.direction == 0 {
+                        if sniff.tls.len() > SNIFF_MAX {
+                            sniff.tls.clear();
+                        }
+                        sniff.tls.insert(r.flow_id, Vec::new());
+                    }
                     if let (Ok(l), Ok(rem)) = (r.local_addr.parse(), r.remote_addr.parse()) {
                         new_tuples.push((
                             tuple_key(r.protocol, l, r.local_port, rem, r.remote_port),
@@ -958,6 +1418,9 @@ fn flush(
                     c.data = hash;
                     w.data_rows += 1;
                     w.data_bytes += d.data.len() as u64;
+                    if d.direction == xtrace_common::NET_DIR_INBOUND {
+                        sniff_data(&tx, &mut c, &mut w, session_id, sniff, d, flow_ref)?;
+                    }
                 }
                 Msg::End {
                     flow_id,
@@ -985,6 +1448,22 @@ fn flush(
                     c.ends = hash;
                     ended.push(*flow_id);
                     w.ends += 1;
+                }
+                Msg::Found(crate::peers::Found::Dns {
+                    timestamp,
+                    server,
+                    raw,
+                }) => {
+                    if let Some(n) = insert_dns_message(
+                        &tx, &mut c, session_id, *timestamp, 2, None, server, raw,
+                    )? {
+                        w.dns_looked_up += 1;
+                        w.dns_records += n;
+                    }
+                }
+                Msg::Found(crate::peers::Found::Rdap(r)) => {
+                    insert_owner(&tx, &mut c, session_id, r)?;
+                    w.ip_owners += 1;
                 }
                 Msg::Packet(p) => {
                     let row = packet_row(p, matcher, &new_tuples);
@@ -1032,6 +1511,9 @@ fn flush(
     matcher.rows.extend(new_tuples);
     for id in ended {
         flow_rows.remove(&id);
+        // 終わりは同じバッチの中身より先に来ることがある (DNS はすぐソケットを閉じる) ので、バッチの後で忘れる
+        sniff.dns_flows.remove(&id);
+        sniff.tls.remove(&id);
     }
     Ok(w)
 }
@@ -1253,6 +1735,10 @@ fn apply_retention(conn: &Connection, days: u32) -> rusqlite::Result<u64> {
         + crate::chain::delete_expired_prefix(conn, "flow_data", cutoff, DELETE_CHUNK)?
         + crate::chain::delete_expired_prefix(conn, "flow_ends", cutoff, DELETE_CHUNK)?
         + crate::chain::delete_expired_prefix(conn, "packets", cutoff, DELETE_CHUNK)?;
+    let mut total = total;
+    for t in PEER_TABLES {
+        total += crate::chain::delete_expired_prefix(conn, t, cutoff, DELETE_CHUNK)?;
+    }
     conn.execute(
         "DELETE FROM processes WHERE last_seen < ?1
            AND NOT EXISTS (SELECT 1 FROM flows f WHERE f.process_id = processes.id)
@@ -1267,6 +1753,10 @@ fn apply_retention(conn: &Connection, days: u32) -> rusqlite::Result<u64> {
            AND NOT EXISTS (SELECT 1 FROM flow_data x WHERE x.session_id = sessions.id)
            AND NOT EXISTS (SELECT 1 FROM flow_ends y WHERE y.session_id = sessions.id)
            AND NOT EXISTS (SELECT 1 FROM packets k WHERE k.session_id = sessions.id)
+           AND NOT EXISTS (SELECT 1 FROM dns_messages m WHERE m.session_id = sessions.id)
+           AND NOT EXISTS (SELECT 1 FROM ip_owners o WHERE o.session_id = sessions.id)
+           AND NOT EXISTS (SELECT 1 FROM tls_handshakes h WHERE h.session_id = sessions.id)
+           AND NOT EXISTS (SELECT 1 FROM tls_certs t WHERE t.session_id = sessions.id)
            AND NOT EXISTS (SELECT 1 FROM drop_stats d WHERE d.session_id = sessions.id)",
         [cutoff],
     )?;
@@ -1277,6 +1767,284 @@ fn apply_retention(conn: &Connection, days: u32) -> rusqlite::Result<u64> {
         crate::log!("network: retention removed {total} rows older than {days} days");
     }
     Ok(total)
+}
+
+/// `--show-peer`: 通信の相手 (IP アドレスか名前) について分かっていることを dig のように表示する
+pub fn show_peer(path: &Path, target: &str) -> rusqlite::Result<()> {
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let target = target.trim_end_matches('.').to_ascii_lowercase();
+    let ip: Option<IpAddr> = target.parse().ok();
+    let strings = |sql: &str, p: &str| -> rusqlite::Result<Vec<String>> {
+        conn.prepare(sql)?.query_map([p], |r| r.get(0))?.collect()
+    };
+    // 名前: 指定された名前、または IP アドレスを答えに持つ問い合わせと、そのアドレスとの通信に付いた名前
+    let mut names: Vec<String> = Vec::new();
+    let mut addrs: Vec<String> = Vec::new();
+    if let Some(ip) = ip {
+        let a = ip.to_string();
+        addrs.push(a.clone());
+        for n in strings(
+            "SELECT DISTINCT m.qname FROM dns_records r JOIN dns_messages m ON m.id = r.message_ref
+             WHERE r.data = ?1 AND r.type IN (1, 28) LIMIT 20",
+            &a,
+        )?
+        .into_iter()
+        .chain(strings(
+            "SELECT DISTINCT coalesce(server_name, remote_name) FROM flows
+             WHERE remote_addr = ?1 AND coalesce(server_name, remote_name) IS NOT NULL LIMIT 20",
+            &a,
+        )?) {
+            let n = n.to_ascii_lowercase();
+            if !names.contains(&n) {
+                names.push(n);
+            }
+        }
+    } else {
+        names.push(target.clone());
+        addrs = strings(
+            "SELECT DISTINCT r.data FROM dns_records r JOIN dns_messages m ON m.id = r.message_ref
+             WHERE m.qname = ?1 AND r.type IN (1, 28) AND r.section = 1 LIMIT 20",
+            &target,
+        )?;
+    }
+    println!(";; peer {target}");
+    println!(
+        ";; names: {}",
+        if names.is_empty() {
+            "-".into()
+        } else {
+            names.join(", ")
+        }
+    );
+    println!(
+        ";; addresses: {}",
+        if addrs.is_empty() {
+            "-".into()
+        } else {
+            addrs.join(", ")
+        }
+    );
+
+    // DNS: 名前ごと・型ごとに一番新しい応答
+    let mut dig_names: Vec<String> = names.iter().take(5).cloned().collect();
+    if let Some(ip) = ip {
+        dig_names.push(crate::dnsmsg::ptr_name(ip));
+    }
+    // 名前の zone (SOA の持ち主) の NS も見る
+    for n in names.iter().take(5) {
+        for z in strings(
+            "SELECT DISTINCT r.name FROM dns_records r JOIN dns_messages m ON m.id = r.message_ref
+             WHERE m.qname = ?1 AND r.type = 6",
+            n,
+        )? {
+            if !dig_names.contains(&z) {
+                dig_names.push(z);
+            }
+        }
+    }
+    let mut latest = conn.prepare(
+        "SELECT id, timestamp, source, server, qtype, rcode, flags FROM dns_messages
+         WHERE id IN (SELECT max(id) FROM dns_messages WHERE qname = ?1 COLLATE NOCASE GROUP BY qtype)
+         ORDER BY qtype",
+    )?;
+    let mut recs = conn.prepare(
+        "SELECT section, name, ttl, type, data FROM dns_records WHERE message_ref = ?1 AND type != 41 ORDER BY id",
+    )?;
+    for n in &dig_names {
+        let msgs: Vec<(i64, i64, i64, String, i64, i64, i64)> = latest
+            .query_map([n], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })?
+            .collect::<Result<_, _>>()?;
+        for (id, ts, source, server, qtype, rcode, flags) in msgs {
+            println!();
+            println!(
+                ";; {n} {} @{server} {} ({}) status: {} flags:{}",
+                crate::dnsmsg::type_name(qtype as u16),
+                format_filetime(ts),
+                if source == 1 {
+                    "captured"
+                } else {
+                    "xtrace lookup"
+                },
+                crate::dnsmsg::rcode_name(rcode as u8),
+                [
+                    (0x0400, " aa"),
+                    (0x0200, " tc"),
+                    (0x0100, " rd"),
+                    (0x0080, " ra"),
+                    (0x0020, " ad")
+                ]
+                .iter()
+                .filter(|(b, _)| flags & b != 0)
+                .map(|(_, s)| *s)
+                .collect::<String>()
+            );
+            let rows: Vec<(i64, String, i64, i64, String)> = recs
+                .query_map([id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })?
+                .collect::<Result<_, _>>()?;
+            let mut section = 0;
+            for (s, name, ttl, t, data) in rows {
+                if s != section {
+                    section = s;
+                    println!(
+                        ";; {} SECTION:",
+                        ["", "ANSWER", "AUTHORITY", "ADDITIONAL"][s.clamp(0, 3) as usize]
+                    );
+                }
+                println!(
+                    "{name}.\t{ttl}\tIN\t{}\t{data}",
+                    crate::dnsmsg::type_name(t as u16)
+                );
+            }
+        }
+    }
+
+    // RDAP
+    for a in addrs.iter().take(10) {
+        let row = conn
+            .query_row(
+                "SELECT timestamp, status, handle, name, org, country, cidr, asn, url, substr(raw, 1, 200)
+                 FROM ip_owners WHERE addr = ?1 ORDER BY id DESC LIMIT 1",
+                [a],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, Option<String>>(7)?,
+                        r.get::<_, String>(8)?,
+                        r.get::<_, String>(9)?,
+                    ))
+                },
+            )
+            .ok();
+        println!();
+        match row {
+            Some((ts, status, handle, name, org, country, cidr, asn, url, raw)) => {
+                let d = |v: &Option<String>| v.clone().unwrap_or_else(|| "-".into());
+                println!(
+                    ";; owner of {a} (RDAP {}, HTTP {status}, {url})",
+                    format_filetime(ts)
+                );
+                if status == 200 {
+                    println!("org:      {}", d(&org));
+                    println!("network:  {} ({})", d(&name), d(&handle));
+                    println!("range:    {}", d(&cidr));
+                    println!("country:  {}", d(&country));
+                    println!("asn:      {}", d(&asn));
+                } else {
+                    println!("error:    {raw}");
+                }
+            }
+            None => {
+                println!(
+                    ";; owner of {a}: not looked up (looked up only for addresses this machine talked to; not for private addresses or with --no-rdap)"
+                )
+            }
+        }
+    }
+
+    // TLS: この相手との通信のハンドシェイクと証明書 (一番新しいもの)
+    let mut flow_sql = String::from(
+        "SELECT h.flow_ref, h.timestamp, h.version, h.cipher, h.cert_count, f.remote_addr, f.remote_port
+         FROM tls_handshakes h JOIN flows f ON f.id = h.flow_ref WHERE ",
+    );
+    flow_sql += if ip.is_some() {
+        "f.remote_addr = ?1"
+    } else {
+        "lower(coalesce(f.server_name, f.remote_name, '')) = ?1"
+    };
+    flow_sql += " ORDER BY h.id DESC LIMIT 1";
+    let key = ip.map_or(target.clone(), |i| i.to_string());
+    if let Ok((flow, ts, version, cipher, count, ra, rp)) = conn.query_row(&flow_sql, [&key], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, i64>(3)?,
+            r.get::<_, i64>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, i64>(6)?,
+        ))
+    }) {
+        println!();
+        println!(
+            ";; TLS with {ra}:{rp} (flow #{flow}, {}): {} {} certificates={count}",
+            format_filetime(ts),
+            crate::tlscert::version_name(version as u16),
+            crate::tlscert::cipher_name(cipher as u16)
+        );
+        let mut certs = conn.prepare(
+            "SELECT depth, subject, issuer, not_before, not_after, san, sha256 FROM tls_certs
+             WHERE flow_ref = ?1 ORDER BY depth",
+        )?;
+        let rows = certs.query_map([flow], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+            ))
+        })?;
+        for c in rows {
+            let (depth, subject, issuer, nb, na, san, sha) = c?;
+            println!(" {depth} subject: {subject}");
+            println!("   issuer:  {issuer}");
+            println!("   valid:   {nb} - {na}");
+            if !san.is_empty() {
+                println!("   san:     {san}");
+            }
+            println!("   sha256:  {sha}");
+        }
+        if count == 0 {
+            println!("   (TLS 1.3: the certificate is encrypted and cannot be read)");
+        }
+    }
+
+    // 通信したプロセス
+    let mut sql = String::from(
+        "SELECT p.image_path, count(*), max(f.timestamp) FROM flows f JOIN processes p ON p.id = f.process_id WHERE ",
+    );
+    sql += if ip.is_some() {
+        "f.remote_addr = ?1"
+    } else {
+        "lower(coalesce(f.server_name, f.remote_name, '')) = ?1"
+    };
+    sql += " GROUP BY p.image_path ORDER BY 2 DESC LIMIT 10";
+    let mut stmt = conn.prepare(&sql)?;
+    let rows: Vec<(Option<String>, i64, i64)> = stmt
+        .query_map([&key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<_, _>>()?;
+    if !rows.is_empty() {
+        println!();
+        println!(";; processes that talked to {target}");
+        for (image, n, last) in rows {
+            println!(
+                "{n:>6}  {}  {}",
+                format_filetime(last),
+                image.as_deref().unwrap_or("?")
+            );
+        }
+    }
+    Ok(())
 }
 
 /// `--show-net N`: 直近 N 件を表示する
@@ -1547,13 +2315,7 @@ Host: example.com
             bytes_out: 37,
             bytes_in: 19,
         });
-        let mut chains = Chains {
-            flows: crate::chain::load(&conn, "flows").unwrap(),
-            dns: crate::chain::load(&conn, "dns_queries").unwrap(),
-            data: crate::chain::load(&conn, "flow_data").unwrap(),
-            ends: crate::chain::load(&conn, "flow_ends").unwrap(),
-            packets: crate::chain::load(&conn, "packets").unwrap(),
-        };
+        let mut chains = Chains::load(&conn).unwrap();
         let mut rows = HashMap::new();
         // 上限 3 バイト: SYN-ACK の 5 バイトは最初なので全部、それ以降はヘッダだけ
         let mut matcher = PacketMatcher {
@@ -1567,6 +2329,7 @@ Host: example.com
                 &mut procs,
                 &mut rows,
                 &mut matcher,
+                &mut Sniffers::default(),
                 &batch,
                 &mut chains
             )
@@ -1580,7 +2343,8 @@ Host: example.com
                 orphans: 1,
                 packet_rows: 4,
                 packet_bytes: (40 + 45 + 40 + 64) as u64,
-                packets_unmatched: 2
+                packets_unmatched: 2,
+                ..Default::default()
             }
         );
         // 終わった通信は忘れる
@@ -1672,6 +2436,146 @@ Host: example.com
         let v = crate::chain::verify(&conn, "flows", VERIFY_SELECT).unwrap();
         assert_eq!(v.broken.map(|b| b.0), Some(1));
         drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn writes_peer_info() {
+        let dir = std::env::temp_dir().join(format!("xtrace-netdb-peer-{}", std::process::id()));
+        let path = dir.join("network.db");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut conn = open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, started_at, started_at_utc, protocol_version) VALUES (1, 0, '', 9)",
+            [],
+        )
+        .unwrap();
+        // UDP 53 番の通信と、外向きの TCP 443 番の通信
+        let mut dns_ev = NetEvent {
+            timestamp: 110,
+            flow_id: 1,
+            pid: 7,
+            kind: xtrace_common::NET_KIND_FLOW,
+            ip_version: 4,
+            protocol: 17,
+            local_port: 50001,
+            remote_port: 53,
+            ..Default::default()
+        };
+        dns_ev.local_addr[..4].copy_from_slice(&[10, 0, 0, 2]);
+        dns_ev.remote_addr[..4].copy_from_slice(&[10, 0, 0, 1]);
+        // example.com A の応答 (93.184.215.14, TTL 60)
+        let q = crate::dnsmsg::build_query(5, "example.com", 1);
+        let mut resp = q[..q.len() - 11].to_vec();
+        resp[2] = 0x81;
+        resp[3] = 0x80;
+        resp[7] = 1;
+        resp[11] = 0;
+        resp.extend([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 93, 184, 215, 14]);
+        // TLS 1.3 の ServerHello (2 つの受信に分ける)
+        let mut sh = vec![3, 3];
+        sh.extend([0; 32]);
+        sh.extend([0, 0x13, 0x01, 0, 0, 6, 0, 43, 0, 2, 3, 4]);
+        let mut hs = vec![2, 0, 0, sh.len() as u8];
+        hs.extend(&sh);
+        let mut tls = vec![22, 3, 3, 0, hs.len() as u8];
+        tls.extend(&hs);
+        let data = |flow_id: u64, offset: u64, bytes: &[u8], protocol: u8| {
+            Msg::Data(DataRecord {
+                timestamp: 115,
+                flow_id,
+                direction: xtrace_common::NET_DIR_INBOUND,
+                protocol,
+                offset,
+                flags: 0,
+                original_length: bytes.len() as u32,
+                data: bytes.to_vec(),
+            })
+        };
+        let batch = vec![
+            Msg::ProcessStart {
+                pid: 7,
+                time: 100,
+                image: "x.exe".into(),
+            },
+            Msg::Flow(FlowRecord::from(&dns_ev)),
+            // DNS はすぐソケットを閉じるので、終わりが中身より先に届く
+            Msg::End {
+                flow_id: 1,
+                time: 112,
+                bytes_out: 0,
+                bytes_in: 0,
+            },
+            flow(7, 120, [93, 184, 215, 14], 443),
+            data(1, 0, &resp, 17),
+            data(120, 0, &tls[..20], 6),
+            data(120, 20, &tls[20..], 6),
+            Msg::Found(crate::peers::Found::Dns {
+                timestamp: 130,
+                server: "10.0.0.1".into(),
+                raw: resp.clone(),
+            }),
+            Msg::Found(crate::peers::Found::Rdap(Box::new(
+                crate::peers::RdapResult {
+                    timestamp: 131,
+                    addr: "93.184.215.14".into(),
+                    url: "https://rdap.example/ip/93.184.215.14".into(),
+                    status: 200,
+                    org: Some("Edgecast Inc.".into()),
+                    raw: "{}".into(),
+                    ..Default::default()
+                },
+            ))),
+        ];
+        let mut chains = Chains::load(&conn).unwrap();
+        let w = flush(
+            &mut conn,
+            1,
+            &mut ProcTable::default(),
+            &mut HashMap::new(),
+            &mut PacketMatcher::default(),
+            &mut Sniffers::default(),
+            &batch,
+            &mut chains,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                w.dns_captured,
+                w.dns_looked_up,
+                w.dns_records,
+                w.ip_owners,
+                w.tls_handshakes,
+                w.tls_certs
+            ),
+            (1, 1, 2, 1, 1, 0)
+        );
+        for ((table, select), n) in PEER_VERIFY.iter().zip([2, 2, 1, 1, 0]) {
+            let v = crate::chain::verify(&conn, table, select).unwrap();
+            assert_eq!((v.checked, v.broken.is_none()), (n, true), "{table}");
+        }
+        let m: Vec<(i64, Option<i64>, String)> = conn
+            .prepare("SELECT source, flow_ref, qname FROM dns_messages ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            m,
+            vec![
+                (1, Some(1), "example.com".into()),
+                (2, None, "example.com".into())
+            ]
+        );
+        let (v, c): (i64, i64) = conn
+            .query_row("SELECT version, cipher FROM tls_handshakes", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((v, c), (0x0304, 0x1301));
+        drop(conn);
+        show_peer(&path, "93.184.215.14").unwrap();
+        show_peer(&path, "example.com").unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -5002,6 +5002,7 @@ name = "xtrace-svc"
 version = "0.1.0"
 dependencies = [
  "rusqlite",
+ "serde_json",
  "sha2",
  "windows-service",
  "windows-sys 0.101.0",
