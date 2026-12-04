@@ -11,7 +11,7 @@ pub const SYMLINK_NAME: &str = r"\DosDevices\XTrace";
 pub const USER_DEVICE_PATH: &str = r"\\.\XTrace";
 
 /// プロトコルのバージョン。構造体レイアウトを変えたら上げる。
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 
 /// 文字列フィールドの最大長 (UTF-16 コードユニット数)。超えた分は切り詰める。
 pub const MAX_IMAGE_PATH: usize = 520;
@@ -84,6 +84,23 @@ pub const IOCTL_XTRACE_READ_NET_EVENTS: u32 = ctl_code(
     0x805,
     METHOD_BUFFERED,
     FILE_READ_ACCESS,
+);
+
+/// 出力: `ReadEventsHeader` に続けて可変長の通信内容のレコード (`NetDataHeader` + データ) が `count` 個。
+/// `dropped_total` は入りきらずに捨てたバイト数 (累計)。大きいので METHOD_OUT_DIRECT
+pub const IOCTL_XTRACE_READ_NET_DATA: u32 = ctl_code(
+    FILE_DEVICE_UNKNOWN,
+    0x806,
+    METHOD_OUT_DIRECT,
+    FILE_READ_ACCESS,
+);
+
+/// 入力: `NetConfig`。通信内容を保存する量を変える
+pub const IOCTL_XTRACE_SET_NET_CONFIG: u32 = ctl_code(
+    FILE_DEVICE_UNKNOWN,
+    0x807,
+    METHOD_BUFFERED,
+    FILE_READ_ACCESS | FILE_WRITE_ACCESS,
 );
 
 // ---- イベント --------------------------------------------------------------
@@ -336,6 +353,8 @@ const _: () = assert!(core::mem::offset_of!(ImageEvent, path) == 40);
 
 /// 通信の始まり (WFP の ALE_FLOW_ESTABLISHED。TCP は接続確立、UDP などは最初のパケット)
 pub const NET_KIND_FLOW: u32 = 1;
+/// 通信の終わり (WFP がフローを消した時。bytes_out / bytes_in が入る)
+pub const NET_KIND_END: u32 = 2;
 
 /// 外向き (このマシンから始めた通信)
 pub const NET_DIR_OUTBOUND: u8 = 0;
@@ -372,9 +391,51 @@ pub struct NetEvent {
     pub _reserved2: u32,
     pub local_addr: [u8; 16],
     pub remote_addr: [u8; 16],
+    /// NET_KIND_END: 送ったデータのバイト数 (TCP はストリーム、UDP などはペイロード)
+    pub bytes_out: u64,
+    /// NET_KIND_END: 受け取ったデータのバイト数
+    pub bytes_in: u64,
 }
 
-const _: () = assert!(core::mem::size_of::<NetEvent>() == 72);
+const _: () = assert!(core::mem::size_of::<NetEvent>() == 88);
+
+/// 通信内容の 1 レコードの先頭 (8 バイト境界。後ろに `length` バイトのデータと詰め物)
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NetDataHeader {
+    /// 詰め物を含むレコード全体の長さ (8 の倍数)
+    pub record_len: u32,
+    /// データのバイト数
+    pub length: u32,
+    /// FILETIME (UTC)
+    pub timestamp: i64,
+    pub flow_id: u64,
+    /// この向きで何バイト目からか (TCP はストリーム上の位置、UDP などはそれまでのペイロードの合計)
+    pub offset: u64,
+    /// NET_DIR_OUTBOUND (送信) / NET_DIR_INBOUND (受信)
+    pub direction: u8,
+    pub protocol: u8,
+    /// NET_DATA_*
+    pub flags: u16,
+    /// この通知の本来のバイト数 (上限や切り詰めで `length` より大きいことがある)
+    pub original_length: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<NetDataHeader>() == 40);
+
+/// データグラム (UDP など。1 レコードが 1 パケット)
+pub const NET_DATA_DATAGRAM: u16 = 1 << 0;
+/// 保存の上限などで後ろを切り詰めた
+pub const NET_DATA_TRUNCATED: u16 = 1 << 1;
+
+/// `IOCTL_XTRACE_SET_NET_CONFIG` の入力
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NetConfig {
+    /// 1 通信・片方向あたり保存するバイト数 (0 = 保存しない、u32::MAX = 上限なし)
+    pub capture_bytes: u32,
+    pub _reserved: u32,
+}
 
 // ---- レジストリ操作イベント ------------------------------------------------
 

@@ -132,7 +132,7 @@ unsafe extern "C" fn on_image_load(
         ev.properties = info.__bindgen_anon_1.Properties;
         ev.timestamp = timestamp;
         ev.image_base = info.ImageBase as usize as u64;
-        ev.image_size = info.ImageSize as u64;
+        ev.image_size = info.ImageSize;
         let mut flags = 0;
         if full_image_name.is_null() {
             flags |= IMAGE_FLAG_NO_NAME;

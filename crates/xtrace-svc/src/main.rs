@@ -16,6 +16,7 @@ mod regval;
 mod service;
 mod sign;
 mod slow;
+mod sniff;
 
 use std::{
     ffi::OsString,
@@ -36,6 +37,8 @@ const DEFAULT_IMAGE_DB: &str = r"C:\ProgramData\xtrace\images.db";
 const DEFAULT_IMAGE_RETENTION_DAYS: u32 = 7;
 const DEFAULT_NET_DB: &str = r"C:\ProgramData\xtrace\network.db";
 const DEFAULT_NET_RETENTION_DAYS: u32 = 7;
+/// 1 通信・片方向あたり保存する中身のバイト数の既定
+const DEFAULT_NET_CAPTURE_BYTES: u32 = 1 << 20;
 const SERVICE_LOG: &str = r"C:\ProgramData\xtrace\xtrace-svc.log";
 
 /// コンソール実行時の停止フラグ (Ctrl+C で立つ)
@@ -48,6 +51,8 @@ enum Command {
     ShowReg(u32),
     ShowImages(u32),
     ShowNet(u32),
+    /// 出力先と flows.id (空なら直近の通信)
+    ExportPcap(PathBuf, Vec<i64>),
     Verify,
     Install,
     Uninstall,
@@ -75,6 +80,7 @@ struct Args {
     net_db: Option<PathBuf>,
     no_net_db: bool,
     net_retention_days: Option<u32>,
+    net_capture_bytes: Option<u32>,
 }
 
 fn main() {
@@ -112,6 +118,7 @@ fn main() {
     let net_retention_days = args
         .net_retention_days
         .unwrap_or(DEFAULT_NET_RETENTION_DAYS);
+    let net_capture_bytes = args.net_capture_bytes.unwrap_or(DEFAULT_NET_CAPTURE_BYTES);
 
     let code =
         match args.command {
@@ -174,6 +181,28 @@ fn main() {
                     }
                 }
             }
+            Command::ExportPcap(ref out, ref ids) => {
+                let path = args
+                    .net_db
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB));
+                match netdb::export_pcap(&path, ids, out) {
+                    Ok(s) => {
+                        println!(
+                            "wrote {} ({} flows, {} packets, {} bytes)",
+                            out.display(),
+                            s.flows,
+                            s.packets,
+                            s.bytes
+                        );
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("failed to export {}: {e}", path.display());
+                        1
+                    }
+                }
+            }
             Command::Verify => verify_all(&[
                 (db.clone(), "process_events", db::VERIFY_SELECT),
                 (
@@ -210,6 +239,20 @@ fn main() {
                         .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB)),
                     "dns_queries",
                     netdb::DNS_VERIFY_SELECT,
+                ),
+                (
+                    args.net_db
+                        .clone()
+                        .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB)),
+                    "flow_data",
+                    netdb::DATA_VERIFY_SELECT,
+                ),
+                (
+                    args.net_db
+                        .clone()
+                        .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB)),
+                    "flow_ends",
+                    netdb::END_VERIFY_SELECT,
                 ),
             ]),
             Command::Install => {
@@ -285,6 +328,12 @@ fn main() {
                                 OsString::from(d.to_string()),
                             ]
                         }))
+                        .chain(args.net_capture_bytes.iter().flat_map(|d| {
+                            [
+                                OsString::from("--net-capture-bytes"),
+                                OsString::from(d.to_string()),
+                            ]
+                        }))
                         .collect();
                 report(service::install(launch))
             }
@@ -309,6 +358,7 @@ fn main() {
                     net_events: None,
                     net_db,
                     net_retention_days,
+                    net_capture_bytes,
                 };
                 match service::run_dispatcher(opts) {
                     Ok(()) => 0,
@@ -337,6 +387,7 @@ fn main() {
                     net_events: args.net_events.clone(),
                     net_db,
                     net_retention_days,
+                    net_capture_bytes,
                 };
                 match recorder::run(&opts, &CONSOLE_STOP) {
                     Ok(()) => 0,
@@ -426,6 +477,7 @@ fn parse_args() -> Args {
         net_db: None,
         no_net_db: false,
         net_retention_days: None,
+        net_capture_bytes: None,
     };
     match it.peek().map(String::as_str) {
         Some("install") => {
@@ -532,12 +584,44 @@ fn parse_args() -> Args {
                         .unwrap_or_else(|| usage("--net-retention-days needs a number")),
                 )
             }
+            "--net-capture-bytes" => {
+                args.net_capture_bytes = Some(
+                    it.next()
+                        .and_then(|s| {
+                            if s == "all" {
+                                Some(u32::MAX)
+                            } else {
+                                s.parse().ok()
+                            }
+                        })
+                        .unwrap_or_else(|| usage("--net-capture-bytes needs a number or all")),
+                )
+            }
             "--show-net" => {
                 args.command = Command::ShowNet(
                     it.next()
                         .and_then(|s| s.parse().ok())
                         .unwrap_or_else(|| usage("--show-net needs a count")),
                 )
+            }
+            "--export-pcap" => {
+                let out = it
+                    .next()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| usage("--export-pcap needs an output path"));
+                // 続く引数が数字ならカンマ区切りの flows.id
+                let mut ids = Vec::new();
+                if let Some(list) = it.next_if(|s| s.starts_with(|c: char| c.is_ascii_digit())) {
+                    ids = list
+                        .split(',')
+                        .map(|s| {
+                            s.trim()
+                                .parse()
+                                .unwrap_or_else(|_| usage("--export-pcap: bad flow id"))
+                        })
+                        .collect();
+                }
+                args.command = Command::ExportPcap(out, ids);
             }
             "--show-images" => {
                 args.command = Command::ShowImages(
@@ -602,6 +686,9 @@ fn usage(msg: &str) -> ! {
         "       xtrace-svc --show-net N [--net-db PATH]             show recent network flows"
     );
     eprintln!(
+        "       xtrace-svc --export-pcap OUT [ID,..] [--net-db P]  write flows (default: recent 200) as pcapng"
+    );
+    eprintln!(
         "       xtrace-svc --verify [--db P] [--file-db P] [--reg-db P] [--image-db P] [--net-db P] check hash chains of all DBs"
     );
     eprintln!(
@@ -628,6 +715,9 @@ fn usage(msg: &str) -> ! {
     eprintln!("         --no-net-db               do not record network flows");
     eprintln!(
         "         --net-retention-days N    delete network flows older than N days (default {DEFAULT_NET_RETENTION_DAYS}, 0 = keep)"
+    );
+    eprintln!(
+        "         --net-capture-bytes N     save up to N bytes of content per flow and direction (default {DEFAULT_NET_CAPTURE_BYTES}, 0 = none, all = no limit)"
     );
     eprintln!(
         "         --file-events [FILTER]    also print file operations whose path contains FILTER"

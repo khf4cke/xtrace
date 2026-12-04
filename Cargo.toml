@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/xtrace-common",
     "crates/xtrace-driver",
+    "crates/xtrace-pcap",
     "crates/xtrace-svc",
     "crates/xtrace-viewer",
 ]
@@ -14,6 +15,7 @@ publish = false
 
 [workspace.dependencies]
 xtrace-common = { path = "crates/xtrace-common" }
+xtrace-pcap = { path = "crates/xtrace-pcap" }
 
 # カーネルモードでは unwinding できないため abort にする（ユーザーモード側も合わせる）
 [profile.dev]

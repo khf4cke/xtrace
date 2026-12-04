@@ -196,7 +196,7 @@ unsafe fn push(rec: *const u8, size: usize) {
 }
 
 /// `MmGetSystemAddressForMdlSafe` 相当 (C のマクロなのでバインディングがない)
-unsafe fn mdl_address(mdl: PMDL) -> PVOID {
+pub(crate) unsafe fn mdl_address(mdl: PMDL) -> PVOID {
     unsafe {
         if ((*mdl).MdlFlags as u32) & (MDL_MAPPED_TO_SYSTEM_VA | MDL_SOURCE_IS_NONPAGED_POOL) != 0 {
             (*mdl).MappedSystemVa

@@ -17,9 +17,10 @@ use windows_sys::Win32::{
 };
 use xtrace_common::{
     FileEvent, IOCTL_XTRACE_READ_EVENTS, IOCTL_XTRACE_READ_FILE_EVENTS,
-    IOCTL_XTRACE_READ_IMAGE_EVENTS, IOCTL_XTRACE_READ_NET_EVENTS, IOCTL_XTRACE_READ_REG_EVENTS,
-    IOCTL_XTRACE_REGISTER_EVENT, ImageEvent, NetEvent, PROTOCOL_VERSION, ProcessEvent,
-    REG_MAX_RECORD, ReadEventsHeader, RegEventHeader, USER_DEVICE_PATH,
+    IOCTL_XTRACE_READ_IMAGE_EVENTS, IOCTL_XTRACE_READ_NET_DATA, IOCTL_XTRACE_READ_NET_EVENTS,
+    IOCTL_XTRACE_READ_REG_EVENTS, IOCTL_XTRACE_REGISTER_EVENT, IOCTL_XTRACE_SET_NET_CONFIG,
+    ImageEvent, NetConfig, NetDataHeader, NetEvent, PROTOCOL_VERSION, ProcessEvent, REG_MAX_RECORD,
+    ReadEventsHeader, RegEventHeader, USER_DEVICE_PATH,
 };
 
 /// 所有権付きの HANDLE
@@ -123,6 +124,35 @@ impl Device {
         buf: &'a mut EventBuffer<NetEvent>,
     ) -> io::Result<(ReadEventsHeader, &'a [NetEvent])> {
         self.read(IOCTL_XTRACE_READ_NET_EVENTS, buf)
+    }
+
+    /// 溜まっている通信内容のレコードを `buf` に入るだけ取り出す
+    pub fn read_net_data<'a>(
+        &self,
+        buf: &'a mut NetDataBuffer,
+    ) -> io::Result<(ReadEventsHeader, Vec<NetData<'a>>)> {
+        let returned = ioctl(
+            self.file.0,
+            IOCTL_XTRACE_READ_NET_DATA,
+            ptr::null(),
+            0,
+            buf.storage.as_mut_ptr().cast(),
+            buf.storage.len() * 8,
+        )?;
+        buf.parse(returned)
+    }
+
+    /// 通信内容を保存する量 (1 通信・片方向あたりのバイト数) を設定する
+    pub fn set_net_config(&self, cfg: &NetConfig) -> io::Result<()> {
+        ioctl(
+            self.file.0,
+            IOCTL_XTRACE_SET_NET_CONFIG,
+            ptr::from_ref(cfg).cast(),
+            size_of::<NetConfig>(),
+            ptr::null_mut(),
+            0,
+        )
+        .map(|_| ())
     }
 
     /// 溜まっているレジストリ操作レコードを `buf` に入るだけ取り出す
@@ -366,5 +396,68 @@ impl<'a> Iterator for RegRecords<'a> {
         };
         self.rest = &self.rest[size..];
         Some(Ok(rec))
+    }
+}
+
+/// 通信内容のレコードを受け取るバッファ (8 バイト境界)
+pub struct NetDataBuffer {
+    storage: Vec<u64>,
+}
+
+/// 1 件の通信内容 (バッファを借用)
+pub struct NetData<'a> {
+    pub header: NetDataHeader,
+    pub data: &'a [u8],
+}
+
+impl NetDataBuffer {
+    const HDR: usize = size_of::<ReadEventsHeader>();
+
+    /// ドライバの 1 レコードの上限 (2MB) より大きくすること
+    pub fn new(bytes: usize) -> Self {
+        Self {
+            storage: vec![0u64; bytes.div_ceil(8)],
+        }
+    }
+
+    pub fn byte_len(&self) -> usize {
+        self.storage.len() * 8
+    }
+
+    fn parse(&self, returned: usize) -> io::Result<(ReadEventsHeader, Vec<NetData<'_>>)> {
+        let bytes = unsafe {
+            std::slice::from_raw_parts(self.storage.as_ptr().cast::<u8>(), self.storage.len() * 8)
+        };
+        if returned < Self::HDR || returned > bytes.len() {
+            return Err(io::Error::other(format!("short read: {returned} bytes")));
+        }
+        let header = unsafe { bytes.as_ptr().cast::<ReadEventsHeader>().read() };
+        if header.version != PROTOCOL_VERSION {
+            return Err(io::Error::other(format!(
+                "protocol mismatch: driver v{}, app v{PROTOCOL_VERSION}",
+                header.version
+            )));
+        }
+        let mut rest = &bytes[Self::HDR..returned];
+        let mut out = Vec::with_capacity(header.count as usize);
+        for _ in 0..header.count {
+            const H: usize = size_of::<NetDataHeader>();
+            if rest.len() < H {
+                return Err(io::Error::other("truncated net data record"));
+            }
+            let h = unsafe { rest.as_ptr().cast::<NetDataHeader>().read_unaligned() };
+            let rl = h.record_len as usize;
+            if rl < H + h.length as usize || rl > rest.len() {
+                return Err(io::Error::other(format!(
+                    "broken net data record (len={rl})"
+                )));
+            }
+            out.push(NetData {
+                header: h,
+                data: &rest[H..H + h.length as usize],
+            });
+            rest = &rest[rl..];
+        }
+        Ok((header, out))
     }
 }

@@ -62,6 +62,8 @@ pub struct RunOptions {
     pub net_db: Option<PathBuf>,
     /// network.db の保持日数 (0 なら消さない)
     pub net_retention_days: u32,
+    /// 1 通信・片方向あたり保存する中身のバイト数 (0 = 保存しない、u32::MAX = 上限なし)
+    pub net_capture_bytes: u32,
 }
 
 impl RunOptions {
@@ -145,6 +147,16 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
     let mut net_stats = NetStats::default();
     // 古いドライバなどで読めなければ以後は読まない
     let mut net_enabled = opts.reads_net();
+    let mut net_data_buf = device::NetDataBuffer::new(4 << 20);
+    if net_enabled {
+        let cfg = xtrace_common::NetConfig {
+            capture_bytes: opts.net_capture_bytes,
+            _reserved: 0,
+        };
+        if let Err(e) = device.set_net_config(&cfg) {
+            log!("network: setting capture size failed: {e}");
+        }
+    }
     // 名前解決 (ETW)。通信の相手の名前に使う。始められなくても通信の記録は続ける
     let dns = if opts.reads_net() {
         let print = opts
@@ -189,7 +201,12 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
         if !file_pending
             && !reg_pending
             && !image_pending
-            && let Err(e) = device.wait(Duration::from_secs(1))
+            // ネットワークはドライバが知らせないので、記録する時は短い間隔で読みに行く
+            && let Err(e) = device.wait(if net_enabled {
+                Duration::from_millis(250)
+            } else {
+                Duration::from_secs(1)
+            })
         {
             result = Err(format!("wait failed: {e}"));
             break;
@@ -300,15 +317,32 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
                 log!("read network events failed: {e} (network capture is off)");
                 net_enabled = false;
             }
+            if net_enabled
+                && let Err(e) = drain_net_data(
+                    &device,
+                    &mut net_data_buf,
+                    print,
+                    net_db.as_mut(),
+                    &mut net_stats,
+                )
+            {
+                log!("read network data failed: {e} (network capture is off)");
+                net_enabled = false;
+            }
         }
     }
     if opts.reads_net() {
         log!(
-            "network events: flows={} printed={} driver dropped={} (total {})",
+            "network events: flows={} ends={} data={} records {} bytes, printed={} driver dropped={} (total {}), data dropped={} bytes (total {})",
             net_stats.received,
+            net_stats.ends,
+            net_stats.data_records,
+            net_stats.data_bytes,
             net_stats.printed,
             net_stats.dropped - net_stats.dropped_at_start.unwrap_or(0),
-            net_stats.dropped
+            net_stats.dropped,
+            net_stats.data_dropped - net_stats.data_dropped_at_start.unwrap_or(0),
+            net_stats.data_dropped
         );
     }
     if opts.reads_images() {
@@ -914,6 +948,11 @@ fn print_reg_event(
 #[derive(Default)]
 struct NetStats {
     received: u64,
+    ends: u64,
+    data_records: u64,
+    data_bytes: u64,
+    data_dropped_at_start: Option<u64>,
+    data_dropped: u64,
     printed: u64,
     dropped_at_start: Option<u64>,
     dropped: u64,
@@ -954,7 +993,11 @@ fn drain_net_events(
             if let Some(db) = db.as_deref_mut() {
                 db.push_flow(ev);
             }
-            stats.received += 1;
+            if ev.kind == xtrace_common::NET_KIND_END {
+                stats.ends += 1;
+            } else {
+                stats.received += 1;
+            }
             let Some(filter) = &filter else { continue };
             let line = format_net_event(ev);
             if filter.is_empty() || line.to_lowercase().contains(filter) {
@@ -1009,9 +1052,14 @@ fn format_net_event(ev: &NetEvent) -> String {
         "->"
     };
     format!(
-        "{} pid={:<6} NET     {:<6} {l} {arrow} {r} flow=0x{:X}{}{}",
+        "{} pid={:<6} {} {:<6} {l} {arrow} {r} flow=0x{:X}{}{}",
         device::format_filetime(ev.timestamp),
         ev.pid,
+        if ev.kind == xtrace_common::NET_KIND_END {
+            format!("NET-END out={} in={}", ev.bytes_out, ev.bytes_in)
+        } else {
+            "NET    ".to_owned()
+        },
         protocol_name(ev.protocol),
         ev.flow_id,
         if ev.flags & NET_FLAG_LOOPBACK != 0 {
@@ -1042,4 +1090,79 @@ fn format_dns_query(q: &crate::dns::DnsQuery) -> String {
             addrs.join(", ")
         }
     )
+}
+
+/// 通信の中身のリングを空になるまで読む
+fn drain_net_data(
+    device: &Device,
+    buf: &mut device::NetDataBuffer,
+    filter: Option<&str>,
+    mut db: Option<&mut NetDbWriter>,
+    stats: &mut NetStats,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let filter = filter.map(str::to_lowercase);
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    // 1 回で読み切れない時に備えて回数を区切る (他のイベントを待たせない)
+    for _ in 0..16 {
+        let (header, records) = device.read_net_data(buf)?;
+        if stats.data_dropped_at_start.is_none() {
+            stats.data_dropped_at_start = Some(header.dropped_total);
+            stats.data_dropped = header.dropped_total;
+        }
+        if header.dropped_total != stats.data_dropped {
+            log!(
+                "driver dropped {} bytes of network data (total {})",
+                header.dropped_total - stats.data_dropped,
+                header.dropped_total
+            );
+            stats.data_dropped = header.dropped_total;
+        }
+        let used: usize = records.iter().map(|r| r.header.record_len as usize).sum();
+        let n = records.len();
+        for r in records {
+            let h = r.header;
+            stats.data_records += 1;
+            stats.data_bytes += r.data.len() as u64;
+            if let Some(filter) = &filter {
+                let line = format!(
+                    "{} DATA    {} flow=0x{:X} offset={} {} bytes{}",
+                    device::format_filetime(h.timestamp),
+                    if h.direction == NET_DIR_INBOUND {
+                        "<-"
+                    } else {
+                        "->"
+                    },
+                    h.flow_id,
+                    h.offset,
+                    r.data.len(),
+                    if h.flags & xtrace_common::NET_DATA_TRUNCATED != 0 {
+                        format!(" (of {})", h.original_length)
+                    } else {
+                        String::new()
+                    }
+                );
+                if filter.is_empty() || line.to_lowercase().contains(filter.as_str()) {
+                    writeln!(out, "{line}")?;
+                }
+            }
+            if let Some(db) = db.as_deref_mut() {
+                db.push_data(crate::netdb::DataRecord {
+                    timestamp: h.timestamp,
+                    flow_id: h.flow_id,
+                    direction: h.direction,
+                    protocol: h.protocol,
+                    offset: h.offset,
+                    flags: h.flags,
+                    original_length: h.original_length,
+                    data: r.data.to_vec(),
+                });
+            }
+        }
+        // 半分も埋まらなければ読み切った
+        if n == 0 || used < buf.byte_len() / 2 {
+            break;
+        }
+    }
+    out.flush()
 }

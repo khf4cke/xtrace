@@ -4991,6 +4991,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "xtrace-pcap"
+version = "0.1.0"
+dependencies = [
+ "rusqlite",
+]
+
+[[package]]
 name = "xtrace-svc"
 version = "0.1.0"
 dependencies = [
@@ -4999,6 +5006,7 @@ dependencies = [
  "windows-service",
  "windows-sys 0.101.0",
  "xtrace-common",
+ "xtrace-pcap",
 ]
 
 [[package]]

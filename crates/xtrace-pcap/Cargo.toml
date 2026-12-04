@@ -1,0 +1,9 @@
+[package]
+name = "xtrace-pcap"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Export network.db flows to pcapng (synthesized IP/TCP/UDP headers) for Wireshark"
+
+[dependencies]
+rusqlite = { version = "0.43.0", features = ["bundled"] }

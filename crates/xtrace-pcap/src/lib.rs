@@ -1,0 +1,579 @@
+//! network.db の通信を pcapng (Wireshark で開ける形式) に書き出す。
+//!
+//! ドライバが取るのは TCP のストリームと UDP などのペイロードで、IP/TCP/UDP のヘッダは無い。
+//! そこで 5 タプルとストリーム上の位置からヘッダを合成する (リンク層は LINKTYPE_RAW)。
+//! TCP は始まりに 3 ウェイハンドシェイク、終わりに FIN を足す。シーケンス番号はストリーム上の
+//! 位置そのままなので、保存の上限で切れた所は Wireshark で「前のセグメントが無い」と出る。
+//! 各通信の最初のパケットにはプロセスと名前をコメント (opt_comment) で付ける。
+
+use std::{
+    collections::HashMap,
+    io::{self, Write},
+    net::IpAddr,
+};
+
+use rusqlite::{Connection, params_from_iter};
+
+/// FILETIME (1601 年からの 100ns) と UNIX 時刻 (1970 年から) の差
+const EPOCH_DIFF: i64 = 116_444_736_000_000_000;
+/// LINKTYPE_RAW (IPv4 / IPv6 のパケットそのもの)
+const LINKTYPE_RAW: u16 = 101;
+/// 1 パケットに入れる TCP のデータの上限
+const TCP_SEGMENT: usize = 16 * 1024;
+
+/// 書き出す 1 通信 (network.db の net_flows の 1 行)
+#[derive(Clone, Debug)]
+pub struct Flow {
+    pub id: i64,
+    pub timestamp: i64,
+    pub ended_at: Option<i64>,
+    pub protocol: u8,
+    /// 0 = このマシンから始めた / 1 = 相手から
+    pub direction: u8,
+    pub local: IpAddr,
+    pub local_port: u16,
+    pub remote: IpAddr,
+    pub remote_port: u16,
+    pub bytes_out: Option<u64>,
+    pub bytes_in: Option<u64>,
+    /// 最初のパケットに付けるコメント
+    pub comment: String,
+}
+
+/// 通信の中身の 1 件
+#[derive(Clone, Debug)]
+pub struct Chunk {
+    pub flow: i64,
+    pub timestamp: i64,
+    /// 0 = 送信 (local → remote) / 1 = 受信
+    pub direction: u8,
+    pub offset: u64,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Default)]
+pub struct ExportStats {
+    pub flows: u64,
+    pub packets: u64,
+    pub bytes: u64,
+}
+
+/// network.db から `flow_ids` (flows.id) の通信を読み出して pcapng を書く
+pub fn export(conn: &Connection, flow_ids: &[i64], out: &mut impl Write) -> io::Result<ExportStats> {
+    let flows = load_flows(conn, flow_ids).map_err(io::Error::other)?;
+    let chunks = load_chunks(conn, flow_ids).map_err(io::Error::other)?;
+    write_pcapng(out, &flows, &chunks)
+}
+
+fn placeholders(n: usize) -> String {
+    vec!["?"; n].join(",")
+}
+
+fn load_flows(conn: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<Flow>> {
+    let mut out = Vec::new();
+    for part in ids.chunks(500) {
+        let sql = format!(
+            "SELECT f.id, f.timestamp, e.timestamp, f.protocol, f.direction,
+                    f.local_addr, f.local_port, f.remote_addr, f.remote_port,
+                    e.bytes_out, e.bytes_in, p.pid, p.image_path, f.remote_name, f.server_name
+             FROM flows f
+             JOIN processes p ON p.id = f.process_id
+             LEFT JOIN flow_ends e ON e.flow_ref = f.id
+             WHERE f.id IN ({})",
+            placeholders(part.len())
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(part), |r| {
+            let local: String = r.get(5)?;
+            let remote: String = r.get(7)?;
+            let pid: i64 = r.get(11)?;
+            let image: Option<String> = r.get(12)?;
+            let remote_name: Option<String> = r.get(13)?;
+            let server_name: Option<String> = r.get(14)?;
+            let mut comment = format!(
+                "xtrace flow #{} pid={pid} {}",
+                r.get::<_, i64>(0)?,
+                image.as_deref().unwrap_or("?")
+            );
+            if let Some(n) = &remote_name {
+                comment += &format!(" remote={n}");
+            }
+            if let Some(n) = &server_name {
+                comment += &format!(" server_name={n}");
+            }
+            Ok(Flow {
+                id: r.get(0)?,
+                timestamp: r.get(1)?,
+                ended_at: r.get(2)?,
+                protocol: r.get::<_, i64>(3)? as u8,
+                direction: r.get::<_, i64>(4)? as u8,
+                local: local.parse().unwrap_or(IpAddr::from([0, 0, 0, 0])),
+                local_port: r.get::<_, i64>(6)? as u16,
+                remote: remote.parse().unwrap_or(IpAddr::from([0, 0, 0, 0])),
+                remote_port: r.get::<_, i64>(8)? as u16,
+                bytes_out: r.get::<_, Option<i64>>(9)?.map(|v| v as u64),
+                bytes_in: r.get::<_, Option<i64>>(10)?.map(|v| v as u64),
+                comment,
+            })
+        })?;
+        for f in rows {
+            out.push(f?);
+        }
+    }
+    Ok(out)
+}
+
+fn load_chunks(conn: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<Chunk>> {
+    let mut out = Vec::new();
+    for part in ids.chunks(500) {
+        let sql = format!(
+            "SELECT flow_ref, timestamp, direction, offset, data FROM flow_data
+             WHERE flow_ref IN ({}) ORDER BY id",
+            placeholders(part.len())
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(part), |r| {
+            Ok(Chunk {
+                flow: r.get(0)?,
+                timestamp: r.get(1)?,
+                direction: r.get::<_, i64>(2)? as u8,
+                offset: r.get::<_, i64>(3)? as u64,
+                data: r.get(4)?,
+            })
+        })?;
+        for c in rows {
+            out.push(c?);
+        }
+    }
+    Ok(out)
+}
+
+/// 合成した 1 パケット
+struct Packet {
+    timestamp: i64,
+    /// 同じ時刻の中での順番 (ハンドシェイク → データ → FIN)
+    order: u64,
+    data: Vec<u8>,
+    comment: Option<String>,
+}
+
+/// TCP の通信ごとの状態
+struct TcpState {
+    /// [送信, 受信] の初期シーケンス番号
+    isn: [u32; 2],
+    /// [送信, 受信] のこれまでに見たストリームの終わり (ACK に使う)
+    seen: [u64; 2],
+}
+
+/// pcapng を書く。`chunks` は時刻順でなくてよい
+pub fn write_pcapng(out: &mut impl Write, flows: &[Flow], chunks: &[Chunk]) -> io::Result<ExportStats> {
+    let mut packets: Vec<Packet> = Vec::new();
+    let mut order = 0u64;
+    let mut next = || {
+        order += 1;
+        order
+    };
+    let by_id: HashMap<i64, &Flow> = flows.iter().map(|f| (f.id, f)).collect();
+    let mut tcp: HashMap<i64, TcpState> = HashMap::new();
+    let mut first_comment: HashMap<i64, bool> = HashMap::new();
+
+    for f in flows {
+        if f.protocol == 6 {
+            let st = TcpState {
+                isn: [isn(f.id, 0), isn(f.id, 1)],
+                seen: [0, 0],
+            };
+            // 始めた側 (direction) から SYN、相手から SYN-ACK、ACK
+            let (a, b) = if f.direction == 0 { (0, 1) } else { (1, 0) };
+            let syn = tcp_packet(f, a, st.isn[a], 0, TCP_SYN, &[]);
+            let synack = tcp_packet(f, b, st.isn[b], st.isn[a].wrapping_add(1), TCP_SYN | TCP_ACK, &[]);
+            let ack = tcp_packet(
+                f,
+                a,
+                st.isn[a].wrapping_add(1),
+                st.isn[b].wrapping_add(1),
+                TCP_ACK,
+                &[],
+            );
+            packets.push(Packet {
+                timestamp: f.timestamp,
+                order: next(),
+                data: syn,
+                comment: Some(f.comment.clone()),
+            });
+            first_comment.insert(f.id, true);
+            for p in [synack, ack] {
+                packets.push(Packet {
+                    timestamp: f.timestamp,
+                    order: next(),
+                    data: p,
+                    comment: None,
+                });
+            }
+            tcp.insert(f.id, st);
+        }
+    }
+
+    // データは時刻順 (同じ時刻なら元の順) に並べてから ACK を計算する
+    let mut sorted: Vec<&Chunk> = chunks.iter().collect();
+    sorted.sort_by_key(|c| c.timestamp);
+    for c in sorted {
+        let Some(f) = by_id.get(&c.flow) else { continue };
+        let dir = (c.direction as usize).min(1);
+        let comment = if first_comment.insert(f.id, true).is_none() {
+            Some(f.comment.clone())
+        } else {
+            None
+        };
+        if f.protocol == 6 {
+            let st = tcp.get_mut(&f.id).expect("tcp state");
+            let mut pos = 0usize;
+            let mut comment = comment;
+            while pos < c.data.len() || (c.data.is_empty() && pos == 0) {
+                let end = (pos + TCP_SEGMENT).min(c.data.len());
+                let seq = st.isn[dir]
+                    .wrapping_add(1)
+                    .wrapping_add((c.offset + pos as u64) as u32);
+                let ack = st.isn[1 - dir]
+                    .wrapping_add(1)
+                    .wrapping_add(st.seen[1 - dir] as u32);
+                let p = tcp_packet(f, dir, seq, ack, TCP_ACK | TCP_PSH, &c.data[pos..end]);
+                packets.push(Packet {
+                    timestamp: c.timestamp,
+                    order: next(),
+                    data: p,
+                    comment: comment.take(),
+                });
+                if end == pos {
+                    break;
+                }
+                pos = end;
+            }
+            st.seen[dir] = st.seen[dir].max(c.offset + c.data.len() as u64);
+        } else {
+            packets.push(Packet {
+                timestamp: c.timestamp,
+                order: next(),
+                data: datagram(f, dir, &c.data),
+                comment,
+            });
+        }
+    }
+
+    // TCP の終わり: 始めた側から FIN、相手から FIN-ACK、ACK
+    for f in flows {
+        let (Some(end), Some(st)) = (f.ended_at, tcp.get(&f.id)) else {
+            continue;
+        };
+        let total = [
+            f.bytes_out.unwrap_or(st.seen[0]).max(st.seen[0]),
+            f.bytes_in.unwrap_or(st.seen[1]).max(st.seen[1]),
+        ];
+        let seq = |d: usize, extra: u32| {
+            st.isn[d]
+                .wrapping_add(1)
+                .wrapping_add(total[d] as u32)
+                .wrapping_add(extra)
+        };
+        let (a, b) = if f.direction == 0 { (0, 1) } else { (1, 0) };
+        for (dir, s, ack, flags) in [
+            (a, seq(a, 0), seq(b, 0), TCP_FIN | TCP_ACK),
+            (b, seq(b, 0), seq(a, 1), TCP_FIN | TCP_ACK),
+            (a, seq(a, 1), seq(b, 1), TCP_ACK),
+        ] {
+            packets.push(Packet {
+                timestamp: end,
+                order: next(),
+                data: tcp_packet(f, dir, s, ack, flags, &[]),
+                comment: None,
+            });
+        }
+    }
+
+    packets.sort_by_key(|p| (p.timestamp, p.order));
+    let mut stats = ExportStats {
+        flows: flows.len() as u64,
+        ..Default::default()
+    };
+    write_header(out)?;
+    for p in &packets {
+        write_packet(out, p)?;
+        stats.packets += 1;
+        stats.bytes += p.data.len() as u64;
+    }
+    out.flush()?;
+    Ok(stats)
+}
+
+/// 通信ごと・向きごとの初期シーケンス番号 (見分けやすいよう固定の式で決める)
+fn isn(flow: i64, dir: usize) -> u32 {
+    (flow as u32).wrapping_mul(2_654_435_761).wrapping_add(dir as u32 * 0x4000_0000)
+}
+
+const TCP_FIN: u8 = 0x01;
+const TCP_SYN: u8 = 0x02;
+const TCP_PSH: u8 = 0x08;
+const TCP_ACK: u8 = 0x10;
+
+/// `dir` (0 = local → remote) の送信元・宛先
+fn endpoints(f: &Flow, dir: usize) -> (IpAddr, u16, IpAddr, u16) {
+    if dir == 0 {
+        (f.local, f.local_port, f.remote, f.remote_port)
+    } else {
+        (f.remote, f.remote_port, f.local, f.local_port)
+    }
+}
+
+fn tcp_packet(f: &Flow, dir: usize, seq: u32, ack: u32, flags: u8, payload: &[u8]) -> Vec<u8> {
+    let (src, sport, dst, dport) = endpoints(f, dir);
+    let mut t = Vec::with_capacity(20 + payload.len());
+    t.extend(sport.to_be_bytes());
+    t.extend(dport.to_be_bytes());
+    t.extend(seq.to_be_bytes());
+    t.extend(if flags & TCP_ACK != 0 { ack } else { 0 }.to_be_bytes());
+    t.push(5 << 4); // ヘッダ長 20 バイト
+    t.push(flags);
+    t.extend(65535u16.to_be_bytes()); // ウィンドウ
+    t.extend([0, 0, 0, 0]); // チェックサム、緊急ポインタ
+    t.extend(payload);
+    let sum = transport_checksum(src, dst, 6, &t);
+    t[16..18].copy_from_slice(&sum.to_be_bytes());
+    ip_packet(src, dst, 6, &t)
+}
+
+/// UDP はヘッダを付け、それ以外 (ICMP など) はペイロードをそのまま IP に入れる
+fn datagram(f: &Flow, dir: usize, payload: &[u8]) -> Vec<u8> {
+    let (src, sport, dst, dport) = endpoints(f, dir);
+    if f.protocol != 17 {
+        return ip_packet(src, dst, f.protocol, payload);
+    }
+    let payload = &payload[..payload.len().min(65_000)];
+    let mut u = Vec::with_capacity(8 + payload.len());
+    u.extend(sport.to_be_bytes());
+    u.extend(dport.to_be_bytes());
+    u.extend(((8 + payload.len()) as u16).to_be_bytes());
+    u.extend([0, 0]);
+    u.extend(payload);
+    let mut sum = transport_checksum(src, dst, 17, &u);
+    if sum == 0 {
+        sum = 0xffff;
+    }
+    u[6..8].copy_from_slice(&sum.to_be_bytes());
+    ip_packet(src, dst, 17, &u)
+}
+
+fn ip_packet(src: IpAddr, dst: IpAddr, proto: u8, payload: &[u8]) -> Vec<u8> {
+    match (src, dst) {
+        (IpAddr::V4(s), IpAddr::V4(d)) => {
+            let total = (20 + payload.len()).min(65535) as u16;
+            let mut h = vec![0x45, 0];
+            h.extend(total.to_be_bytes());
+            h.extend([0, 0, 0x40, 0]); // ID、DF
+            h.push(128); // TTL
+            h.push(proto);
+            h.extend([0, 0]);
+            h.extend(s.octets());
+            h.extend(d.octets());
+            let sum = !fold(sum16(&h));
+            h[10..12].copy_from_slice(&sum.to_be_bytes());
+            h.extend(&payload[..payload.len().min(65535 - 20)]);
+            h
+        }
+        _ => {
+            let s = to_v6(src);
+            let d = to_v6(dst);
+            let mut h = vec![0x60, 0, 0, 0];
+            h.extend((payload.len().min(65535) as u16).to_be_bytes());
+            h.push(proto);
+            h.push(128); // ホップ制限
+            h.extend(s);
+            h.extend(d);
+            h.extend(&payload[..payload.len().min(65535)]);
+            h
+        }
+    }
+}
+
+fn to_v6(a: IpAddr) -> [u8; 16] {
+    match a {
+        IpAddr::V4(v4) => v4.to_ipv6_mapped().octets(),
+        IpAddr::V6(v6) => v6.octets(),
+    }
+}
+
+fn sum16(data: &[u8]) -> u32 {
+    let mut s = 0u32;
+    for c in data.chunks(2) {
+        let w = if c.len() == 2 {
+            u16::from_be_bytes([c[0], c[1]])
+        } else {
+            u16::from_be_bytes([c[0], 0])
+        };
+        s = s.wrapping_add(w as u32);
+    }
+    s
+}
+
+fn fold(mut s: u32) -> u16 {
+    while s > 0xffff {
+        s = (s & 0xffff) + (s >> 16);
+    }
+    s as u16
+}
+
+/// TCP / UDP のチェックサム (疑似ヘッダ込み)
+fn transport_checksum(src: IpAddr, dst: IpAddr, proto: u8, seg: &[u8]) -> u16 {
+    let mut pseudo = Vec::new();
+    match (src, dst) {
+        (IpAddr::V4(s), IpAddr::V4(d)) => {
+            pseudo.extend(s.octets());
+            pseudo.extend(d.octets());
+            pseudo.extend([0, proto]);
+            pseudo.extend((seg.len() as u16).to_be_bytes());
+        }
+        _ => {
+            pseudo.extend(to_v6(src));
+            pseudo.extend(to_v6(dst));
+            pseudo.extend((seg.len() as u32).to_be_bytes());
+            pseudo.extend([0, 0, 0, proto]);
+        }
+    }
+    !fold(sum16(&pseudo).wrapping_add(sum16(seg)))
+}
+
+// ---- pcapng ----------------------------------------------------------------
+
+fn pad4(n: usize) -> usize {
+    (n + 3) & !3
+}
+
+fn option(buf: &mut Vec<u8>, code: u16, value: &[u8]) {
+    buf.extend(code.to_le_bytes());
+    buf.extend((value.len() as u16).to_le_bytes());
+    buf.extend(value);
+    buf.resize(pad4(buf.len()), 0);
+}
+
+fn block(out: &mut impl Write, typ: u32, body: &[u8]) -> io::Result<()> {
+    let len = (12 + body.len()) as u32;
+    out.write_all(&typ.to_le_bytes())?;
+    out.write_all(&len.to_le_bytes())?;
+    out.write_all(body)?;
+    out.write_all(&len.to_le_bytes())
+}
+
+fn write_header(out: &mut impl Write) -> io::Result<()> {
+    // Section Header Block
+    let mut shb = Vec::new();
+    shb.extend(0x1A2B_3C4Du32.to_le_bytes());
+    shb.extend(1u16.to_le_bytes());
+    shb.extend(0u16.to_le_bytes());
+    shb.extend((-1i64).to_le_bytes());
+    option(&mut shb, 4, b"xtrace"); // shb_userappl
+    option(&mut shb, 0, &[]);
+    block(out, 0x0A0D_0D0A, &shb)?;
+    // Interface Description Block (時刻は 100ns 単位 = FILETIME と同じ細かさ)
+    let mut idb = Vec::new();
+    idb.extend(LINKTYPE_RAW.to_le_bytes());
+    idb.extend(0u16.to_le_bytes());
+    idb.extend(0u32.to_le_bytes());
+    option(&mut idb, 2, b"xtrace (synthesized headers)"); // if_name
+    option(&mut idb, 9, &[7]); // if_tsresol = 10^-7
+    option(&mut idb, 0, &[]);
+    block(out, 1, &idb)
+}
+
+fn write_packet(out: &mut impl Write, p: &Packet) -> io::Result<()> {
+    let ts = (p.timestamp - EPOCH_DIFF).max(0) as u64;
+    let mut epb = Vec::with_capacity(32 + p.data.len());
+    epb.extend(0u32.to_le_bytes()); // interface 0
+    epb.extend(((ts >> 32) as u32).to_le_bytes());
+    epb.extend((ts as u32).to_le_bytes());
+    epb.extend((p.data.len() as u32).to_le_bytes());
+    epb.extend((p.data.len() as u32).to_le_bytes());
+    epb.extend(&p.data);
+    epb.resize(pad4(epb.len()), 0);
+    if let Some(c) = &p.comment {
+        option(&mut epb, 1, c.as_bytes()); // opt_comment
+        option(&mut epb, 0, &[]);
+    }
+    block(out, 6, &epb)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn flow() -> Flow {
+        Flow {
+            id: 1,
+            timestamp: EPOCH_DIFF + 10_000_000,
+            ended_at: Some(EPOCH_DIFF + 30_000_000),
+            protocol: 6,
+            direction: 0,
+            local: "10.0.0.2".parse().unwrap(),
+            local_port: 50000,
+            remote: "93.184.215.14".parse().unwrap(),
+            remote_port: 80,
+            bytes_out: Some(4),
+            bytes_in: Some(3),
+            comment: "pid=1 x.exe".into(),
+        }
+    }
+
+    #[test]
+    fn tcp_flow_packets() {
+        let f = flow();
+        let chunks = vec![
+            Chunk {
+                flow: 1,
+                timestamp: f.timestamp + 2,
+                direction: 0,
+                offset: 0,
+                data: b"GET ".to_vec(),
+            },
+            Chunk {
+                flow: 1,
+                timestamp: f.timestamp + 3,
+                direction: 1,
+                offset: 0,
+                data: b"200".to_vec(),
+            },
+        ];
+        let mut out = Vec::new();
+        let s = write_pcapng(&mut out, &[f], &chunks).unwrap();
+        // SYN, SYN-ACK, ACK, データ 2, FIN 3
+        assert_eq!(s.packets, 8);
+        // SHB の先頭とブロック長の整合
+        assert_eq!(&out[..4], &0x0A0D_0D0Au32.to_le_bytes());
+        let mut pos = 0;
+        let mut blocks = 0;
+        while pos < out.len() {
+            let len = u32::from_le_bytes(out[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            assert_eq!(len % 4, 0);
+            assert_eq!(&out[pos + len - 4..pos + len], &out[pos + 4..pos + 8]);
+            pos += len;
+            blocks += 1;
+        }
+        assert_eq!(blocks, 2 + 8);
+    }
+
+    #[test]
+    fn checksums_verify() {
+        let f = flow();
+        let p = tcp_packet(&f, 0, 1, 2, TCP_ACK | TCP_PSH, b"hello");
+        // IPv4 ヘッダのチェックサムは全体の和が 0xffff になる
+        assert_eq!(fold(sum16(&p[..20])), 0xffff);
+        let src = f.local;
+        let dst = f.remote;
+        let seg = &p[20..];
+        let mut pseudo = Vec::new();
+        if let (IpAddr::V4(s), IpAddr::V4(d)) = (src, dst) {
+            pseudo.extend(s.octets());
+            pseudo.extend(d.octets());
+        }
+        pseudo.extend([0, 6]);
+        pseudo.extend((seg.len() as u16).to_be_bytes());
+        assert_eq!(fold(sum16(&pseudo).wrapping_add(sum16(seg))), 0xffff);
+    }
+}
