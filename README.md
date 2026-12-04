@@ -146,12 +146,13 @@ DB は読み取り専用で開くので、サービスが動いたままでよ�
 
 - `proclog-svc.exe` は `C:\Program Files\proclog` に置かれる (一般ユーザーが書き換えられない場所)。サービス `ProcLogSvc` (LocalSystem) は `proclog-svc.exe --service` で動く
 - インストール直後に開始し、OS 起動時も自動開始 (遅延なし) で起動直後から記録する。
-  ドライバ `ProcLog` に依存しているので、SCM がドライバを先にロードする
-  (ドライバ自体は手動開始のまま。ブート直後の BSOD ループを避けるため)
+  ドライバ `ProcLog` は OS 起動の早い段階で読み込まれ (システム開始)、サービスがつながるまでの分をリングに溜める。
+  リングがあふれた分は古い方から捨てて `dropped_total` に数える
 - 異常終了時は 5s / 10s / 30s 後に再起動 (0 以外の終了コードでも再起動)
 - ログ: `C:\ProgramData\proclog\proclog-svc.log` (10MB を超えたら起動時に `.log.old` へ退避)
 - `C:\ProgramData\proclog` (DB・ログ) は install 時に SYSTEM と Administrators だけに絞る (全ユーザーのコマンドラインを含むため)
-- 万一ブートのたびに BSOD する場合は、セーフモードで起動して `sc config ProcLogSvc start= demand`
+- 万一ブートのたびに BSOD する場合は、セーフモード (ドライバは読み込まれない) で起動して
+  `sc config ProcLog start= demand` と `sc config ProcLogSvc start= demand`
 
 ### DB スキーマ
 
@@ -218,7 +219,8 @@ DB は読み取り専用で開くので、サービスが動いたままでよ�
 
 DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だけが出る。
 
-> ドライバは手動開始 (`start= demand`)。サービス ProcLogSvc の開始時に依存関係で一緒に開始される。
+> インストーラー版のドライバはシステム開始 (`start= system`)。開発用に `sc create` で作った場合は手動開始で、
+> サービス ProcLogSvc の開始時に依存関係で一緒に開始される。
 > コンソールのアプリが `\\.\ProcLog` を開いている間に `sc stop` すると `STOP_PENDING` になり、終了時にアンロードされる。
 > ProcLogSvc の実行中は依存関係により `sc stop ProcLog` が拒否される (先にサービスを止める)。
 

@@ -33,7 +33,7 @@ proclog_driver.sys
 [ProcLog.Service]
 DisplayName      = %ServiceDesc%
 ServiceType      = 2 ; SERVICE_FILE_SYSTEM_DRIVER
-StartType        = 3 ; SERVICE_DEMAND_START (manual, avoids boot-time BSOD loops)
+StartType        = 1 ; SERVICE_SYSTEM_START (record from early boot; not loaded in Safe Mode)
 ErrorControl     = 1 ; SERVICE_ERROR_NORMAL
 ServiceBinary    = %13%\proclog_driver.sys
 LoadOrderGroup   = "FSFilter Activity Monitor"
