@@ -5,18 +5,25 @@
 //!   LACNIC / AFRINIC) の RDAP。一覧は IANA の指定 (max-age=86400) に合わせて 24 時間ごとに読み直す
 //! - 2 秒に 1 回、24 時間に決めた回数まで。429 / 403 が返ったら 1 時間止める
 //! - 結果の `raw` はネットワークの項目と組織の名前だけで、担当者の名前・メール・電話・住所や自由記述は捨てる
+//! - 回数と停止は、このマシンのサービスとビューア (いくつ開いていても) で 1 つのファイル
+//!   (`%ProgramData%\xtrace\rdap-usage.txt`) を鍵を掛けて読み書きして共有する。書けなければ問い合わせない
 
 use std::{
-    collections::VecDeque,
+    fs::{File, OpenOptions},
+    io::{Read, Seek, Write},
     net::IpAddr,
-    time::{Duration, Instant},
+    path::{Path, PathBuf},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-/// RDAP の問い合わせの間隔 (公開サーバーに負担を掛けない)
+/// RDAP の問い合わせの間隔 (公開サーバーに負担を掛けない。サービスとビューアで共有)
 pub const INTERVAL: Duration = Duration::from_secs(2);
-/// 24 時間に RDAP を問い合わせる上限 (サービス)。RIPE NCC は個人情報を含む応答を 1 つの IP から 1 日 1,000 件までに
-/// していて、超えるとその日は止められる (繰り返すと恒久的に)。同じ回線の後ろの他のマシンの分も考えて半分にする
+/// このマシンから 24 時間に RDAP を問い合わせる上限 (サービスとビューアの合計)。RIPE NCC は個人情報を含む応答を
+/// 1 つの IP から 1 日 1,000 件までにしていて、超えるとその日は止められる (繰り返すと恒久的に)。
+/// 同じ回線の後ろの他のマシンの分も考えて半分にする
 pub const DAILY_MAX: usize = 500;
+/// そのうちビューアから問い合わせてよい数 (サービスの分を残す)
+pub const VIEWER_DAILY_MAX: usize = 100;
 /// 429 (多すぎ) / 403 (止められた) が返ったら、しばらく問い合わせない
 pub const PAUSE: Duration = Duration::from_secs(3600);
 /// IANA の RDAP の一覧 (RFC 9224 の bootstrap)。どのアドレスをどの RIR の RDAP が持つか
@@ -28,14 +35,40 @@ const IANA_BOOTSTRAP: [(&str, bool); 2] = [
 /// / 読めなかった時に読み直すまでの時間
 const BOOTSTRAP_AGAIN: Duration = Duration::from_secs(24 * 3600);
 const BOOTSTRAP_RETRY: Duration = Duration::from_secs(3600);
-const DAY: Duration = Duration::from_secs(24 * 3600);
+const DAY_MS: u64 = 24 * 3600 * 1000;
 
 /// FILETIME (UTC, 100ns 単位) の今
 fn filetime_now() -> i64 {
-    let unix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    116_444_736_000_000_000 + (unix.as_nanos() / 100) as i64
+    116_444_736_000_000_000 + (now_ms() as i64) * 10_000
+}
+
+/// UNIX 時刻 (ミリ秒)
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+/// UNIX 時刻 (ミリ秒) を SystemTime に
+pub fn ms_time(ms: u64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_millis(ms)
+}
+
+/// 問い合わせたのは誰か
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    Service,
+    Viewer,
+}
+
+impl Source {
+    fn tag(self) -> &'static str {
+        match self {
+            Source::Service => "svc",
+            Source::Viewer => "viewer",
+        }
+    }
 }
 
 /// 調べなかった理由
@@ -43,76 +76,256 @@ fn filetime_now() -> i64 {
 pub enum Skip {
     /// プライベートなどインターネット上に無いアドレス
     NotGlobal,
-    /// 429 / 403 が返ったので止めている
-    Paused,
-    /// 24 時間の上限に当たった
-    DailyLimit,
+    /// 429 / 403 が返ったので `until` (UNIX ミリ秒) まで止めている
+    Paused { until: u64, status: u32 },
+    /// 24 時間の上限に当たった。`until` (UNIX ミリ秒) に 1 件空く。`viewer` はビューアの分の上限。
+    /// `first` はこの上限に当たったのが今回初めて (通知する)
+    DailyLimit {
+        until: u64,
+        max: usize,
+        viewer: bool,
+        first: bool,
+    },
     /// IANA の一覧が読めない、または一覧にアドレスを持つ RDAP が無い
     NoServer(String),
+    /// 回数を共有するファイルが読み書きできない
+    Usage(String),
 }
 
 impl std::fmt::Display for Skip {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Skip::NotGlobal => write!(f, "not a global address"),
-            Skip::Paused => write!(f, "paused for an hour after HTTP 429/403"),
-            Skip::DailyLimit => write!(f, "limit of lookups per 24 hours reached"),
+            Skip::Paused { status, .. } => {
+                write!(
+                    f,
+                    "paused for an hour after HTTP {status} from an RDAP server"
+                )
+            }
+            Skip::DailyLimit { max, viewer, .. } => write!(
+                f,
+                "limit of {max} RDAP lookups per 24 hours{} reached",
+                if *viewer {
+                    " from viewers"
+                } else {
+                    " on this machine"
+                }
+            ),
             Skip::NoServer(e) => write!(f, "no RDAP server: {e}"),
+            Skip::Usage(e) => write!(f, "cannot record RDAP usage: {e}"),
         }
     }
 }
 
-/// 問い合わせ先・間隔・回数の上限を持って RDAP を問い合わせる
+/// 回数を共有するファイルの中身。1 行 1 件:
+/// `q <ミリ秒> <svc|viewer>` 問い合わせ、`pause <まで> <HTTP>` 停止、`limit <svc|viewer|all>` 上限を通知済み
+#[derive(Default, Debug)]
+struct State {
+    queries: Vec<(u64, Source)>,
+    pause: Option<(u64, u32)>,
+    notified_all: bool,
+    notified_viewer: bool,
+}
+
+impl State {
+    fn parse(s: &str, now: u64) -> Self {
+        let mut st = State::default();
+        for line in s.lines() {
+            let mut w = line.split_whitespace();
+            match (w.next(), w.next(), w.next()) {
+                (Some("q"), Some(t), Some(src)) => {
+                    if let Ok(t) = t.parse::<u64>()
+                        && t + DAY_MS > now
+                    {
+                        let src = if src == "viewer" {
+                            Source::Viewer
+                        } else {
+                            Source::Service
+                        };
+                        st.queries.push((t, src));
+                    }
+                }
+                (Some("pause"), Some(t), Some(status)) => {
+                    if let (Ok(t), Ok(s)) = (t.parse::<u64>(), status.parse::<u32>())
+                        && t > now
+                    {
+                        st.pause = Some((t, s));
+                    }
+                }
+                (Some("limit"), Some("all"), _) => st.notified_all = true,
+                (Some("limit"), Some("viewer"), _) => st.notified_viewer = true,
+                _ => {}
+            }
+        }
+        st.queries.sort_by_key(|q| q.0);
+        st
+    }
+
+    fn render(&self) -> String {
+        let mut s = String::from(
+            "# xtrace: RDAP lookups in the last 24 hours (shared by the service and viewers)\n",
+        );
+        if let Some((t, status)) = self.pause {
+            s += &format!("pause {t} {status}\n");
+        }
+        if self.notified_all {
+            s += "limit all\n";
+        }
+        if self.notified_viewer {
+            s += "limit viewer\n";
+        }
+        for (t, src) in &self.queries {
+            s += &format!("q {t} {}\n", src.tag());
+        }
+        s
+    }
+
+    fn viewer_count(&self) -> usize {
+        self.queries
+            .iter()
+            .filter(|q| q.1 == Source::Viewer)
+            .count()
+    }
+}
+
+/// 回数・停止の今の様子 (ビューアの表示用)
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Status {
+    /// 24 時間以内の問い合わせ (合計 / ビューアから)
+    pub used: usize,
+    pub viewer_used: usize,
+    /// 429 / 403 で止めている (まで, HTTP)
+    pub pause: Option<(u64, u32)>,
+    /// 上限に当たっている (1 件空くのはいつか)
+    pub limited_until: Option<u64>,
+    pub viewer_limited_until: Option<u64>,
+}
+
+/// 回数を共有するファイル (`%ProgramData%\xtrace\rdap-usage.txt`)
+pub fn default_usage_path() -> PathBuf {
+    std::env::var_os("ProgramData")
+        .map_or_else(|| PathBuf::from(r"C:\ProgramData"), PathBuf::from)
+        .join("xtrace")
+        .join("rdap-usage.txt")
+}
+
+/// ファイルに鍵を掛けて読み、`f` で変えて書き戻す
+fn with_state<R>(path: &Path, f: impl FnOnce(&mut State, u64) -> R) -> Result<R, String> {
+    let err = |e: std::io::Error| format!("{}: {e}", path.display());
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(err)?;
+    }
+    let mut file: File = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(err)?;
+    file.lock().map_err(err)?;
+    let mut s = String::new();
+    file.read_to_string(&mut s).map_err(err)?;
+    let now = now_ms();
+    let mut st = State::parse(&s, now);
+    let r = f(&mut st, now);
+    let out = st.render();
+    if out != s {
+        file.rewind().map_err(err)?;
+        file.set_len(0).map_err(err)?;
+        file.write_all(out.as_bytes()).map_err(err)?;
+    }
+    Ok(r)
+}
+
+/// 上限・停止を見て、問い合わせてよければ問い合わせる時刻 (前の問い合わせから 2 秒後) を予約する
+fn reserve(st: &mut State, now: u64, source: Source) -> Result<u64, Skip> {
+    if let Some((until, status)) = st.pause {
+        return Err(Skip::Paused { until, status });
+    }
+    let oldest = |src: Option<Source>| {
+        st.queries
+            .iter()
+            .find(|q| src.is_none_or(|s| q.1 == s))
+            .map_or(now, |q| q.0)
+            + DAY_MS
+    };
+    if st.queries.len() >= DAILY_MAX {
+        let first = !st.notified_all;
+        st.notified_all = true;
+        return Err(Skip::DailyLimit {
+            until: oldest(None),
+            max: DAILY_MAX,
+            viewer: false,
+            first,
+        });
+    }
+    st.notified_all = false;
+    if source == Source::Viewer {
+        if st.viewer_count() >= VIEWER_DAILY_MAX {
+            let first = !st.notified_viewer;
+            st.notified_viewer = true;
+            return Err(Skip::DailyLimit {
+                until: oldest(Some(Source::Viewer)),
+                max: VIEWER_DAILY_MAX,
+                viewer: true,
+                first,
+            });
+        }
+        st.notified_viewer = false;
+    }
+    let at = st
+        .queries
+        .last()
+        .map_or(now, |q| (q.0 + INTERVAL.as_millis() as u64).max(now));
+    st.queries.push((at, source));
+    Ok(at)
+}
+
+/// 問い合わせ先と、回数を共有するファイルを持って RDAP を問い合わせる
 pub struct Client {
     server: RdapServer,
-    daily_max: usize,
-    last: Option<Instant>,
-    /// 24 時間以内に問い合わせた時刻
-    times: VecDeque<Instant>,
-    pause: Option<Instant>,
+    source: Source,
+    usage: PathBuf,
     bootstrap: Option<Bootstrap>,
     /// 一覧を読んだ (読もうとした) 時刻と、読めたか
     bootstrap_at: Option<(Instant, bool, String)>,
 }
 
 impl Client {
-    pub fn new(server: RdapServer, daily_max: usize) -> Self {
+    pub fn new(server: RdapServer, source: Source) -> Self {
+        Self::with_usage(server, source, default_usage_path())
+    }
+
+    pub fn with_usage(server: RdapServer, source: Source, usage: PathBuf) -> Self {
         Self {
             server,
-            daily_max,
-            last: None,
-            times: VecDeque::new(),
-            pause: None,
+            source,
+            usage,
             bootstrap: None,
             bootstrap_at: None,
         }
     }
 
-    /// 24 時間以内に問い合わせた回数と上限
-    pub fn used(&mut self) -> (usize, usize) {
-        self.expire();
-        (self.times.len(), self.daily_max)
+    /// 回数・停止の今の様子
+    pub fn status(&self) -> Result<Status, String> {
+        status(&self.usage)
     }
 
-    fn expire(&mut self) {
-        while self.times.front().is_some_and(|t| t.elapsed() >= DAY) {
-            self.times.pop_front();
-        }
-    }
-
-    /// 問い合わせられるか (上限・停止中・アドレスの種類)。問い合わせはしない
-    pub fn check(&mut self, addr: IpAddr) -> Result<(), Skip> {
+    /// 問い合わせられるか (アドレスの種類・停止中・上限)。問い合わせず、回数も数えない
+    pub fn check(&self, addr: IpAddr) -> Result<(), Skip> {
         if !is_global(addr) {
             return Err(Skip::NotGlobal);
         }
-        if self.pause.is_some_and(|t| Instant::now() < t) {
-            return Err(Skip::Paused);
-        }
-        self.expire();
-        if self.times.len() >= self.daily_max {
-            return Err(Skip::DailyLimit);
-        }
-        Ok(())
+        let source = self.source;
+        with_state(&self.usage, |st, now| {
+            // 予約はせずに確かめる (通知済みの印は付ける)
+            let r = reserve(st, now, source).map(|_| ());
+            if r.is_ok() {
+                st.queries.pop();
+            }
+            r
+        })
+        .map_err(Skip::Usage)?
     }
 
     /// RDAP の URL。IANA の一覧が古ければ読み直す
@@ -153,26 +366,57 @@ impl Client {
         }
     }
 
-    /// 調べる。前の問い合わせから 2 秒たっていなければ待つ。429 / 403 が返ったら 1 時間止める
-    /// (結果はそのまま返すので、呼んだ側で `status` を見て記録する)
+    /// 調べる。回数をファイルに予約し、前の問い合わせ (他のプロセスのものも) から 2 秒たっていなければ待つ。
+    /// 429 / 403 が返ったら、このマシンの問い合わせを 1 時間止める
+    /// (結果はそのまま返すので、呼んだ側で `status` を見て記録・通知する)
     pub fn lookup(&mut self, addr: IpAddr) -> Result<RdapResult, Skip> {
         let addr = canonical_ip(addr);
         self.check(addr)?;
         let url = self.url(addr)?;
-        self.times.push_back(Instant::now());
-        if let Some(t) = self.last {
-            let wait = INTERVAL.saturating_sub(t.elapsed());
-            if !wait.is_zero() {
-                std::thread::sleep(wait);
-            }
+        let source = self.source;
+        let at =
+            with_state(&self.usage, |st, now| reserve(st, now, source)).map_err(Skip::Usage)??;
+        let wait = at.saturating_sub(now_ms());
+        if wait > 0 {
+            std::thread::sleep(Duration::from_millis(wait));
         }
-        self.last = Some(Instant::now());
         let r = rdap(&url, addr);
         if r.status == 429 || r.status == 403 {
-            self.pause = Some(Instant::now() + PAUSE);
+            let until = now_ms() + PAUSE.as_millis() as u64;
+            let status = r.status;
+            with_state(&self.usage, |st, _| st.pause = Some((until, status)))
+                .map_err(Skip::Usage)?;
         }
         Ok(r)
     }
+}
+
+/// 回数・停止の今の様子 (ファイルを読むだけ。無ければ 0 件)
+pub fn status(path: &Path) -> Result<Status, String> {
+    let s = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let st = State::parse(&s, now_ms());
+    let viewer_used = st.viewer_count();
+    let oldest = |src: Option<Source>| {
+        st.queries
+            .iter()
+            .find(|q| src.is_none_or(|s| q.1 == s))
+            .map(|q| q.0 + DAY_MS)
+    };
+    Ok(Status {
+        used: st.queries.len(),
+        viewer_used,
+        pause: st.pause,
+        limited_until: (st.queries.len() >= DAILY_MAX)
+            .then(|| oldest(None))
+            .flatten(),
+        viewer_limited_until: (viewer_used >= VIEWER_DAILY_MAX)
+            .then(|| oldest(Some(Source::Viewer)))
+            .flatten(),
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -691,33 +935,172 @@ mod tests {
         assert!(!r.raw.contains("Hanako"));
     }
 
+    fn temp_usage(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "xtrace-rdap-test-{}-{name}.txt",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&p);
+        p
+    }
+
     /// 本物の RDAP に問い合わせる (ネットにつながっている時に `cargo test -p xtrace-rdap -- --ignored`)
     #[test]
     #[ignore]
     fn live_lookup() {
-        let mut c = Client::new(RdapServer::Iana, 3);
+        let usage = temp_usage("live");
+        let mut c = Client::with_usage(RdapServer::Iana, Source::Viewer, usage.clone());
         assert_eq!(c.lookup("10.0.0.1".parse().unwrap()), Err(Skip::NotGlobal));
-        for (a, host, org) in [
+        // 別のプロセスのつもりのもう 1 つ。間隔はファイルで共有する
+        let mut other = Client::with_usage(RdapServer::Iana, Source::Service, usage.clone());
+        let t0 = Instant::now();
+        for (i, (a, host, org)) in [
             ("1.1.1.1", "rdap.apnic.net", "APNIC"),
             ("193.0.6.139", "rdap.db.ripe.net", "RIPE"),
             ("8.8.8.8", "rdap.arin.net", "Google"),
-        ] {
-            let t = Instant::now();
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let c = if i == 1 { &mut other } else { &mut c };
             let r = c.lookup(a.parse().unwrap()).unwrap();
-            println!(
-                "{a} {:?} {}
-{}",
-                t.elapsed(),
-                r.url,
-                r.summary()
-            );
+            println!("{a} {:?} {}\n{}", t0.elapsed(), r.url, r.summary());
             assert_eq!(r.status, 200);
             assert!(r.url.contains(host), "{}", r.url);
             assert!(r.org.as_deref().unwrap_or("").contains(org), "{:?}", r.org);
             assert!(!r.raw.contains("vcard") && !r.raw.contains('@'));
         }
-        assert_eq!(c.used(), (3, 3));
-        assert_eq!(c.lookup("9.9.9.9".parse().unwrap()), Err(Skip::DailyLimit));
+        // 3 件で少なくとも 2 秒 × 2
+        assert!(t0.elapsed() >= Duration::from_millis(3900));
+        let s = status(&usage).unwrap();
+        assert_eq!((s.used, s.viewer_used), (3, 2));
+        let _ = std::fs::remove_file(&usage);
+    }
+
+    #[test]
+    fn shared_limits() {
+        let usage = temp_usage("limits");
+        let now = now_ms();
+        // ビューアの上限ちょうどまで入れる (間隔は 2 秒ずつ)
+        with_state(&usage, |st, now| {
+            for i in 0..VIEWER_DAILY_MAX as u64 {
+                st.queries
+                    .push((now - DAY_MS / 2 + i * 2000, Source::Viewer));
+            }
+        })
+        .unwrap();
+        let v = Client::with_usage(RdapServer::Iana, Source::Viewer, usage.clone());
+        let s = Client::with_usage(RdapServer::Iana, Source::Service, usage.clone());
+        let a: IpAddr = "8.8.8.8".parse().unwrap();
+        // ビューアは上限。最初だけ first
+        match v.check(a) {
+            Err(Skip::DailyLimit {
+                viewer: true,
+                first: true,
+                max,
+                ..
+            }) => {
+                assert_eq!(max, VIEWER_DAILY_MAX)
+            }
+            r => panic!("{r:?}"),
+        }
+        assert!(matches!(
+            v.check(a),
+            Err(Skip::DailyLimit { first: false, .. })
+        ));
+        // サービスはまだ問い合わせられる
+        assert_eq!(s.check(a), Ok(()));
+        // 合計の上限まで入れるとサービスも止まる
+        with_state(&usage, |st, now| {
+            for i in 0..(DAILY_MAX - VIEWER_DAILY_MAX) as u64 {
+                st.queries.push((now - DAY_MS / 4 + i, Source::Service));
+            }
+            st.queries.sort_by_key(|q| q.0);
+        })
+        .unwrap();
+        match s.check(a) {
+            Err(Skip::DailyLimit {
+                viewer: false,
+                first: true,
+                until,
+                ..
+            }) => {
+                // 一番古いものから 24 時間後に空く
+                assert!(
+                    until > now + DAY_MS / 2 - 1000 && until < now + DAY_MS / 2 + 5000,
+                    "{until}"
+                );
+            }
+            r => panic!("{r:?}"),
+        }
+        let st = status(&usage).unwrap();
+        assert_eq!((st.used, st.viewer_used), (DAILY_MAX, VIEWER_DAILY_MAX));
+        assert!(st.limited_until.is_some() && st.viewer_limited_until.is_some());
+        // 24 時間より古いものは数えない
+        with_state(&usage, |st, now| {
+            st.queries.clear();
+            st.queries.push((now - DAY_MS - 1, Source::Viewer));
+        })
+        .unwrap();
+        assert_eq!(status(&usage).unwrap().used, 0);
+        // 上限から下がったら、次に当たった時にまた通知する
+        assert_eq!(s.check(a), Ok(()));
+        let _ = std::fs::remove_file(&usage);
+    }
+
+    /// 同時に予約しても (別々にファイルを開く = 別のプロセスと同じ) 数え漏れや同じ時刻が無い
+    #[test]
+    fn concurrent_reservations() {
+        let usage = temp_usage("concurrent");
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let usage = usage.clone();
+                std::thread::spawn(move || {
+                    let src = if i % 2 == 0 {
+                        Source::Service
+                    } else {
+                        Source::Viewer
+                    };
+                    for _ in 0..10 {
+                        with_state(&usage, |st, now| reserve(st, now, src).unwrap()).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let st = with_state(&usage, |st, _| st.queries.clone()).unwrap();
+        assert_eq!(st.len(), 80);
+        for w in st.windows(2) {
+            assert!(w[1].0 - w[0].0 >= INTERVAL.as_millis() as u64);
+        }
+        let _ = std::fs::remove_file(&usage);
+    }
+
+    #[test]
+    fn shared_interval_and_pause() {
+        let usage = temp_usage("pause");
+        // 予約は前の問い合わせ (どのプロセスのものでも) の 2 秒後
+        let (a, b) = with_state(&usage, |st, now| {
+            let a = reserve(st, now, Source::Service).unwrap();
+            let b = reserve(st, now, Source::Viewer).unwrap();
+            (a, b)
+        })
+        .unwrap();
+        assert_eq!(b - a, INTERVAL.as_millis() as u64);
+        // 停止中は誰も問い合わせない
+        with_state(&usage, |st, now| st.pause = Some((now + 60_000, 429))).unwrap();
+        let c = Client::with_usage(RdapServer::Iana, Source::Viewer, usage.clone());
+        assert!(matches!(
+            c.check("8.8.8.8".parse().unwrap()),
+            Err(Skip::Paused { status: 429, .. })
+        ));
+        assert_eq!(status(&usage).unwrap().pause.map(|p| p.1), Some(429));
+        // 期限が過ぎた停止は消える
+        with_state(&usage, |st, now| st.pause = Some((now - 1, 429))).unwrap();
+        assert_eq!(status(&usage).unwrap().pause, None);
+        let _ = std::fs::remove_file(&usage);
     }
 
     #[test]

@@ -129,9 +129,8 @@ fn lookup_loop(
     let mut rdap = opts
         .rdap
         .clone()
-        .map(|s| xtrace_rdap::Client::new(s, xtrace_rdap::DAILY_MAX));
-    // 上限に当たったことを記録したか / 最後に記録した調べなかった理由
-    let mut cap_logged = false;
+        .map(|s| xtrace_rdap::Client::new(s, xtrace_rdap::Source::Service));
+    // 最後に記録した調べなかった理由 (同じものを繰り返し記録しない)
     let mut last_skip = String::new();
     let mut id: u16 = (std::process::id() as u16) ^ (filetime_now() as u16);
 
@@ -211,41 +210,56 @@ fn lookup_loop(
                     continue;
                 }
                 // 上限・停止中なら調べない (次にそのアドレスと通信した時に調べる)
-                match client.check(addr) {
-                    Ok(()) => cap_logged = false,
-                    Err(Skip::DailyLimit) => {
-                        if !cap_logged {
-                            crate::log!(
-                                "network: RDAP limit of {} lookups per 24 hours reached; skipping until older lookups expire",
-                                xtrace_rdap::DAILY_MAX
-                            );
-                            cap_logged = true;
-                        }
-                        continue;
-                    }
-                    Err(_) => continue,
-                }
-                seen_rdap.insert(addr, Instant::now());
                 let r = match client.lookup(addr) {
                     Ok(r) => r,
                     Err(e) => {
-                        let e = e.to_string();
-                        if e != last_skip {
-                            crate::log!("network: RDAP lookup of {addr} skipped: {e}");
-                            last_skip = e;
+                        match &e {
+                            Skip::NotGlobal | Skip::Paused { .. } => {}
+                            Skip::DailyLimit { until, first, .. } => {
+                                if *first {
+                                    crate::log!(
+                                        "network: {e}; not looking up owners until {}",
+                                        crate::notify::local_time_ms(*until)
+                                    );
+                                    crate::notify::desktop(&format!(
+                                        "このマシンから RDAP への問い合わせが 24 時間の上限 ({} 回) に達しました。\n\
+                                         {} まで、通信相手の IP アドレスの持ち主を調べません。\n\
+                                         (サービスとビューアの合計。RIPE NCC の 1 日 1,000 件の上限に掛からないようにしています)",
+                                        xtrace_rdap::DAILY_MAX,
+                                        crate::notify::local_time_ms(*until)
+                                    ));
+                                }
+                            }
+                            Skip::NoServer(_) | Skip::Usage(_) => {
+                                let e = e.to_string();
+                                if e != last_skip {
+                                    crate::log!("network: RDAP lookup of {addr} skipped: {e}");
+                                    last_skip = e;
+                                }
+                            }
                         }
                         continue;
                     }
                 };
+                seen_rdap.insert(addr, Instant::now());
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
                 if r.status == 429 || r.status == 403 {
+                    let until = crate::notify::local_time_ms(
+                        crate::notify::now_ms() + xtrace_rdap::PAUSE.as_millis() as u64,
+                    );
                     crate::log!(
-                        "network: RDAP returned HTTP {} for {}; pausing RDAP lookups for an hour",
+                        "network: RDAP returned HTTP {} for {}; pausing RDAP lookups on this machine until {until}",
                         r.status,
                         r.url
                     );
+                    crate::notify::desktop(&format!(
+                        "RDAP サーバーから HTTP {} が返りました ({})。\n\
+                         問い合わせが多すぎるか、このマシンからの問い合わせが止められています。\n\
+                         {until} まで、このマシンからの RDAP の問い合わせ (サービスとビューア) を止めます。",
+                        r.status, r.url
+                    ));
                     // 止められている間の結果なので、後でもう一度調べる
                     seen_rdap.remove(&addr);
                 }

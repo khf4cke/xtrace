@@ -11,6 +11,7 @@ mod filedb;
 mod imagedb;
 mod log;
 mod netdb;
+mod notify;
 mod peers;
 mod recorder;
 mod regdb;

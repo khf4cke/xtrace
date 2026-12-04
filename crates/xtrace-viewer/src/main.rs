@@ -118,8 +118,6 @@ enum ListMode {
     Timeline,
 }
 
-/// ビューアから 24 時間に RDAP を問い合わせる上限 (サービスの 500 回と合わせても RIPE NCC の 1 日 1,000 件より下)
-const VIEWER_RDAP_DAILY_MAX: usize = 100;
 /// その場で調べた RDAP の結果 (相手, アドレス, 結果。調べ中は None)
 type RdapLive = (String, String, Option<Result<String, String>>);
 type RdapLive3 = (String, String, Result<String, String>);
@@ -185,6 +183,8 @@ struct App {
     rdap_live: Vec<RdapLive>,
     rdap_tx: Sender<RdapLive3>,
     rdap_rx: Receiver<RdapLive3>,
+    /// RDAP の回数・停止 (サービスとビューアで共有するファイルを 5 秒ごとに読む)
+    rdap_status: Option<(std::time::Instant, Result<xtrace_rdap::Status, String>)>,
 }
 
 impl App {
@@ -229,8 +229,9 @@ impl App {
             peer_rx: None,
             rdap: Arc::new(Mutex::new(xtrace_rdap::Client::new(
                 xtrace_rdap::RdapServer::Iana,
-                VIEWER_RDAP_DAILY_MAX,
+                xtrace_rdap::Source::Viewer,
             ))),
+            rdap_status: None,
             rdap_live: Vec::new(),
             rdap_tx,
             rdap_rx,
@@ -297,6 +298,18 @@ impl App {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        // RDAP の回数・停止 (サービスとビューアで共有)。5 秒ごとに読み、上限・停止を画面の上に出す
+        if self
+            .rdap_status
+            .as_ref()
+            .is_none_or(|(t, _)| t.elapsed() > std::time::Duration::from_secs(5))
+        {
+            self.rdap_status = Some((
+                std::time::Instant::now(),
+                xtrace_rdap::status(&xtrace_rdap::default_usage_path()),
+            ));
+        }
+        ctx.request_repaint_after(std::time::Duration::from_secs(5));
         if let Some(rx) = &self.loading
             && let Ok(snap) = rx.try_recv()
         {
@@ -362,6 +375,7 @@ impl App {
                 .find(|e| e.0 == t && e.1 == a && e.2.is_none())
             {
                 e.2 = Some(r);
+                self.rdap_status = None;
             }
         }
         if let Some(rx) = &self.peer_rx
@@ -1237,7 +1251,7 @@ impl App {
             let r = client
                 .lock()
                 .map_err(|_| "RDAP client is broken".to_string())
-                .and_then(|mut c| c.lookup(ip).map_err(|e| e.to_string()))
+                .and_then(|mut c| c.lookup(ip).map_err(|e| skip_text(&e)))
                 .map(|r| {
                     format!(
                         ";; owner of {addr} (RDAP now from the viewer, not saved; HTTP {}, {})\n{}",
@@ -1319,9 +1333,19 @@ impl App {
                         ask = Some(a.clone());
                     }
                 }
-                if let Ok(mut c) = self.rdap.try_lock() {
-                    let (used, max) = c.used();
-                    ui.label(RichText::new(format!("(24 時間で {used} / {max} 回)")).small().weak());
+                if let Some((_, Ok(s))) = &self.rdap_status {
+                    ui.label(
+                        RichText::new(format!(
+                            "(24 時間で このマシン {} / {} 回、ビューアから {} / {} 回)",
+                            s.used,
+                            xtrace_rdap::DAILY_MAX,
+                            s.viewer_used,
+                            xtrace_rdap::VIEWER_DAILY_MAX
+                        ))
+                        .small()
+                        .weak(),
+                    )
+                    .on_hover_text("サービスと、開いているすべてのビューアの合計");
                 }
                 if self.rdap_live.iter().any(|e| e.2.is_none()) {
                     ui.spinner();
@@ -1881,6 +1905,17 @@ impl eframe::App for App {
             self.top_bar(ui);
             ui.add_space(2.0);
         });
+        if let Some(msg) = self.rdap_banner() {
+            egui::Panel::top("rdap-banner").show(ui, |ui| {
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    let c = ui.visuals().warn_fg_color;
+                    ui.label(RichText::new("⚠ RDAP").strong().color(c));
+                    ui.label(RichText::new(msg).color(c));
+                });
+                ui.add_space(2.0);
+            });
+        }
         egui::Panel::left("tree")
             .resizable(true)
             .default_size(380.0)
@@ -1888,4 +1923,88 @@ impl eframe::App for App {
             .show(ui, |ui| self.tree(ui));
         egui::CentralPanel::default().show(ui, |ui| self.central(ui));
     }
+}
+
+impl App {
+    /// RDAP の上限・停止を知らせる文 (サービスとビューアで共有するファイルから)
+    fn rdap_banner(&self) -> Option<String> {
+        let Some((_, Ok(s))) = &self.rdap_status else {
+            return None;
+        };
+        if let Some((until, status)) = s.pause {
+            return Some(format!(
+                "RDAP サーバーから HTTP {status} が返ったため (問い合わせが多すぎるか、止められた)、{} まで\
+                 このマシンからの RDAP の問い合わせを止めています (サービス・ビューアとも)",
+                local_time_ms(until)
+            ));
+        }
+        if let Some(u) = s.limited_until {
+            return Some(format!(
+                "このマシンから RDAP への問い合わせが 24 時間の上限 ({} 回) に達しました。{} まで\
+                 通信相手の持ち主を調べません (サービス・ビューアとも)",
+                xtrace_rdap::DAILY_MAX,
+                local_time_ms(u)
+            ));
+        }
+        s.viewer_limited_until.map(|u| {
+            format!(
+                "ビューアからの RDAP の問い合わせが 24 時間の上限 ({} 回) に達しました。{} まで\
+                 ビューアからは調べられません (サービスは続けます)",
+                xtrace_rdap::VIEWER_DAILY_MAX,
+                local_time_ms(u)
+            )
+        })
+    }
+}
+
+/// RDAP を問い合わせなかった理由
+fn skip_text(e: &xtrace_rdap::Skip) -> String {
+    use xtrace_rdap::Skip;
+    match e {
+        Skip::NotGlobal => "RDAP に登録されていないアドレス".into(),
+        Skip::Paused { until, status } => format!(
+            "RDAP サーバーから HTTP {status} が返ったため、{} まで止めています",
+            local_time_ms(*until)
+        ),
+        Skip::DailyLimit {
+            until, max, viewer, ..
+        } => format!(
+            "{} 24 時間の上限 ({max} 回) に達しました。{} に 1 回分空きます",
+            if *viewer {
+                "ビューアからの"
+            } else {
+                "このマシンの (サービスとビューアの合計)"
+            },
+            local_time_ms(*until)
+        ),
+        Skip::NoServer(e) => format!("問い合わせ先が分かりません: {e}"),
+        Skip::Usage(e) => format!(
+            "回数を記録するファイルに書けないので問い合わせません (管理者として実行してください): {e}"
+        ),
+    }
+}
+
+/// UNIX 時刻 (ミリ秒) をローカル時刻 `MM-DD HH:MM` にする
+fn local_time_ms(ms: u64) -> String {
+    use windows_sys::Win32::{
+        Foundation::{FILETIME, SYSTEMTIME},
+        Storage::FileSystem::FileTimeToLocalFileTime,
+        System::Time::FileTimeToSystemTime,
+    };
+    let ft = 116_444_736_000_000_000u64 + ms * 10_000;
+    let utc = FILETIME {
+        dwLowDateTime: ft as u32,
+        dwHighDateTime: (ft >> 32) as u32,
+    };
+    let mut local: FILETIME = unsafe { std::mem::zeroed() };
+    let mut st: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    if unsafe { FileTimeToLocalFileTime(&utc, &mut local) } == 0
+        || unsafe { FileTimeToSystemTime(&local, &mut st) } == 0
+    {
+        return ms.to_string();
+    }
+    format!(
+        "{:02}-{:02} {:02}:{:02}",
+        st.wMonth, st.wDay, st.wHour, st.wMinute
+    )
 }
