@@ -17,9 +17,9 @@ use windows_sys::Win32::{
 };
 use xtrace_common::{
     FileEvent, IOCTL_XTRACE_READ_EVENTS, IOCTL_XTRACE_READ_FILE_EVENTS,
-    IOCTL_XTRACE_READ_IMAGE_EVENTS, IOCTL_XTRACE_READ_REG_EVENTS, IOCTL_XTRACE_REGISTER_EVENT,
-    ImageEvent, PROTOCOL_VERSION, ProcessEvent, REG_MAX_RECORD, ReadEventsHeader, RegEventHeader,
-    USER_DEVICE_PATH,
+    IOCTL_XTRACE_READ_IMAGE_EVENTS, IOCTL_XTRACE_READ_NET_EVENTS, IOCTL_XTRACE_READ_REG_EVENTS,
+    IOCTL_XTRACE_REGISTER_EVENT, ImageEvent, NetEvent, PROTOCOL_VERSION, ProcessEvent,
+    REG_MAX_RECORD, ReadEventsHeader, RegEventHeader, USER_DEVICE_PATH,
 };
 
 /// 所有権付きの HANDLE
@@ -115,6 +115,14 @@ impl Device {
         buf: &'a mut EventBuffer<ImageEvent>,
     ) -> io::Result<(ReadEventsHeader, &'a [ImageEvent])> {
         self.read(IOCTL_XTRACE_READ_IMAGE_EVENTS, buf)
+    }
+
+    /// 溜まっているネットワークイベントを `buf` に入るだけ取り出す
+    pub fn read_net_events<'a>(
+        &self,
+        buf: &'a mut EventBuffer<NetEvent>,
+    ) -> io::Result<(ReadEventsHeader, &'a [NetEvent])> {
+        self.read(IOCTL_XTRACE_READ_NET_EVENTS, buf)
     }
 
     /// 溜まっているレジストリ操作レコードを `buf` に入るだけ取り出す

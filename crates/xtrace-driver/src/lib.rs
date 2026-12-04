@@ -6,7 +6,9 @@
 mod fileops;
 mod flt;
 mod imageops;
+mod netops;
 mod regops;
+mod wfp_sys;
 
 #[cfg(not(test))]
 extern crate wdk_panic;
@@ -41,9 +43,9 @@ use wdk_sys::{
 };
 use xtrace_common::{
     EventKind, IOCTL_XTRACE_READ_EVENTS, IOCTL_XTRACE_READ_FILE_EVENTS,
-    IOCTL_XTRACE_READ_IMAGE_EVENTS, IOCTL_XTRACE_READ_REG_EVENTS, IOCTL_XTRACE_REGISTER_EVENT,
-    MAX_COMMAND_LINE, MAX_IMAGE_PATH, MAX_SID, PROTOCOL_VERSION, ProcessEvent, ReadEventsHeader,
-    TOKEN_ELEVATED, TOKEN_INFO_VALID,
+    IOCTL_XTRACE_READ_IMAGE_EVENTS, IOCTL_XTRACE_READ_NET_EVENTS, IOCTL_XTRACE_READ_REG_EVENTS,
+    IOCTL_XTRACE_REGISTER_EVENT, MAX_COMMAND_LINE, MAX_IMAGE_PATH, MAX_SID, PROTOCOL_VERSION,
+    ProcessEvent, ReadEventsHeader, TOKEN_ELEVATED, TOKEN_INFO_VALID,
 };
 
 const TRUE: BOOLEAN = 1;
@@ -453,6 +455,7 @@ unsafe extern "C" fn dispatch_device_control(_dev: *mut DEVICE_OBJECT, irp: *mut
         IOCTL_XTRACE_READ_FILE_EVENTS => unsafe { fileops::ioctl_read(buf, out_len) },
         IOCTL_XTRACE_READ_REG_EVENTS => unsafe { regops::ioctl_read((*irp).MdlAddress, out_len) },
         IOCTL_XTRACE_READ_IMAGE_EVENTS => unsafe { imageops::ioctl_read(buf, out_len) },
+        IOCTL_XTRACE_READ_NET_EVENTS => unsafe { netops::ioctl_read(buf, out_len) },
         _ => (STATUS_INVALID_DEVICE_REQUEST, 0),
     };
     unsafe { complete(irp, status, info) }
@@ -546,6 +549,8 @@ unsafe fn ioctl_read_events(buf: PVOID, out_len: usize) -> (NTSTATUS, usize) {
 unsafe fn teardown() {
     let st = state();
     unsafe {
+        // WFP のフィルタ・コールアウトの解除とリング解放 (コールアウトはデバイスを使うので先に)
+        netops::free();
         // イメージ読み込み通知の解除とリング解放
         imageops::free();
         // レジストリコールバックの解除 (実行中のコールバックの完了を待つ) とリング解放
@@ -720,6 +725,18 @@ unsafe fn init(driver: &mut DRIVER_OBJECT) -> NTSTATUS {
         let status = imageops::init();
         if status != STATUS_SUCCESS {
             return status;
+        }
+
+        // ネットワーク通信の捕捉 (WFP)。失敗してもネットワーク以外の記録は続ける
+        let status = netops::init((*st).device.cast());
+        if status != STATUS_SUCCESS {
+            DbgPrint(
+                c"[xtrace] network capture disabled 0x%08x
+"
+                .as_ptr(),
+                status,
+            );
+            netops::free();
         }
     }
     STATUS_SUCCESS

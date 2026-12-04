@@ -10,8 +10,9 @@ use std::{
 use xtrace_common::{
     EventKind, FILE_FLAG_DELETE_CLEARED, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_DIRECTORY,
     FILE_FLAG_HAS_FILE_ID, FILE_FLAG_MAPPED_WRITE, FileEvent, FileOp, IMAGE_PROP_SYSTEM_MODE,
-    ImageEvent, ProcessEvent, REG_FLAG_DATA_TRUNCATED, REG_FLAG_HAS_OLD, REG_FLAG_UNREADABLE,
-    REG_FLAG_WITH_KEY, RegOp, TOKEN_ELEVATED,
+    ImageEvent, NET_DIR_INBOUND, NET_FLAG_LOOPBACK, NET_FLAG_NO_PID, NetEvent, ProcessEvent,
+    REG_FLAG_DATA_TRUNCATED, REG_FLAG_HAS_OLD, REG_FLAG_UNREADABLE, REG_FLAG_WITH_KEY, RegOp,
+    TOKEN_ELEVATED,
 };
 
 use windows_sys::Win32::System::Threading::{
@@ -53,6 +54,8 @@ pub struct RunOptions {
     pub image_db: Option<PathBuf>,
     /// images.db の保持日数 (0 なら消さない)
     pub image_retention_days: u32,
+    /// ネットワーク通信を表示する。値は行の絞り込み (部分一致、大小無視。空なら全部)
+    pub net_events: Option<String>,
 }
 
 impl RunOptions {
@@ -66,6 +69,10 @@ impl RunOptions {
 
     fn reads_images(&self) -> bool {
         self.image_events.is_some() || self.image_db.is_some()
+    }
+
+    fn reads_net(&self) -> bool {
+        self.net_events.is_some()
     }
 }
 
@@ -120,6 +127,10 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
     let mut image_buf = device::EventBuffer::new(256);
     let mut image_stats = ImageStats::default();
     let mut image_pending = false;
+    let mut net_buf = device::EventBuffer::new(512);
+    let mut net_stats = NetStats::default();
+    // 古いドライバなどで読めなければ以後は読まない
+    let mut net_enabled = opts.reads_net();
     let mut last_dropped = None::<u64>;
     let mut total = 0u64;
     let mut result = Ok(());
@@ -232,6 +243,22 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
                 }
             }
         }
+        if net_enabled {
+            let print = opts.net_events.as_deref().filter(|_| opts.print);
+            if let Err(e) = drain_net_events(&device, &mut net_buf, print, &mut net_stats) {
+                log!("read network events failed: {e} (network capture is off)");
+                net_enabled = false;
+            }
+        }
+    }
+    if opts.reads_net() {
+        log!(
+            "network events: flows={} printed={} driver dropped={} (total {})",
+            net_stats.received,
+            net_stats.printed,
+            net_stats.dropped - net_stats.dropped_at_start.unwrap_or(0),
+            net_stats.dropped
+        );
     }
     if opts.reads_images() {
         log!(
@@ -800,4 +827,110 @@ fn print_reg_event(
         other => format!("op={other} {key}"),
     };
     writeln!(out, "{time} pid={:<6} {detail}{status}", h.pid)
+}
+
+#[derive(Default)]
+struct NetStats {
+    received: u64,
+    printed: u64,
+    dropped_at_start: Option<u64>,
+    dropped: u64,
+}
+
+/// ネットワーク用リングを読む (ドライバは通知しないので毎回呼ぶ)。`filter` (None なら表示しない) に合うものを表示する
+fn drain_net_events(
+    device: &Device,
+    buf: &mut device::EventBuffer<NetEvent>,
+    filter: Option<&str>,
+    stats: &mut NetStats,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let filter = filter.map(str::to_lowercase);
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    loop {
+        let (header, events) = device.read_net_events(buf)?;
+        if stats.dropped_at_start.is_none() {
+            stats.dropped_at_start = Some(header.dropped_total);
+            stats.dropped = header.dropped_total;
+        }
+        if header.dropped_total != stats.dropped {
+            log!(
+                "driver dropped {} network events (total {})",
+                header.dropped_total - stats.dropped,
+                header.dropped_total
+            );
+            stats.dropped = header.dropped_total;
+        }
+        for ev in events {
+            stats.received += 1;
+            let Some(filter) = &filter else { continue };
+            let line = format_net_event(ev);
+            if filter.is_empty() || line.to_lowercase().contains(filter) {
+                stats.printed += 1;
+                writeln!(out, "{line}")?;
+            }
+        }
+        if events.len() < buf.capacity() {
+            break;
+        }
+    }
+    out.flush()
+}
+
+/// IP アドレス (ネットワークバイトオーダー) を文字列にする
+pub fn format_addr(version: u8, addr: &[u8; 16]) -> String {
+    if version == 6 {
+        std::net::Ipv6Addr::from(*addr).to_string()
+    } else {
+        std::net::Ipv4Addr::new(addr[0], addr[1], addr[2], addr[3]).to_string()
+    }
+}
+
+/// IP のプロトコル番号の名前
+pub fn protocol_name(p: u8) -> String {
+    match p {
+        1 => "ICMP".into(),
+        6 => "TCP".into(),
+        17 => "UDP".into(),
+        58 => "ICMPv6".into(),
+        _ => format!("proto{p}"),
+    }
+}
+
+fn format_net_event(ev: &NetEvent) -> String {
+    let local = format_addr(ev.ip_version, &ev.local_addr);
+    let remote = format_addr(ev.ip_version, &ev.remote_addr);
+    let (l, r) = if ev.ip_version == 6 {
+        (
+            format!("[{local}]:{}", ev.local_port),
+            format!("[{remote}]:{}", ev.remote_port),
+        )
+    } else {
+        (
+            format!("{local}:{}", ev.local_port),
+            format!("{remote}:{}", ev.remote_port),
+        )
+    };
+    let arrow = if ev.direction == NET_DIR_INBOUND {
+        "<-"
+    } else {
+        "->"
+    };
+    format!(
+        "{} pid={:<6} NET     {:<6} {l} {arrow} {r} flow=0x{:X}{}{}",
+        device::format_filetime(ev.timestamp),
+        ev.pid,
+        protocol_name(ev.protocol),
+        ev.flow_id,
+        if ev.flags & NET_FLAG_LOOPBACK != 0 {
+            " loopback"
+        } else {
+            ""
+        },
+        if ev.flags & NET_FLAG_NO_PID != 0 {
+            " no-pid"
+        } else {
+            ""
+        },
+    )
 }

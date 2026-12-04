@@ -11,7 +11,7 @@ pub const SYMLINK_NAME: &str = r"\DosDevices\XTrace";
 pub const USER_DEVICE_PATH: &str = r"\\.\XTrace";
 
 /// プロトコルのバージョン。構造体レイアウトを変えたら上げる。
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// 文字列フィールドの最大長 (UTF-16 コードユニット数)。超えた分は切り詰める。
 pub const MAX_IMAGE_PATH: usize = 520;
@@ -73,6 +73,15 @@ pub const IOCTL_XTRACE_READ_REG_EVENTS: u32 = ctl_code(
 pub const IOCTL_XTRACE_READ_IMAGE_EVENTS: u32 = ctl_code(
     FILE_DEVICE_UNKNOWN,
     0x804,
+    METHOD_BUFFERED,
+    FILE_READ_ACCESS,
+);
+
+/// 出力: `ReadEventsHeader` に続けて `NetEvent` が `count` 個。
+/// WFP のコールアウトは DISPATCH_LEVEL で動くので Event での通知はせず、サービスが定期的に読む。
+pub const IOCTL_XTRACE_READ_NET_EVENTS: u32 = ctl_code(
+    FILE_DEVICE_UNKNOWN,
+    0x805,
     METHOD_BUFFERED,
     FILE_READ_ACCESS,
 );
@@ -322,6 +331,50 @@ impl ImageEvent {
 
 const _: () = assert!(core::mem::size_of::<ImageEvent>() == 40 + MAX_FILE_PATH * 2);
 const _: () = assert!(core::mem::offset_of!(ImageEvent, path) == 40);
+
+// ---- ネットワークイベント ------------------------------------------------
+
+/// 通信の始まり (WFP の ALE_FLOW_ESTABLISHED。TCP は接続確立、UDP などは最初のパケット)
+pub const NET_KIND_FLOW: u32 = 1;
+
+/// 外向き (このマシンから始めた通信)
+pub const NET_DIR_OUTBOUND: u8 = 0;
+/// 内向き (相手から始めた通信)
+pub const NET_DIR_INBOUND: u8 = 1;
+
+/// ループバック (FWP_CONDITION_FLAG_IS_LOOPBACK)
+pub const NET_FLAG_LOOPBACK: u32 = 1 << 0;
+/// PID が取れなかった
+pub const NET_FLAG_NO_PID: u32 = 1 << 1;
+
+/// 1 ネットワークイベント (固定長)。アドレスはネットワークバイトオーダー (IPv4 は先頭 4 バイト)。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NetEvent {
+    /// FILETIME (UTC)
+    pub timestamp: i64,
+    /// WFP のフローハンドル (同じ通信の後続イベントと対応付ける)
+    pub flow_id: u64,
+    pub pid: u32,
+    /// NET_KIND_*
+    pub kind: u32,
+    /// 4 か 6
+    pub ip_version: u8,
+    /// IP のプロトコル番号 (6 = TCP、17 = UDP、1 = ICMP など)
+    pub protocol: u8,
+    /// NET_DIR_*
+    pub direction: u8,
+    pub _reserved: u8,
+    /// NET_FLAG_*
+    pub flags: u32,
+    pub local_port: u16,
+    pub remote_port: u16,
+    pub _reserved2: u32,
+    pub local_addr: [u8; 16],
+    pub remote_addr: [u8; 16],
+}
+
+const _: () = assert!(core::mem::size_of::<NetEvent>() == 72);
 
 // ---- レジストリ操作イベント ------------------------------------------------
 

@@ -66,6 +66,7 @@ struct Args {
     image_db: Option<PathBuf>,
     no_image_db: bool,
     image_retention_days: Option<u32>,
+    net_events: Option<String>,
 }
 
 fn main() {
@@ -249,6 +250,7 @@ fn main() {
                     image_events: None,
                     image_db,
                     image_retention_days,
+                    net_events: None,
                 };
                 match service::run_dispatcher(opts) {
                     Ok(()) => 0,
@@ -274,6 +276,7 @@ fn main() {
                     image_events: args.image_events.clone(),
                     image_db,
                     image_retention_days,
+                    net_events: args.net_events.clone(),
                 };
                 match recorder::run(&opts, &CONSOLE_STOP) {
                     Ok(()) => 0,
@@ -359,6 +362,7 @@ fn parse_args() -> Args {
         image_db: None,
         no_image_db: false,
         image_retention_days: None,
+        net_events: None,
     };
     match it.peek().map(String::as_str) {
         Some("install") => {
@@ -422,6 +426,12 @@ fn parse_args() -> Args {
                         .and_then(|s| s.parse().ok())
                         .unwrap_or_else(|| usage("--reg-retention-days needs a number")),
                 )
+            }
+            "--net-events" => {
+                args.net_events = Some(match it.peek() {
+                    Some(v) if !v.starts_with("-") => it.next().unwrap_or_default(),
+                    _ => String::new(),
+                })
             }
             "--image-events" => {
                 args.image_events = Some(match it.peek() {
@@ -534,6 +544,9 @@ fn usage(msg: &str) -> ! {
     );
     eprintln!(
         "         --image-events [FILTER]   also print image loads whose path contains FILTER"
+    );
+    eprintln!(
+        "         --net-events [FILTER]     also print network flows whose line contains FILTER (pid, address, port)"
     );
     eprintln!(
         "data dir: {DATA_DIR} (proclog.db, fileops.db, registry.db, images.db, xtrace-svc.log)"
