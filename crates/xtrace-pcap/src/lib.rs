@@ -138,7 +138,9 @@ pub fn parse_ip(p: &[u8]) -> Option<IpInfo> {
             src_port = u16::from_be_bytes([*p.get(pos)?, *p.get(pos + 1)?]);
             dst_port = u16::from_be_bytes([*p.get(pos + 2)?, *p.get(pos + 3)?]);
             pos += if protocol == 6 {
-                ((*p.get(pos + 12)? >> 4) as usize * 4).max(20)
+                // ICMP のエラーの中の元のパケットは先頭 8 バイトしか無いことがある
+                p.get(pos + 12)
+                    .map_or(20, |b| ((b >> 4) as usize * 4).max(20))
             } else {
                 8
             };
@@ -155,6 +157,121 @@ pub fn parse_ip(p: &[u8]) -> Option<IpInfo> {
         dst_port,
         header_len: pos.min(p.len()),
     })
+}
+
+/// packets.flags の「ICMP のエラーで、中の元のパケットから通信に紐付けた」 (xtrace_common::NET_DATA_ICMP_ERROR と同じ値)
+pub const ICMP_ERROR_FLAG: u16 = 1 << 4;
+
+/// ポートを持つプロトコル (TCP / UDP / UDP-Lite / SCTP / DCCP) か。それ以外は WFP のポートの欄に意味が無いか、
+/// ICMP / ICMPv6 では種類 (type) とコード (code) が入る
+pub fn has_ports(protocol: u8) -> bool {
+    matches!(protocol, 6 | 17 | 33 | 132 | 136)
+}
+
+/// IP のプロトコル番号の名前
+pub fn protocol_name(protocol: u8) -> String {
+    match protocol {
+        1 => "ICMP",
+        2 => "IGMP",
+        4 => "IP-in-IP",
+        6 => "TCP",
+        17 => "UDP",
+        41 => "IPv6-in-IPv4",
+        47 => "GRE",
+        50 => "ESP",
+        51 => "AH",
+        58 => "ICMPv6",
+        89 => "OSPF",
+        103 => "PIM",
+        112 => "VRRP",
+        132 => "SCTP",
+        _ => return format!("proto {protocol}"),
+    }
+    .into()
+}
+
+/// ICMP (`v6` なら ICMPv6) の種類とコードの名前
+pub fn icmp_name(v6: bool, t: u8, code: u8) -> String {
+    let unreach4 = |c: u8| match c {
+        0 => "net unreachable",
+        1 => "host unreachable",
+        2 => "protocol unreachable",
+        3 => "port unreachable",
+        4 => "fragmentation needed",
+        9 | 10 | 13 => "administratively prohibited",
+        _ => "destination unreachable",
+    };
+    let unreach6 = |c: u8| match c {
+        0 => "no route",
+        1 => "administratively prohibited",
+        3 => "address unreachable",
+        4 => "port unreachable",
+        5 | 6 => "rejected by policy",
+        _ => "destination unreachable",
+    };
+    let s: String = if v6 {
+        match t {
+            1 => unreach6(code).into(),
+            2 => "packet too big".into(),
+            3 if code == 1 => "fragment reassembly time exceeded".into(),
+            3 => "time exceeded (hop limit)".into(),
+            4 => "parameter problem".into(),
+            128 => "echo request".into(),
+            129 => "echo reply".into(),
+            130..=132 | 143 => "multicast listener".into(),
+            133 => "router solicitation".into(),
+            134 => "router advertisement".into(),
+            135 => "neighbor solicitation".into(),
+            136 => "neighbor advertisement".into(),
+            137 => "redirect".into(),
+            _ => format!("type {t} code {code}"),
+        }
+    } else {
+        match t {
+            0 => "echo reply".into(),
+            3 => unreach4(code).into(),
+            4 => "source quench".into(),
+            5 => "redirect".into(),
+            8 => "echo request".into(),
+            9 => "router advertisement".into(),
+            10 => "router solicitation".into(),
+            11 if code == 1 => "fragment reassembly time exceeded".into(),
+            11 => "time exceeded (TTL)".into(),
+            12 => "parameter problem".into(),
+            13 => "timestamp request".into(),
+            14 => "timestamp reply".into(),
+            _ => format!("type {t} code {code}"),
+        }
+    };
+    s
+}
+
+/// ICMP / ICMPv6 のエラー (元のパケットを中に入れて返すもの) の種類か
+pub fn is_icmp_error(v6: bool, t: u8) -> bool {
+    if v6 {
+        matches!(t, 1..=4)
+    } else {
+        matches!(t, 3 | 4 | 5 | 11 | 12)
+    }
+}
+
+/// ICMP / ICMPv6 のパケット (`info` は `parse_ip` の結果) なら (種類, コード)
+pub fn icmp_type(p: &[u8], info: &IpInfo) -> Option<(u8, u8)> {
+    if !matches!(info.protocol, 1 | 58) {
+        return None;
+    }
+    let at = info.header_len.checked_sub(8)?;
+    Some((*p.get(at)?, *p.get(at + 1)?))
+}
+
+/// ICMP / ICMPv6 のエラーなら (種類, コード, 中の元のパケット)。元のパケットは IP ヘッダと先頭 8 バイト以上
+pub fn icmp_error_inner(p: &[u8], info: &IpInfo) -> Option<(u8, u8, IpInfo)> {
+    let (t, code) = icmp_type(p, info)?;
+    if !is_icmp_error(info.protocol == 58, t) {
+        return None;
+    }
+    let inner = parse_ip(p.get(info.header_len..)?)?;
+    Some((t, code, inner))
 }
 
 /// network.db から `flow_ids` (flows.id) の通信を読み出して pcapng を書く
@@ -708,6 +825,91 @@ fn write_packet(out: &mut impl Write, p: &Packet) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// IPv4 ヘッダ (20 バイト、チェックサムは見ないので 0) + `body`
+    fn ipv4(protocol: u8, src: [u8; 4], dst: [u8; 4], body: &[u8]) -> Vec<u8> {
+        let len = (20 + body.len()) as u16;
+        let mut p = vec![0x45, 0];
+        p.extend_from_slice(&len.to_be_bytes());
+        p.extend_from_slice(&[0, 0, 0, 0, 64, protocol, 0, 0]);
+        p.extend_from_slice(&src);
+        p.extend_from_slice(&dst);
+        p.extend_from_slice(body);
+        p
+    }
+
+    #[test]
+    fn icmp_echo_and_names() {
+        let p = ipv4(
+            1,
+            [10, 0, 0, 2],
+            [1, 1, 1, 1],
+            &[8, 0, 0, 0, 0, 1, 0, 1, b'a', b'b'],
+        );
+        let info = parse_ip(&p).unwrap();
+        assert_eq!((info.protocol, info.src_port, info.dst_port), (1, 0, 0));
+        assert_eq!(info.header_len, 28);
+        assert_eq!(icmp_type(&p, &info), Some((8, 0)));
+        assert!(icmp_error_inner(&p, &info).is_none());
+        assert_eq!(icmp_name(false, 8, 0), "echo request");
+        assert_eq!(icmp_name(false, 11, 0), "time exceeded (TTL)");
+        assert_eq!(icmp_name(false, 3, 3), "port unreachable");
+        assert_eq!(icmp_name(true, 1, 4), "port unreachable");
+        assert_eq!(icmp_name(false, 200, 1), "type 200 code 1");
+        assert_eq!(protocol_name(1), "ICMP");
+        assert_eq!(protocol_name(253), "proto 253");
+        assert!(has_ports(6) && has_ports(17) && !has_ports(1) && !has_ports(47));
+        // ICMP でないものは種類を読まない
+        let udp = ipv4(17, [10, 0, 0, 2], [1, 1, 1, 1], &[0, 53, 0, 53, 0, 8, 0, 0]);
+        assert_eq!(icmp_type(&udp, &parse_ip(&udp).unwrap()), None);
+    }
+
+    #[test]
+    fn icmp_error_carries_original_packet() {
+        // 元のパケット: 10.0.0.2:50000 → 8.8.8.8:53 の UDP (先頭 8 バイトだけ入っている)
+        let orig = ipv4(
+            17,
+            [10, 0, 0, 2],
+            [8, 8, 8, 8],
+            &[0xc3, 0x50, 0, 53, 0, 30, 0, 0],
+        );
+        // ルーターからの time exceeded
+        let mut body = vec![11, 0, 0, 0, 0, 0, 0, 0];
+        body.extend_from_slice(&orig);
+        let p = ipv4(1, [192, 168, 1, 1], [10, 0, 0, 2], &body);
+        let info = parse_ip(&p).unwrap();
+        let (t, code, inner) = icmp_error_inner(&p, &info).unwrap();
+        assert_eq!((t, code), (11, 0));
+        assert_eq!(inner.protocol, 17);
+        assert_eq!(inner.src, IpAddr::from([10, 0, 0, 2]));
+        assert_eq!(inner.dst, IpAddr::from([8, 8, 8, 8]));
+        assert_eq!((inner.src_port, inner.dst_port), (50000, 53));
+
+        // 中が TCP で先頭 8 バイトしか無くてもポートは読める
+        let orig = ipv4(
+            6,
+            [10, 0, 0, 2],
+            [1, 2, 3, 4],
+            &[0xc3, 0x51, 1, 187, 0, 0, 0, 1],
+        );
+        let mut body = vec![3, 3, 0, 0, 0, 0, 0, 0];
+        body.extend_from_slice(&orig);
+        let p = ipv4(1, [1, 2, 3, 4], [10, 0, 0, 2], &body);
+        let (_, _, inner) = icmp_error_inner(&p, &parse_ip(&p).unwrap()).unwrap();
+        assert_eq!(
+            (inner.protocol, inner.src_port, inner.dst_port),
+            (6, 50001, 443)
+        );
+
+        // 切れていて中が読めなければ None
+        let p = ipv4(
+            1,
+            [1, 2, 3, 4],
+            [10, 0, 0, 2],
+            &[11, 0, 0, 0, 0, 0, 0, 0, 0x45],
+        );
+        assert!(icmp_error_inner(&p, &parse_ip(&p).unwrap()).is_none());
+    }
 
     fn flow() -> Flow {
         Flow {

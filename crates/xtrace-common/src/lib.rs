@@ -441,6 +441,8 @@ pub const NET_DATA_TRUNCATED: u16 = 1 << 1;
 pub const NET_DATA_PACKET: u16 = 1 << 2;
 /// 受信のパケットで IP ヘッダの前に戻れず、トランスポートヘッダから始まる
 pub const NET_DATA_NO_IP_HEADER: u16 = 1 << 3;
+/// (サービスが付ける) ICMP / ICMPv6 のエラー (宛先到達不能・TTL 切れなど) で、中の元のパケットから通信に紐付けた
+pub const NET_DATA_ICMP_ERROR: u16 = 1 << 4;
 
 /// `IOCTL_XTRACE_SET_NET_CONFIG` の入力
 #[repr(C)]

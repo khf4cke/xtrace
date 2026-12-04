@@ -1609,7 +1609,14 @@ fn flows_table(
                     if f.loopback {
                         t = t.color(weak);
                     }
-                    ui.label(t);
+                    let r = ui.label(t);
+                    if !xtrace_pcap::has_ports(f.protocol_no) {
+                        r.on_hover_text(format!(
+                            "{} にはポートが無いので、アドレスだけで記録する\n\
+                             (Windows の制約で、ping などの ICMP は System の通信になる)",
+                            f.protocol
+                        ));
+                    }
                 });
                 for b in [f.bytes_out, f.bytes_in] {
                     row.col(|ui| {
@@ -1629,7 +1636,16 @@ fn flows_table(
                     if let Some(e) = &f.ended {
                         s += &format!("  終了 {e}");
                     }
-                    ui.label(&s).on_hover_text(&s);
+                    if f.icmp_errors.is_empty() {
+                        ui.label(&s).on_hover_text(&s);
+                    } else {
+                        s += &format!("  ⚠ ICMP {}", f.icmp_errors.join(", "));
+                        ui.label(RichText::new(&s).color(ui.visuals().warn_fg_color))
+                            .on_hover_text(format!(
+                                "{s}\n\nこの通信のパケットに対して返ってきた ICMP のエラー \
+                                 (届かない・TTL 切れなど。中に入っている元のパケットから紐付けた)"
+                            ));
+                    }
                 });
                 if row.response().clicked() {
                     picked = Some(f.remote_addr.clone());

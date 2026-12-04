@@ -658,6 +658,12 @@ pub struct NetFlow {
     pub id: i64,
     pub time: String,
     pub protocol: String,
+    /// IP のプロトコル番号
+    pub protocol_no: u8,
+    /// ICMP / ICMPv6 の種類の名前 (echo request など)
+    pub icmp: Option<String>,
+    /// この通信に返ってきた ICMP のエラー ("192.168.1.1: time exceeded (TTL)" など)
+    pub icmp_errors: Vec<String>,
     /// このマシンから始めた
     pub outbound: bool,
     pub loopback: bool,
@@ -682,9 +688,14 @@ impl NetFlow {
         self.server_name.as_deref().or(self.dns_name.as_deref())
     }
 
-    /// 相手の IP:ポート
+    /// 相手の IP:ポート (ポートの無いプロトコルは IP だけ。ICMP は種類を後ろに付ける)
     pub fn remote(&self) -> String {
-        if self.remote_addr.contains(':') {
+        if !xtrace_pcap::has_ports(self.protocol_no) {
+            match &self.icmp {
+                Some(k) => format!("{}  {k}", self.remote_addr),
+                None => self.remote_addr.clone(),
+            }
+        } else if self.remote_addr.contains(':') {
             format!("[{}]:{}", self.remote_addr, self.remote_port)
         } else {
             format!("{}:{}", self.remote_addr, self.remote_port)
@@ -713,13 +724,7 @@ pub struct Host {
 }
 
 pub fn protocol_name(p: i64) -> String {
-    match p {
-        6 => "TCP".into(),
-        17 => "UDP".into(),
-        1 => "ICMP".into(),
-        58 => "ICMPv6".into(),
-        _ => format!("proto {p}"),
-    }
+    xtrace_pcap::protocol_name(p as u8)
 }
 
 /// 通信を相手ごとにまとめる (通信の多い順)
@@ -751,12 +756,16 @@ pub fn group_hosts(flows: &[NetFlow]) -> Vec<Host> {
         if !h.addrs.contains(&f.remote_addr) {
             h.addrs.push(f.remote_addr.clone());
         }
-        // ICMP の「ポート」は種類とコードなので出さない
-        let port = if f.protocol.starts_with("ICMP") {
+        // ポートの無いプロトコルはプロトコル (ICMP は種類も)
+        let port = if !xtrace_pcap::has_ports(f.protocol_no) {
+            let k = match &f.icmp {
+                Some(k) => format!("{} {k}", f.protocol),
+                None => f.protocol.clone(),
+            };
             if f.outbound {
-                f.protocol.clone()
+                k
             } else {
-                format!("{} (受信)", f.protocol)
+                format!("{k} (受信)")
             }
         } else if f.outbound {
             format!("{} {}", f.protocol, f.remote_port)
@@ -1144,13 +1153,24 @@ fn net_detail(c: &Connection, from: i64, ids: &[i64], d: &mut Detail) -> rusqlit
         .query_map([from], |r| {
             let local_addr: String = r.get(5)?;
             let local_port: i64 = r.get(6)?;
+            let proto: i64 = r.get(2)?;
+            let remote_port: i64 = r.get(8)?;
+            let ports = xtrace_pcap::has_ports(proto as u8);
             Ok(NetFlow {
                 id: r.get(0)?,
                 time: r.get(1)?,
-                protocol: protocol_name(r.get(2)?),
+                protocol: protocol_name(proto),
+                protocol_no: proto as u8,
+                // WFP は ICMP の種類をローカルのポート、コードを相手のポートの欄に入れる
+                icmp: matches!(proto, 1 | 58).then(|| {
+                    xtrace_pcap::icmp_name(proto == 58, local_port as u8, remote_port as u8)
+                }),
+                icmp_errors: Vec::new(),
                 outbound: r.get::<_, i64>(3)? == 0,
                 loopback: r.get::<_, i64>(4)? & 1 != 0,
-                local: if local_addr.contains(':') {
+                local: if !ports {
+                    local_addr.clone()
+                } else if local_addr.contains(':') {
                     format!("[{local_addr}]:{local_port}")
                 } else {
                     format!("{local_addr}:{local_port}")
@@ -1170,8 +1190,53 @@ fn net_detail(c: &Connection, from: i64, ids: &[i64], d: &mut Detail) -> rusqlit
         d.flows.truncate(DETAIL_LIMIT);
         d.truncated = true;
     }
+    icmp_errors(c, &mut d.flows);
     d.hosts = group_hosts(&d.flows);
     Ok(())
+}
+
+/// 通信に返ってきた ICMP のエラー (サービスが中の元のパケットから紐付けたもの) を読む
+fn icmp_errors(c: &Connection, flows: &mut [NetFlow]) {
+    if flows.is_empty() {
+        return;
+    }
+    let ids: Vec<i64> = flows.iter().map(|f| f.id).collect();
+    let sql = format!(
+        "SELECT flow_ref, remote_addr, data FROM packets WHERE flags & {} != 0 AND flow_ref IN ({}) ORDER BY id",
+        xtrace_pcap::ICMP_ERROR_FLAG,
+        id_list(&ids)
+    );
+    // 古い記録には packets が無い
+    let Ok(mut stmt) = c.prepare(&sql) else {
+        return;
+    };
+    let Ok(rows) = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Vec<u8>>(2)?,
+        ))
+    }) else {
+        return;
+    };
+    let index: HashMap<i64, usize> = flows.iter().enumerate().map(|(i, f)| (f.id, i)).collect();
+    for (flow, from, data) in rows.flatten() {
+        let Some(&i) = index.get(&flow) else { continue };
+        let Some(info) = xtrace_pcap::parse_ip(&data) else {
+            continue;
+        };
+        let Some((t, code)) = xtrace_pcap::icmp_type(&data, &info) else {
+            continue;
+        };
+        let s = format!(
+            "{from}: {}",
+            xtrace_pcap::icmp_name(info.protocol == 58, t, code)
+        );
+        let e = &mut flows[i].icmp_errors;
+        if !e.contains(&s) {
+            e.push(s);
+        }
+    }
 }
 
 fn short(s: &str) -> String {
@@ -1295,6 +1360,9 @@ mod tests {
             bytes_in: Some(20),
             captured: 30,
             ended: None,
+            protocol_no: 6,
+            icmp: None,
+            icmp_errors: Vec::new(),
         };
         let flows = [
             f(1, "1.2.3.4", 443, Some("example.com"), Some("example.com")),

@@ -1591,13 +1591,30 @@ fn packet_row<'a>(
     } else {
         (i.src, i.src_port, i.dst, i.dst_port)
     };
-    let key = tuple_key(i.protocol, l, lp, r, rp);
-    row.flow_ref = new
-        .iter()
-        .rev()
-        .find(|(k, _)| *k == key)
-        .map(|(_, id)| *id)
-        .or_else(|| m.rows.get(&key).copied());
+    let find = |key: TupleKey| {
+        new.iter()
+            .rev()
+            .find(|(k, _)| *k == key)
+            .map(|(_, id)| *id)
+            .or_else(|| m.rows.get(&key).copied())
+    };
+    row.flow_ref = find(tuple_key(i.protocol, l, lp, r, rp));
+    // 受信した ICMP のエラー (TTL 切れ・宛先到達不能など) は、返してきたのが途中のルーターなどで 5 タプルが
+    // 合わない。中に入っている元の (こちらが送った) パケットの 5 タプルで、その通信に紐付ける
+    if row.flow_ref.is_none()
+        && inbound
+        && let Some((_, _, inner)) = xtrace_pcap::icmp_error_inner(&p.data, &i)
+        && let Some(id) = find(tuple_key(
+            inner.protocol,
+            inner.src,
+            inner.src_port,
+            inner.dst,
+            inner.dst_port,
+        ))
+    {
+        row.flow_ref = Some(id);
+        row.flags |= xtrace_common::NET_DATA_ICMP_ERROR;
+    }
     let keep_all = match row.flow_ref {
         Some(id) => {
             let used = m.saved.entry((id, p.direction)).or_insert(0);
@@ -1813,12 +1830,29 @@ pub fn show_recent(path: &Path, n: u32) -> rusqlite::Result<()> {
     )?;
     let rows = stmt.query_map([n], |r| {
         let v6 = r.get::<_, i64>(5)? == 6;
+        let protocol: String = r.get(3)?;
+        // ポートの無いプロトコルはアドレスだけ。ICMP はポートの欄に入っている種類とコードを名前にする
+        let ports = protocol == "TCP" || protocol == "UDP";
         let ep = |a: String, p: i64| {
-            if v6 {
+            if !ports {
+                a
+            } else if v6 {
                 format!("[{a}]:{p}")
             } else {
                 format!("{a}:{p}")
             }
+        };
+        let kind = if protocol.starts_with("ICMP") {
+            format!(
+                "{protocol} {}",
+                xtrace_pcap::icmp_name(
+                    protocol == "ICMPv6",
+                    r.get::<_, i64>(7)? as u8,
+                    r.get::<_, i64>(9)? as u8
+                )
+            )
+        } else {
+            protocol
         };
         Ok(format!(
             "{} pid={:<6} {:<20} {:<6} {} {} {}{}{}",
@@ -1829,7 +1863,7 @@ pub fn show_recent(path: &Path, n: u32) -> rusqlite::Result<()> {
                 .and_then(|p| p.rsplit('\\').next())
                 .unwrap_or("?")
                 .to_owned(),
-            r.get::<_, String>(3)?,
+            kind,
             ep(r.get(6)?, r.get(7)?),
             if r.get::<_, String>(4)? == "in" {
                 "<-"
@@ -2170,6 +2204,127 @@ Host: example.com
         drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn links_icmp_errors_and_portless_flows() {
+        let dir = std::env::temp_dir().join(format!("xtrace-netdb-icmp-{}", std::process::id()));
+        let path = dir.join("network.db");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut conn = open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, started_at, started_at_utc, protocol_version) VALUES (1, 0, '', 7)",
+            [],
+        )
+        .unwrap();
+        // ICMP の通信: WFP はポートの欄に種類 (8 = echo request) とコードを入れてくる
+        let mut ping = NetEvent {
+            timestamp: 120,
+            flow_id: 120,
+            pid: 4,
+            kind: xtrace_common::NET_KIND_FLOW,
+            ip_version: 4,
+            protocol: 1,
+            local_port: 8,
+            remote_port: 0,
+            ..Default::default()
+        };
+        ping.local_addr[..4].copy_from_slice(&[10, 0, 0, 2]);
+        ping.remote_addr[..4].copy_from_slice(&[1, 1, 1, 1]);
+        let ip4 = |protocol: u8, src: [u8; 4], dst: [u8; 4], body: &[u8]| {
+            let mut p = vec![0x45, 0];
+            p.extend_from_slice(&((20 + body.len()) as u16).to_be_bytes());
+            p.extend_from_slice(&[0, 0, 0, 0, 64, protocol, 0, 0]);
+            p.extend_from_slice(&src);
+            p.extend_from_slice(&dst);
+            p.extend_from_slice(body);
+            p
+        };
+        let echo = ip4(1, [10, 0, 0, 2], [1, 1, 1, 1], &[8, 0, 0, 0, 0, 1, 0, 1]);
+        let reply = ip4(1, [1, 1, 1, 1], [10, 0, 0, 2], &[0, 0, 0, 0, 0, 1, 0, 1]);
+        // TCP の通信の SYN に対して途中のルーターから TTL 切れ
+        let f1 = xtrace_pcap::Flow {
+            id: 0,
+            timestamp: 0,
+            ended_at: None,
+            protocol: 6,
+            direction: 0,
+            local: "10.0.0.2".parse().unwrap(),
+            local_port: 50000,
+            remote: "93.184.215.14".parse().unwrap(),
+            remote_port: 443,
+            bytes_out: None,
+            bytes_in: None,
+            comment: String::new(),
+        };
+        let syn = test_tcp(&f1, 0, b"");
+        let mut body = vec![11, 0, 0, 0, 0, 0, 0, 0];
+        body.extend_from_slice(&syn[..28]);
+        let ttl = ip4(1, [192, 168, 1, 1], [10, 0, 0, 2], &body);
+        // 知らない通信へのエラーは紐付けない
+        let mut body = vec![3, 3, 0, 0, 0, 0, 0, 0];
+        body.extend_from_slice(&ip4(
+            17,
+            [10, 0, 0, 2],
+            [9, 9, 9, 9],
+            &[0, 1, 0, 2, 0, 8, 0, 0],
+        ));
+        let unknown = ip4(1, [9, 9, 9, 9], [10, 0, 0, 2], &body);
+        let packet = |dir: u8, data: Vec<u8>| {
+            Msg::Packet(PacketRecord {
+                timestamp: 125,
+                direction: dir,
+                ip_version: 4,
+                flags: 0,
+                original_length: data.len() as u32,
+                data,
+            })
+        };
+        let batch = vec![
+            flow(7, 110, [93, 184, 215, 14], 443),
+            Msg::Flow(FlowRecord::from(&ping)),
+            packet(0, echo),
+            packet(1, reply),
+            packet(1, ttl),
+            packet(1, unknown),
+        ];
+        let mut rows = HashMap::new();
+        let mut chains = Chains::load(&conn).unwrap();
+        flush(
+            &mut conn,
+            1,
+            &mut ProcTable::default(),
+            &mut rows,
+            &mut PacketMatcher::default(),
+            &mut Sniffers::default(),
+            &batch,
+            &mut chains,
+        )
+        .unwrap();
+        let refs: Vec<(Option<i64>, i64)> = conn
+            .prepare("SELECT flow_ref, flags & 16 FROM packets ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            refs,
+            vec![(Some(2), 0), (Some(2), 0), (Some(1), 16), (None, 0)]
+        );
+        let v = crate::chain::verify(&conn, "packets", PACKET_VERIFY_SELECT).unwrap();
+        assert!(v.broken.is_none());
+        let p: String = conn
+            .query_row(
+                "SELECT protocol || ' ' || remote_addr FROM net_flows WHERE flow_id = 120",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(p, "ICMP 1.1.1.1");
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn writes_peer_info() {
         let dir = std::env::temp_dir().join(format!("xtrace-netdb-peer-{}", std::process::id()));

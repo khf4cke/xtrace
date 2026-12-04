@@ -363,10 +363,10 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 
 | テーブル/ビュー | 内容 |
 |---|---|
-| `flows` | 通信の始まり 1 つ 1 行 (TCP は接続の確立、UDP などは最初のパケット)。`process_id`、`flow_id` (WFP のフローハンドル)、`ip_version`、`protocol` (6 TCP / 17 UDP / 1 ICMP / 58 ICMPv6)、`direction` (0 このマシンから / 1 相手から)、`flags` (bit0 ループバック / bit1 PID なし)、`local_addr` / `local_port` / `remote_addr` / `remote_port`、`remote_name` (DNS の応答から付けた相手の名前)、`server_name` (最初の送信データの TLS SNI / HTTP Host)、`chain_hash` |
+| `flows` | 通信の始まり 1 つ 1 行 (TCP は接続の確立、UDP などは最初のパケット)。`process_id`、`flow_id` (WFP のフローハンドル)、`ip_version`、`protocol` (6 TCP / 17 UDP / 1 ICMP / 58 ICMPv6 / GRE・ESP などそれ以外の IP のプロトコル番号も)、`direction` (0 このマシンから / 1 相手から)、`flags` (bit0 ループバック / bit1 PID なし)、`local_addr` / `local_port` / `remote_addr` / `remote_port` (ポートの無いプロトコルは 0。ICMP / ICMPv6 は WFP の決まりで `local_port` に種類 (8 echo request など)、`remote_port` にコード)、`remote_name` (DNS の応答から付けた相手の名前)、`server_name` (最初の送信データの TLS SNI / HTTP Host)、`chain_hash` |
 | `flow_data` | 通信の中身。`flow_ref` → `flows.id`、`direction` (0 送信 / 1 受信)、`offset` (その向きで何バイト目からか。TCP はストリーム上の位置)、`flags` (bit0 データグラム = 1 行 1 パケット / bit1 切り詰め)、`original_length`、`data` (BLOB)、`chain_hash` |
 | `flow_ends` | 通信の終わり (WFP がフローを消した時)。`flow_ref`、`bytes_out` / `bytes_in` (TCP はストリーム、UDP などはペイロードのバイト数。保存の上限と関係なく全体)、`chain_hash` |
-| `packets` | IP 層で取った本物のパケット 1 つ 1 行 (IP ヘッダから)。`flow_ref` (5 タプルで紐付けた `flows.id`。紐付かなければ NULL)、`direction` (0 送信 / 1 受信)、`ip_version`、`protocol`、`local_addr` / `local_port` / `remote_addr` / `remote_port` (パケットから読んだもの)、`flags` (bit1 切り詰め / bit3 IP ヘッダなし)、`original_length`、`data` (BLOB)、`chain_hash` |
+| `packets` | IP 層で取った本物のパケット 1 つ 1 行 (IP ヘッダから)。`flow_ref` (5 タプルで紐付けた `flows.id`。紐付かなければ NULL)、`direction` (0 送信 / 1 受信)、`ip_version`、`protocol`、`local_addr` / `local_port` / `remote_addr` / `remote_port` (パケットから読んだもの)、`flags` (bit1 切り詰め / bit3 IP ヘッダなし / bit4 ICMP のエラーで、中の元のパケットから紐付けた)、`original_length`、`data` (BLOB)、`chain_hash` |
 | `dns_messages` | DNS の応答 1 つ 1 行 (dig の 1 回分)。`source` (1 取った通信の中の応答、`flow_ref` はその通信 / 2 xtrace が自分で問い合わせた)、`server`、`qname`、`qtype`、`rcode` (0 NOERROR / 3 NXDOMAIN など)、`flags`、`raw` (応答そのまま)、`chain_hash` |
 | `dns_records` | 応答のレコード。`message_ref` → `dns_messages.id`、`section` (1 ANSWER / 2 AUTHORITY / 3 ADDITIONAL)、`name`、`type`、`ttl`、`data` (dig と同じような書き方)、`chain_hash` |
 | `ip_owners` | IP アドレスの持ち主 (RDAP)。`addr`、`url`、`status` (HTTP、0 は通信できなかった)、`handle`、`name`、`org`、`country`、`cidr`、`start_addr` / `end_addr`、`asn` (ARIN の拡張がある時だけ)、`raw` (JSON。個人情報を除いたもの。エラーなら先頭 300 文字)、`chain_hash` |
@@ -387,10 +387,17 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
   (同じプロセスの問い合わせを優先。名前は 24 時間・10 万アドレスまで覚える)。同じ間に最初の送信データが届けば SNI / Host も入れる
 - 中身は 1 通信・片方向あたり `--net-capture-bytes` (既定 1MiB) まで。それより後は保存しないが、`flow_ends` のバイト数は全体
 - パケットは 5 秒待ってから書く (TCP の SYN は通信の始まり (ALE) より先に来るので、通信の行が先に書かれるように)。
-  紐付けは (プロトコル, ローカル IP・ポート, 相手 IP・ポート) で、ICMP はポートを見ない。
+  紐付けは (プロトコル, ローカル IP・ポート, 相手 IP・ポート) で、ICMP などポートの無いプロトコルはアドレスだけで見る。
+  ICMP のエラー (届かない・TTL 切れなど) は中に入っている元のパケットの 5 タプルで元の通信 (TCP / UDP / ICMP) に紐付け、
+  `flags` の bit4 を立てる (tracert の各ホップの TTL 切れは、その時の echo request の通信に付く)。
   紐付いた通信は片方向のペイロードが `--net-capture-bytes` に達するまで全部、それ以降と紐付かないパケット
   (サービスの起動前からの接続、確立しなかった接続の SYN など) は IP・TCP/UDP のヘッダだけ保存する (bit1 切り詰め)
 - 例 (ある通信の TCP のフラグを順に): `SELECT direction, original_length, hex(substr(data, 34, 1)) FROM packets WHERE flow_ref = 12 ORDER BY id;` (IPv4)
+- ポートの無いプロトコル (ICMP / ICMPv6 / GRE / ESP / 生ソケットなど) も通信として記録する。WFP の制約で、ping.exe などの
+  ICMP は送ったアプリではなく System (PID 4) の通信になる (生ソケットで送ったものは送ったプロセス)。ICMP の通信の終わりは
+  WFP がフローを消す約 1 分後。ビューアの通信の表は ICMP の種類 (echo request など) を出し、返ってきた ICMP のエラーを
+  「⚠ ICMP 送り元: 種類」で出す。
+  例 (TTL 切れなどのエラーとその元の通信): `SELECT p.id, f.protocol, f.remote_addr, hex(substr(p.data, 13, 4)) AS from_ip, hex(substr(p.data, 21, 1)) AS type FROM packets p JOIN net_flows f ON f.id = p.flow_ref WHERE p.flags & 16 ORDER BY p.id DESC;` (IPv4)
 - 相手の詳しい情報: (1) UDP 53 番の通信の受信データを DNS の応答として読み、`dns_messages` / `dns_records` に入れる
   (Dnscache などが実際に受け取った答え。xtrace 自身の問い合わせは除く)。(2) 名前・アドレスの付いた新しい通信の相手を
   別スレッドで調べる: 名前は A / AAAA / MX / TXT / SOA (SOA の持ち主を zone として NS も)、アドレスは PTR を、
