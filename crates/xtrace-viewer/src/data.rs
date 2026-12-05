@@ -656,6 +656,10 @@ pub struct Module {
 pub struct NetFlow {
     /// flows.id (pcapng の書き出しに使う)
     pub id: i64,
+    /// network.db の processes.id
+    pub process_id: i64,
+    /// 同じイメージのプロセスをまとめて見るときの「名前 (PID)」
+    pub process: Option<String>,
     pub time: String,
     pub protocol: String,
     /// IP のプロトコル番号
@@ -721,6 +725,8 @@ pub struct Host {
     pub first: String,
     pub last: String,
     pub flow_ids: Vec<i64>,
+    /// 通信したプロセス (同じイメージをまとめて見るときだけ。重複なし、出てきた順)
+    pub processes: Vec<String>,
 }
 
 pub fn protocol_name(p: i64) -> String {
@@ -749,6 +755,7 @@ pub fn group_hosts(flows: &[NetFlow]) -> Vec<Host> {
                 first: f.time.clone(),
                 last: f.time.clone(),
                 flow_ids: Vec::new(),
+                processes: Vec::new(),
             });
             hosts.len() - 1
         });
@@ -786,6 +793,11 @@ pub fn group_hosts(flows: &[NetFlow]) -> Vec<Host> {
         h.captured += f.captured;
         h.last.clone_from(&f.time);
         h.flow_ids.push(f.id);
+        if let Some(p) = &f.process
+            && !h.processes.contains(p)
+        {
+            h.processes.push(p.clone());
+        }
     }
     hosts.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
     hosts
@@ -1140,7 +1152,8 @@ fn net_detail(c: &Connection, from: i64, ids: &[i64], d: &mut Detail) -> rusqlit
         "SELECT f.id, {}, f.protocol, f.direction, f.flags, f.local_addr, f.local_port,
                 f.remote_addr, f.remote_port, f.remote_name, f.server_name,
                 e.bytes_out, e.bytes_in, {},
-                (SELECT coalesce(sum(length(x.data)), 0) FROM flow_data x WHERE x.flow_ref = f.id)
+                (SELECT coalesce(sum(length(x.data)), 0) FROM flow_data x WHERE x.flow_ref = f.id),
+                f.process_id
          FROM flows f LEFT JOIN flow_ends e ON e.flow_ref = f.id
          WHERE f.process_id IN ({ids}) AND f.timestamp >= ?1
          ORDER BY f.timestamp LIMIT {}",
@@ -1158,6 +1171,8 @@ fn net_detail(c: &Connection, from: i64, ids: &[i64], d: &mut Detail) -> rusqlit
             let ports = xtrace_pcap::has_ports(proto as u8);
             Ok(NetFlow {
                 id: r.get(0)?,
+                process_id: r.get(15)?,
+                process: None,
                 time: r.get(1)?,
                 protocol: protocol_name(proto),
                 protocol_no: proto as u8,
@@ -1347,6 +1362,8 @@ mod tests {
     fn groups_flows_by_name() {
         let f = |id, addr: &str, port, dns: Option<&str>, sni: Option<&str>| NetFlow {
             id,
+            process_id: id % 2,
+            process: Some(format!("a.exe ({})", id % 2)),
             time: format!("t{id}"),
             protocol: "TCP".into(),
             outbound: true,
@@ -1386,6 +1403,9 @@ mod tests {
             (60, 3, "t4")
         );
         assert!(h[1].unnamed && h[1].name == "9.9.9.9");
+        // 同じイメージをまとめて見るときは、相手ごとに通信したプロセスを並べる
+        assert_eq!(h[0].processes, ["a.exe (1)", "a.exe (0)"]);
+        assert_eq!(h[1].processes, ["a.exe (0)"]);
     }
 
     /// 実 DB で読み込みを試す: `XTRACE_DB_DIR=<フォルダ> cargo test -p xtrace-viewer real_db -- --ignored --nocapture`

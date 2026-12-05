@@ -14,7 +14,7 @@ mod theme;
 mod timeline;
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -190,6 +190,18 @@ enum ListMode {
     Timeline,
 }
 
+/// 「通信」タブで見る範囲
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NetScope {
+    /// 選んだプロセスだけ
+    Process,
+    /// 同じイメージ (実行ファイル) のすべてのプロセス
+    Image,
+}
+
+/// 同じイメージのプロセスの通信 (読み込んだ時の generation, イメージの NT パス)
+type ImageKey = (u64, String);
+
 /// その場で調べた RDAP の結果 (相手, アドレス, 結果。調べ中は None)
 type RdapLive = (String, String, Option<Result<String, String>>);
 type RdapLive3 = (String, String, Result<String, String>);
@@ -264,6 +276,11 @@ struct App {
     palette: Palette,
     /// DB のファイルの合計の大きさ (読み込んだ時に数える)
     db_bytes: u64,
+    /// 「通信」タブで見る範囲
+    net_scope: NetScope,
+    /// 同じイメージのすべてのプロセスの通信 (プロセス数も)
+    image_net: Option<(ImageKey, usize, Arc<Detail>)>,
+    image_net_rx: Option<(ImageKey, usize, Receiver<Detail>)>,
 }
 
 /// Ctrl+K の検索の窓: プロセスは打つたびに、他の DB は Enter で横断検索する
@@ -329,6 +346,9 @@ impl App {
             rdap_rx,
             palette: Palette::default(),
             db_bytes: 0,
+            net_scope: NetScope::Process,
+            image_net: None,
+            image_net_rx: None,
         };
         app.reload(None);
         app
@@ -444,6 +464,12 @@ impl App {
         {
             self.detail = Some((*i, Arc::new(d)));
             self.detail_rx = None;
+        }
+        if let Some((key, n, rx)) = &self.image_net_rx
+            && let Ok(d) = rx.try_recv()
+        {
+            self.image_net = Some((key.clone(), *n, Arc::new(d)));
+            self.image_net_rx = None;
         }
         if let Some((g, rx)) = &self.hist_rx
             && let Ok(h) = rx.try_recv()
@@ -1355,7 +1381,16 @@ impl App {
                 (Tab::Files, format!("ファイル {}", n(|d| d.files.len()))),
                 (Tab::Registry, format!("レジストリ {}", n(|d| d.regs.len()))),
                 (Tab::Modules, format!("DLL {}", n(|d| d.modules.len()))),
-                (Tab::Network, format!("通信 {}", n(|d| d.flows.len()))),
+                (Tab::Network, {
+                    // 同じイメージをまとめて見ている時は、その数
+                    let key = (self.generation, p.image.to_lowercase());
+                    match &self.image_net {
+                        Some((k, _, d)) if self.net_scope == NetScope::Image && *k == key => {
+                            format!("通信 {} (同じイメージ)", d.flows.len())
+                        }
+                        _ => format!("通信 {}", n(|d| d.flows.len())),
+                    }
+                }),
             ];
             theme::segmented(ui, &mut self.tab, &items);
             if self.detail_rx.is_some() {
@@ -1496,6 +1531,65 @@ impl App {
 impl App {
     /// 通信タブ: 相手ごと / 時系列の一覧と、Wireshark 用の書き出し
     fn network_tab(&mut self, ui: &mut Ui, p: &data::Proc, d: &Detail) {
+        // このプロセスだけか、同じイメージ (実行ファイル) のすべてのプロセスか
+        let same: Vec<usize> = self.snap.as_ref().map_or_else(Vec::new, |s| {
+            s.procs
+                .iter()
+                .enumerate()
+                .filter(|(_, q)| !p.image.is_empty() && q.image.eq_ignore_ascii_case(&p.image))
+                .map(|(i, _)| i)
+                .collect()
+        });
+        ui.horizontal(|ui| {
+            let items = [
+                (NetScope::Process, "このプロセス".to_owned()),
+                (
+                    NetScope::Image,
+                    format!("同じイメージのすべて ({} プロセス)", same.len()),
+                ),
+            ];
+            if theme::segmented(ui, &mut self.net_scope, &items) {
+                self.peer = None;
+            }
+            if self.net_scope == NetScope::Image {
+                ui.label(RichText::new(&p.image).monospace().weak())
+                    .on_hover_text(
+                        "表示期間内に、この実行ファイルで動いたすべてのプロセスの通信をまとめて出す \
+                         (パスの大文字・小文字は区別しない)",
+                    );
+            }
+        });
+        let image_d;
+        let d = if self.net_scope == NetScope::Image {
+            let key: ImageKey = (self.generation, p.image.to_lowercase());
+            let ready = self
+                .image_net
+                .as_ref()
+                .filter(|(k, _, _)| *k == key)
+                .map(|(_, _, d)| d.clone());
+            match ready {
+                Some(x) => {
+                    image_d = x;
+                    if image_d.truncated {
+                        ui.label(
+                            RichText::new(format!("先頭 {} 通信まで表示", data::DETAIL_LIMIT))
+                                .weak(),
+                        );
+                    }
+                    &*image_d
+                }
+                None => {
+                    if self.image_net_rx.as_ref().is_none_or(|(k, _, _)| *k != key) {
+                        self.load_image_net(ui.ctx(), key, same);
+                    }
+                    ui.spinner();
+                    return;
+                }
+            }
+        } else {
+            d
+        };
+        let show_proc = self.net_scope == NetScope::Image;
         let q = self.filter.to_lowercase();
         let keep = |s: &str| s.to_lowercase().contains(&q);
         let flows: Vec<&data::NetFlow> = d
@@ -1548,9 +1642,9 @@ impl App {
             ListMode::Grouped => {
                 let hosts =
                     data::group_hosts(&flows.iter().map(|f| (*f).clone()).collect::<Vec<_>>());
-                hosts_table(ui, &hosts, max_h, selected.as_deref())
+                hosts_table(ui, &hosts, max_h, selected.as_deref(), show_proc)
             }
-            ListMode::Timeline => flows_table(ui, &flows, max_h, selected.as_deref()),
+            ListMode::Timeline => flows_table(ui, &flows, max_h, selected.as_deref(), show_proc),
         };
         if let Some(t) = picked {
             if selected.as_deref() == Some(t.as_str()) {
@@ -1560,6 +1654,39 @@ impl App {
             }
         }
         self.peer_panel(ui);
+    }
+
+    /// 同じイメージのプロセスの通信を別スレッドで読み、各通信に「名前 (PID)」を付ける
+    fn load_image_net(&mut self, ctx: &egui::Context, key: ImageKey, procs: Vec<usize>) {
+        let Some(snap) = self.snap.clone() else {
+            return;
+        };
+        let mut ids = Vec::new();
+        let mut names: HashMap<i64, String> = HashMap::new();
+        for &i in &procs {
+            let q = &snap.procs[i];
+            for &id in &q.net_ids {
+                ids.push(id);
+                names.insert(id, format!("{} ({})", q.name, q.pid));
+            }
+        }
+        let (dir, from) = (snap.dir.clone(), snap.from);
+        let (tx, rx) = channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let mut d = if ids.is_empty() {
+                Detail::default()
+            } else {
+                data::load_detail(&dir, from, &[], &[], &[], &ids)
+            };
+            for f in &mut d.flows {
+                f.process = names.get(&f.process_id).cloned();
+            }
+            d.hosts = data::group_hosts(&d.flows);
+            let _ = tx.send(d);
+            ctx.request_repaint();
+        });
+        self.image_net_rx = Some((key, procs.len(), rx));
     }
 
     /// 相手 (名前か IP) について network.db に分かっていることを別スレッドで読む
@@ -1792,6 +1919,7 @@ fn hosts_table(
     rows: &[data::Host],
     max_h: f32,
     selected: Option<&str>,
+    show_proc: bool,
 ) -> Option<String> {
     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
     ui.style_mut().interaction.selectable_labels = false;
@@ -1812,9 +1940,10 @@ fn hosts_table(
         .column(Column::initial(70.0))
         .column(Column::initial(70.0))
         .column(Column::initial(70.0))
+        .columns(Column::initial(200.0).clip(true), usize::from(show_proc))
         .column(Column::remainder().at_least(170.0))
         .header(theme::HEAD_H, |mut h| {
-            for t in [
+            let heads = [
                 "相手 (名前)",
                 "IP",
                 "宛先",
@@ -1822,8 +1951,10 @@ fn hosts_table(
                 "送信",
                 "受信",
                 "保存",
+                "プロセス",
                 "最初",
-            ] {
+            ];
+            for t in heads.into_iter().filter(|t| show_proc || *t != "プロセス") {
                 h.col(|ui| {
                     ui.label(theme::bold(t, 12.0).color(theme::pal(ui).weak));
                 });
@@ -1856,6 +1987,20 @@ fn hosts_table(
                 for b in [h.bytes_out, h.bytes_in, h.captured] {
                     row.col(|ui| {
                         ui.label(data::bytes(b));
+                    });
+                }
+                if show_proc {
+                    row.col(|ui| {
+                        let n = h.processes.len();
+                        let t = match n {
+                            0 => String::new(),
+                            1 => h.processes[0].clone(),
+                            _ => format!("{} ほか {} 個", h.processes[0], n - 1),
+                        };
+                        ui.label(t).on_hover_text(h.processes.join(
+                            "
+",
+                        ));
                     });
                 }
                 row.col(|ui| {
@@ -2296,6 +2441,7 @@ fn flows_table(
     rows: &[&data::NetFlow],
     max_h: f32,
     selected: Option<&str>,
+    show_proc: bool,
 ) -> Option<String> {
     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
     ui.style_mut().interaction.selectable_labels = false;
@@ -2311,6 +2457,7 @@ fn flows_table(
         .sense(egui::Sense::click())
         .max_scroll_height(max_h)
         .column(Column::exact(170.0))
+        .columns(Column::initial(160.0).clip(true), usize::from(show_proc))
         .column(Column::exact(36.0))
         .column(Column::exact(50.0))
         .column(Column::initial(220.0).clip(true))
@@ -2320,8 +2467,9 @@ fn flows_table(
         .column(Column::initial(70.0))
         .column(Column::remainder().clip(true))
         .header(theme::HEAD_H, |mut h| {
-            for t in [
+            let heads = [
                 "開始",
+                "プロセス",
                 "向き",
                 "",
                 "相手 (名前)",
@@ -2330,7 +2478,8 @@ fn flows_table(
                 "受信",
                 "保存",
                 "自分 / 終了",
-            ] {
+            ];
+            for t in heads.into_iter().filter(|t| show_proc || *t != "プロセス") {
                 h.col(|ui| {
                     ui.label(theme::bold(t, 12.0).color(theme::pal(ui).weak));
                 });
@@ -2343,6 +2492,11 @@ fn flows_table(
                 row.col(|ui| {
                     ui.label(&f.time);
                 });
+                if show_proc {
+                    row.col(|ui| {
+                        ui.label(f.process.as_deref().unwrap_or(""));
+                    });
+                }
                 row.col(|ui| {
                     ui.label(if f.outbound { "→" } else { "←" })
                         .on_hover_text(if f.outbound {
