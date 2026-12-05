@@ -42,7 +42,7 @@ pub struct RunOptions {
     pub file_events: Option<String>,
     /// ファイル操作の保存先 (None なら保存しない)
     pub file_db: Option<PathBuf>,
-    /// fileops.db の保持日数 (0 なら消さない)
+    /// file.db の保持日数 (0 なら消さない)
     pub file_retention_days: u32,
     /// レジストリ操作を表示する。値はキーパス/値の名前の絞り込み (部分一致、大小無視。空なら全部)
     pub reg_events: Option<String>,
@@ -54,7 +54,7 @@ pub struct RunOptions {
     pub image_events: Option<String>,
     /// イメージの読み込みの保存先 (None なら保存しない)
     pub image_db: Option<PathBuf>,
-    /// images.db の保持日数 (0 なら消さない)
+    /// image.db の保持日数 (0 なら消さない)
     pub image_retention_days: u32,
     /// ネットワーク通信を表示する。値は行の絞り込み (部分一致、大小無視。空なら全部)
     pub net_events: Option<String>,
@@ -446,7 +446,7 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
     if let Some(i) = image_db {
         match i.finish() {
             Ok(s) => log!(
-                "images: inserted {} in {} batches (session {}), app dropped={}, retention removed={}, sha256 computed={} failed={}, signatures checked={} undecided={}, flush total={}ms max={}ms, checkpoint total={}ms max={}ms",
+                "image: inserted {} in {} batches (session {}), app dropped={}, retention removed={}, sha256 computed={} failed={}, signatures checked={} undecided={}, flush total={}ms max={}ms, checkpoint total={}ms max={}ms",
                 s.inserted,
                 s.batches,
                 s.session_id,
@@ -461,7 +461,7 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
                 s.checkpoint_ms,
                 s.max_checkpoint_ms
             ),
-            Err(e) => log!("images: failed to close session: {e}"),
+            Err(e) => log!("image: failed to close session: {e}"),
         }
     }
     if let Some(r) = reg_db {
@@ -484,7 +484,7 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
     if let Some(f) = file_db {
         match f.finish() {
             Ok(s) => log!(
-                "fileops: inserted {} in {} batches (session {}), app dropped={}, retention removed={}, flush total={}ms max={}ms, checkpoint total={}ms max={}ms",
+                "file: inserted {} in {} batches (session {}), app dropped={}, retention removed={}, flush total={}ms max={}ms, checkpoint total={}ms max={}ms",
                 s.inserted,
                 s.batches,
                 s.session_id,
@@ -495,7 +495,7 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
                 s.checkpoint_ms,
                 s.max_checkpoint_ms
             ),
-            Err(e) => log!("fileops: failed to close session: {e}"),
+            Err(e) => log!("file: failed to close session: {e}"),
         }
     }
     match writer.finish() {

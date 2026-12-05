@@ -30,7 +30,7 @@ Windows のプロセス起動/終了をカーネルドライバで捕捉し、SQ
 - [x] F2: ミニフィルタとして登録 (FSFilter Activity Monitor, Altitude 385217)。ファイル操作の捕捉はまだ
 - [x] F3/F4: ファイル操作 (作成/オープン・書き込み・削除・名前変更) を捕捉し、専用リング + `IOCTL_XTRACE_READ_FILE_EVENTS` (プロトコル v3) で受け渡し。
   `xtrace-svc --file-events [FILTER]` でコンソールに表示
-- [x] F5: `fileops.db` に保存 (プロセスへの紐付け、パスは NT 形式で保存、保持期間 7 日)、`--show-files`
+- [x] F5: `file.db` に保存 (プロセスへの紐付け、パスは NT 形式で保存、保持期間 7 日)、`--show-files`
 - [x] F6: 性能測定・長時間テスト・保持期間の実データ検証。見つかった問題 (チェックポイント待ち、受信の優先度、
   DB サイズ、空き領域の返却) を修正
 - [x] R1/R2: レジストリ操作 (キー作成・値の書き込み・キー削除・値削除) を `CmRegisterCallbackEx` で捕捉し、
@@ -39,7 +39,7 @@ Windows のプロセス起動/終了をカーネルドライバで捕捉し、SQ
 - [x] R3: `registry.db` に保存 (プロセスへの紐付け、キーは NT パスのまま、値のデータは BLOB + 読める形の `value` 列、保持期間 7 日)、`--show-reg`
 - [x] R5: Driver Verifier (standard) で負荷・アンロード/ロードを通す
 - [x] R6: オーバーヘッド測定・30 分の長時間テスト・バックグラウンド量の測定
-- [x] 補強 (プロトコル v5, fileops.db v4, registry.db v2, process.db v3):
+- [x] 補強 (プロトコル v5, file.db v4, registry.db v2, process.db v3):
   - ファイル: ファイル ID (名前変更・移動・ハードリンクをまたいで同じファイルを追える)、属性/タイムスタンプ変更、
     サイズ変更 (切り詰め)、ハードリンク作成、セキュリティ (ACL) 変更、メモリマップ経由の書き込み、削除の取り消し、
     アクセス拒否された作成/オープン
@@ -48,10 +48,10 @@ Windows のプロセス起動/終了をカーネルドライバで捕捉し、SQ
 - [x] G1: ビューア `xtrace-viewer.exe` (プロセスの親子ツリー、関係図、プロセスごとのファイル・レジストリ一覧)
 - [x] G2: 実行中のプロセスの一覧、親子関係だけの全体図、時間軸の図。名前を xtrace viewer に
   - 保留: 実機の画面での見た目の確認 (全体図・時間軸の色や大きさ、操作感) はまだ
-- [x] I1: イメージ (exe / DLL / ドライバ) の読み込みを `PsSetLoadImageNotifyRoutineEx` で捕捉し、`images.db` に保存
+- [x] I1: イメージ (exe / DLL / ドライバ) の読み込みを `PsSetLoadImageNotifyRoutineEx` で捕捉し、`image.db` に保存
   (プロトコル v6、プロセスへの紐付け、SHA-256、署名レベル、保持期間 7 日)、`--show-images`、ビューアの「DLL」タブ
   - OS 起動直後の取りこぼしを再起動で確認 (起動 4 秒後から記録、取りこぼし 0)
-- [x] I2: イメージのデジタル署名 (署名者・有効か・埋め込みかカタログか) を調べて images.db に保存 (スキーマ v2)。
+- [x] I2: イメージのデジタル署名 (署名者・有効か・埋め込みかカタログか) を調べて image.db に保存 (スキーマ v2)。
   ビューアの「DLL」タブに署名者を出す (署名が無ければ「なし」)
   - スキーマ v3: カタログを引けない時 (OS の終了中など) は「なし」と決めず未確認にして後で調べ直す
   - 署名の確認を別スレッドにして、書き込みを待たせないようにした
@@ -128,9 +128,9 @@ zip を展開して実行する。
 ```powershell
 $exe = 'C:\Program Files\xtrace\xtrace-svc.exe'
 & $exe --show 20                  # DB の直近 20 プロセスを表示
-& $exe --show-files 50            # fileops.db の直近 50 件のファイル操作を表示
+& $exe --show-files 50            # file.db の直近 50 件のファイル操作を表示
 & $exe --show-reg 50              # registry.db の直近 50 件のレジストリ操作を表示
-& $exe --show-images 50          # images.db の直近 50 件のイメージ (exe / DLL / ドライバ) の読み込みを表示
+& $exe --show-images 50          # image.db の直近 50 件のイメージ (exe / DLL / ドライバ) の読み込みを表示
 & $exe --show-net 50              # network.db の直近 50 件の通信 (プロセス・相手の名前・IP・ポート) と DNS の問い合わせを表示
 & $exe --export-pcap C:\work\cap.pcapng         # 直近 200 件の通信を pcapng (Wireshark) に書き出す
 & $exe --export-pcap C:\work\cap.pcapng 12,15   # flows.id を指定して書き出す
@@ -143,8 +143,8 @@ $exe = 'C:\Program Files\xtrace\xtrace-svc.exe'
 & $exe --net-events 443 --duration 10      # 行に "443" を含む通信 (と DNS の問い合わせ、中身の受信) も画面に出す
 ```
 
-既定の DB は `C:\ProgramData\xtrace\process.db` (プロセス)、`C:\ProgramData\xtrace\fileops.db` (ファイル操作)、
-`C:\ProgramData\xtrace\registry.db` (レジストリ操作)、`C:\ProgramData\xtrace\images.db` (イメージの読み込み)、
+既定の DB は `C:\ProgramData\xtrace\process.db` (プロセス)、`C:\ProgramData\xtrace\file.db` (ファイル操作)、
+`C:\ProgramData\xtrace\registry.db` (レジストリ操作)、`C:\ProgramData\xtrace\image.db` (イメージの読み込み)、
 `C:\ProgramData\xtrace\network.db` (通信と DNS)。
 `--db` / `--file-db PATH` / `--no-file-db` / `--file-retention-days N` (既定 7、0 で消さない) /
 `--reg-db PATH` / `--no-reg-db` / `--reg-retention-days N` (既定 7) /
@@ -230,8 +230,8 @@ DB は読み取り専用で開くので、サービスが動いたままでよ�
   通信の相手の名前 (SNI・Host・DNS)・IP (「example.com」で、どのプロセスがそこへつないだかが分かる)。
   `C:\...` の形のパスは `\Device\HarddiskVolumeN\...` に直しても探す。表示期間内の記録だけを探し、
   種類ごとに 2,000 件まで (回数の多い順)。種類で絞れる。行をクリックすると、そのプロセスの詳細の該当する一覧
-  (ファイル・レジストリ・DLL・通信) をその対象で絞り込んで出す。VM の DB (fileops 1.26M 行、registry 0.7M 行) の全期間で 1 秒前後
-- 5 つの DB は (pid, 開始時刻) でつなぐ。サービスより前から動いていたプロセスは fileops.db / registry.db / images.db / network.db の
+  (ファイル・レジストリ・DLL・通信) をその対象で絞り込んで出す。VM の DB (file.db 1.26M 行、registry.db 0.7M 行) の全期間で 1 秒前後
+- 5 つの DB は (pid, 開始時刻) でつなぐ。サービスより前から動いていたプロセスは file.db / registry.db / image.db / network.db の
   記録から作るので親は分からない (ツリーの根に並ぶ)。OS に照会した開始時刻は起動通知の時刻と数ミリ秒ずれるので、
   同じ pid で 1 秒以内なら process.db のプロセスと同じものとみなす
 - 画面の時刻はすべて OS のタイムゾーンでのローカル時刻 (DB には UTC の FILETIME で入っていて、表示する時に直す)。
@@ -274,7 +274,7 @@ DB は読み取り専用で開くので、サービスが動いたままでよ�
 - `start_id` はアプリが見た範囲でしか紐付かない (アプリ起動前に始まったプロセス、ドロップされた起動イベントは NULL)
 - 例: `SELECT * FROM processes WHERE image_path LIKE '%\powershell.exe' ORDER BY id DESC LIMIT 20;`
 
-### fileops.db スキーマ
+### file.db スキーマ
 
 | テーブル / ビュー | 内容 |
 |---|---|
@@ -300,7 +300,7 @@ DB は読み取り専用で開くので、サービスが動いたままでよ�
 - 例: `SELECT time_utc, op, process, dos_path FROM file_ops WHERE dos_path LIKE 'C:\Users\%' ORDER BY id DESC LIMIT 50;`
 - パスはドライバから受け取った NT 形式 (`\Device\HarddiskVolume2\...`、UNC は `\Device\Mup\server\share\...`) のまま保存する。
   `dos_path` は今の `volumes` から作るので、対応の無いボリューム (シャドウコピーなど) は NULL
-- スキーマ v1, v2 (検証中の版) の fileops.db は起動時に作り直す (中身は捨てる)。v3 は列を足して v4 にする (中身は残る)
+- スキーマ v1, v2 (検証中の版) の file.db は起動時に作り直す (中身は捨てる)。v3 は列を足して v4 にする (中身は残る)
 - write はハンドルを閉じた時に 1 行 (回数とバイト数の合計)。`del` などの削除は delete op ではなく
   create 行の `flags & 8` (delete-on-close) で表れることがある (`file_ops.delete_on_close`)
 - `processes.source` 1 = ドライバの起動通知で知ったプロセス。この場合 `start_time` は process.db の起動行の `timestamp` と同じ値:
@@ -327,13 +327,13 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 
 ### registry.db スキーマ
 
-`C:\ProgramData\xtrace\registry.db` (スキーマ v3。v1 は起動時に列を足して移行。v2 → v3 は「なし」の行を未確認に戻して調べ直す)。fileops.db と同じく別ファイル・別スレッドで書く。
+`C:\ProgramData\xtrace\registry.db` (スキーマ v3。v1 は起動時に列を足して移行。v2 → v3 は「なし」の行を未確認に戻して調べ直す)。file.db と同じく別ファイル・別スレッドで書く。
 
 | テーブル/ビュー | 内容 |
 |---|---|
 | `reg_events` | 1 操作 1 行。`op` (1 create_key / 2 set_value / 3 delete_key / 4 delete_value / 5 rename_key)、`key_id`、`new_key_id` (rename_key の変更後のキー)、`value_name`、`value_type`、`data` (BLOB, 1MB で切り詰め)、`data_size` (元のサイズ)、`value` (文字列型はそのまま・MULTI_SZ は改行区切り、数値型は 10 進)、`old_value_type` / `old_data` / `old_data_size` / `old_value` (上書き・削除で消えた前の値)、`status`、`flags`、`chain_hash` |
 | `keys` | キーの NT パス (`\REGISTRY\MACHINE\...`, `\REGISTRY\USER\<SID>\...`)。1 回だけ保存して id で参照 |
-| `processes` | 操作したプロセス (fileops.db と同じ。`pid` + `start_time` で process.db の `process_events` と結合できる) |
+| `processes` | 操作したプロセス (file.db と同じ。`pid` + `start_time` で process.db の `process_events` と結合できる) |
 | `sessions` / `drop_stats` | 実行ごとの記録とドロップ数 |
 | `reg_ops` (ビュー) | `time_utc`、`op` 名、`process`、`key`、`value_type` 名などを結合して読みやすくしたもの |
 
@@ -344,18 +344,18 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
   続けて delete_key 行を書く。1 キーあたり 1024 個・合計 4MB まで (超えたら `flags & 256`)
 - 例 (ある値の変更履歴を前後の値つきで):
   `SELECT time_utc, op, process, old_value, value FROM reg_ops WHERE key LIKE '%\Run' AND value_name = 'X' ORDER BY id;`
-- 保持期間 (既定 7 日)、バッチ書き込み、チェックポイントスレッド、領域の返却は fileops.db と同じ。
+- 保持期間 (既定 7 日)、バッチ書き込み、チェックポイントスレッド、領域の返却は file.db と同じ。
   加えて、キューに溜めるデータは合計 64MB まで (大きい値が続いた時のメモリ上限)
 
-### images.db スキーマ
+### image.db スキーマ
 
-`C:\ProgramData\xtrace\images.db` (スキーマ v2。v1 は起動時に列を足して移行)。fileops.db と同じく別ファイル・別スレッドで書く。
+`C:\ProgramData\xtrace\image.db` (スキーマ v2。v1 は起動時に列を足して移行)。file.db と同じく別ファイル・別スレッドで書く。
 
 | テーブル/ビュー | 内容 |
 |---|---|
 | `image_loads` | 1 読み込み 1 行。`process_id`、`image_id`、`base` (読み込んだアドレス)、`size`、`properties` (IMAGE_INFO.Properties: bit8 カーネル / bit11 別アーキテクチャ / bit12-15 署名レベル / bit16-18 署名の種類 / bit19 一部だけのマップ)、`flags` (bit0 パスの切り詰め / bit1 名前なし)、`chain_hash` |
 | `images` | イメージのパス (OS が渡した名前のまま。`\Device\HarddiskVolume2\...` や `\SystemRoot\...`) と SHA-256 (読めなければ空文字)。同じパスでも中身が変われば別の行。v2: デジタル署名 `signer` (署名者)、`sign_status` (1 有効 / 2 署名はあるが信頼できない / 0 なし / -1 ファイルを開けない / NULL 未確認)、`sign_kind` (1 埋め込み / 2 カタログ)、`sign_error` (WinVerifyTrust の結果) |
-| `processes` / `volumes` / `sessions` / `drop_stats` | fileops.db と同じ |
+| `processes` / `volumes` / `sessions` / `drop_stats` | file.db と同じ |
 | `image_ops` (ビュー) | `time_utc`、`process`、`path`、`dos_path`、`sha256`、`signer`、`sign_status` (valid / untrusted / none / unreadable)、`sign_kind`、`kernel`、`signature` (unchecked / unsigned / authenticode / microsoft / windows など)、`signature_type` |
 
 - カーネルのイメージ (ドライバ) は pid 0 で届くので System (pid 4) に紐付ける
@@ -378,7 +378,7 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 
 ### network.db スキーマ
 
-`C:\ProgramData\xtrace\network.db` (スキーマ v3。v1 から表を足しただけなので、古い DB もそのまま開ける)。fileops.db と同じく別ファイル・別スレッドで書く。
+`C:\ProgramData\xtrace\network.db` (スキーマ v3。v1 から表を足しただけなので、古い DB もそのまま開ける)。file.db と同じく別ファイル・別スレッドで書く。
 
 | テーブル/ビュー | 内容 |
 |---|---|
@@ -392,7 +392,7 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 | `tls_handshakes` | サーバーの ServerHello。`flow_ref`、`version` (0x0303 TLS 1.2 / 0x0304 TLS 1.3)、`cipher`、`cert_count`、`chain_hash` |
 | `tls_certs` | サーバーの証明書 (TLS 1.2 以前)。`flow_ref`、`depth` (0 がサーバー)、`subject`、`issuer`、`serial`、`not_before` / `not_after`、`san`、`sha256`、`der`、`chain_hash` |
 | `dns_queries` | 名前解決 1 回 1 行。`process_id` (名前解決を呼んだアプリ)、`name`、`qtype` (1 A / 28 AAAA / 65 HTTPS など)、`status` (0 成功 / 9003 名前なし / 1460 タイムアウトなど)、`addresses` (応答の IP、カンマ区切り)、`results` (CNAME を含む OS の結果の文字列)、`chain_hash` |
-| `processes` / `sessions` / `drop_stats` | fileops.db と同じ |
+| `processes` / `sessions` / `drop_stats` | file.db と同じ |
 | `net_flows` (ビュー) | `time_utc`、`pid`、`process`、`protocol` 名、`direction` (out / in)、アドレス・ポート、`remote_name`、`server_name`、`loopback`、終わりの `ended_at` / `bytes_out` / `bytes_in` |
 | `net_dns` (ビュー) | `time_utc`、`pid`、`process`、`name`、`qtype` 名、`status`、`addresses`、`results` |
 
@@ -531,8 +531,8 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 
 ### テスト結果 (F5, Win10 22H2 VM)
 
-- サービス稼働中に同じ負荷 (19 秒): fileops.db に 52135 行を 61 バッチで保存、ドライバ・アプリともドロップ 0、
-  サービスのメモリ 15MB。5.4 万行で fileops.db は約 9MB
+- サービス稼働中に同じ負荷 (19 秒): file.db に 52135 行を 61 バッチで保存、ドライバ・アプリともドロップ 0、
+  サービスのメモリ 15MB。5.4 万行で file.db は約 9MB
 
 ### テスト結果 (F6, Win10 22H2 VM, 4 vCPU)
 
@@ -571,8 +571,8 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
   `\Device\HarddiskVolume2\...` のパスと status 0xC0000022 で残った
 - レジストリ: 上書きで前の値 (DWORD 1 → 2)、値削除で消えた値 ("before")、`RegRenameKey` で Old → New、
   キー削除で中の 2 つの値 (with key)、SetValue を拒否したキーへの `reg add` が 0xC0000022 で記録された
-- v3 の fileops.db、v1 の registry.db は起動時に移行され、既存の行は残った
-- `--verify`: 3 つとも OK。reg_events の値の書き換え、fileops の `paths` (参照先) の書き換え、
+- v3 の file.db、v1 の registry.db は起動時に移行され、既存の行は残った
+- `--verify`: 3 つとも OK。reg_events の値の書き換え、file.db の `paths` (参照先) の書き換え、
   reg_events の途中 1 行の削除がそれぞれ BROKEN として該当 id で報告され、元に戻すと OK に戻った
 
 ### テスト結果 (R5: Driver Verifier, Win10 22H2 VM)
@@ -606,12 +606,12 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
   ドロップ 0、`--verify` は 3 つとも OK。サービスのメモリはバーストのたびに増えて 2 回目以降 108MB で頭打ち、ハンドルは 96～109 で一定、
   CPU は 30 分で 69 秒 (バースト込み、1 コアの約 4%)。ドライバのページプールは 22MB (リング) で一定、
   非ページプールは 1.6KB → 10KB 前後 (開いているハンドルのコンテキスト、増減あり)。
-  fileops.db の WAL は 64MB で頭打ち。バースト中のファイル操作は 136 組/秒 (普段の負荷と DB 書き込みが重なるため)
+  file.db の WAL は 64MB で頭打ち。バースト中のファイル操作は 136 組/秒 (普段の負荷と DB 書き込みが重なるため)
 - 何もしない 40 分 (ログオンなし):
   - 非ページプール (プールタグ `PLog`、今の `XTrc`): 2000 ハンドルを開いた間は 2069 件まで増え、閉じてから 8 分で 70 件 (約 10KB) に戻った。
     その後 30 分以上 70～72 件で横ばいで、リークはない
-  - DB の増え方: registry.db 毎分 345 行・74KB、fileops.db 毎分 235 行・34KB、process.db 毎分 17 行。
-    保持期間 7 日で registry.db 約 0.74GB、fileops.db 約 0.34GB
+  - DB の増え方: registry.db 毎分 345 行・74KB、file.db 毎分 235 行・34KB、process.db 毎分 17 行。
+    保持期間 7 日で registry.db 約 0.74GB、file.db 約 0.34GB
 
 ### テスト結果 (コードレビューの修正, Win10 22H2 VM)
 
@@ -629,7 +629,7 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 
 ### テスト結果 (I1: イメージの読み込み, Win10 22H2 VM)
 
-- インストーラーで上書きすると、再起動なしでドライバがプロトコル v6 に入れ替わり、images.db が作られた
+- インストーラーで上書きすると、再起動なしでドライバがプロトコル v6 に入れ替わり、image.db が作られた
 - `powershell -Command exit` を 40 個と `cmd /c ver` を 40 回: 12 秒で 4,931 件 (イメージ 111 種類、プロセス 148)、
   ドライバ・アプリとも取りこぼし 0。SHA-256 が取れなかったイメージ 0
 - 署名レベルは windows (12) と unchecked (0) がほぼ半々。`--verify` は 4 つの DB とも OK
@@ -637,7 +637,7 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 
 ### テスト結果 (I2: デジタル署名, Win10 22H2 VM)
 
-- v1 の images.db が v2 に移行され、前から記録していたイメージ 165 件も起動時に調べて埋まった
+- v1 の image.db が v2 に移行され、前から記録していたイメージ 165 件も起動時に調べて埋まった
 - イメージ 551 件: Microsoft Windows 481、Microsoft Corporation 31、XTrace Test Cert 2 (VM はテスト証明書を信頼している) など。
   署名なし 26 (.NET のネイティブイメージ `*.ni.dll`、xtrace-svc.exe など)、ファイルを開けない 6 (DISM が一時フォルダに置いて消した DLL)
 - 新しいイメージ 380 件の署名確認を含むバッチの書き込みは合計 27 秒 (最大 15 秒)。キューは 50,000 件あるので取りこぼしは 0
@@ -659,15 +659,15 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
   失敗していた (実際には止まっていた)。→ 停止の要求を受けたら STOP_PENDING (目安 30 秒) を返すようにした。`Restart-Service` は 4.8 秒で終わる
 - 署名を別スレッドにした後の再起動: 起動 4 秒後から記録、起動から 9 分でイメージ 5,475 件 (カーネル 100 件)、取りこぼしは全 DB で 0。
   新しいイメージは無く署名の確認は 0 件だったが、書き込みは images 最大 23 秒 (合計 67 秒、SHA-256 の計算 862 件を含む)、
-  fileops 最大 17 秒、registry 最大 7 秒かかった。署名と関係なく、起動直後はディスクが混んで全部の DB の書き込みが遅い
+  file 最大 17 秒、registry 最大 7 秒かかった。署名と関係なく、起動直後はディスクが混んで全部の DB の書き込みが遅い
 - 1 秒以上かかった書き込みと保持期間の処理は、内訳をログに出す (`<db>: slow batch 9628ms rows=1000 (prepare=0ms insert=9460ms commit=167ms)`)。
   再起動して取った内訳 (VM のディスクは QEMU の ATA で、何もしていない時でも書き込みに 10〜70 ms):
   - 遅いのはサービスがつながってから約 75 秒だけ (起動からサービスがつながるまでにドライバに溜まった分を 1,000 件ずつ書く間)
-  - fileops / registry は `insert` がほぼ全部 (fileops 最大 21 秒、registry 最大 6.6 秒)。再起動で OS のキャッシュが空になり、
-    大きな DB (registry.db 368MB、fileops.db 196MB) の索引をディスクから読み直しているため。コミットは速い
+  - file / registry は `insert` がほぼ全部 (file 最大 21 秒、registry 最大 6.6 秒)。再起動で OS のキャッシュが空になり、
+    大きな DB (registry.db 368MB、file.db 196MB) の索引をディスクから読み直しているため。コミットは速い
   - images は SHA-256 の計算がほぼ全部 (1,000 件で 18 秒)。ハッシュのキャッシュはメモリだけなので、起動のたびに読み込まれた
     DLL を全部読み直している
-  - 保持期間の処理が起動直後に走り、fileops 14.5 秒、registry 5.5 秒、images 5.6 秒かかって溜まった分の書き込みと重なっている
+  - 保持期間の処理が起動直後に走り、file 14.5 秒、registry 5.5 秒、image 5.6 秒かかって溜まった分の書き込みと重なっている
 
 ### テスト結果 (N1〜N5: 通信, Win10 22H2 VM)
 

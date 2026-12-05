@@ -33,11 +33,11 @@ use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
 
 const DATA_DIR: &str = r"C:\ProgramData\xtrace";
 const DEFAULT_DB: &str = r"C:\ProgramData\xtrace\process.db";
-const DEFAULT_FILE_DB: &str = r"C:\ProgramData\xtrace\fileops.db";
+const DEFAULT_FILE_DB: &str = r"C:\ProgramData\xtrace\file.db";
 const DEFAULT_FILE_RETENTION_DAYS: u32 = 7;
 const DEFAULT_REG_DB: &str = r"C:\ProgramData\xtrace\registry.db";
 const DEFAULT_REG_RETENTION_DAYS: u32 = 7;
-const DEFAULT_IMAGE_DB: &str = r"C:\ProgramData\xtrace\images.db";
+const DEFAULT_IMAGE_DB: &str = r"C:\ProgramData\xtrace\image.db";
 const DEFAULT_IMAGE_RETENTION_DAYS: u32 = 7;
 const DEFAULT_NET_DB: &str = r"C:\ProgramData\xtrace\network.db";
 const DEFAULT_NET_RETENTION_DAYS: u32 = 7;
@@ -853,7 +853,7 @@ fn usage(msg: &str) -> ! {
         "         --net-events [FILTER]     also print network flows whose line contains FILTER (pid, address, port)"
     );
     eprintln!(
-        "data dir: {DATA_DIR} (process.db, fileops.db, registry.db, images.db, network.db, xtrace-svc.log)"
+        "data dir: {DATA_DIR} (process.db, file.db, registry.db, image.db, network.db, xtrace-svc.log)"
     );
     std::process::exit(2);
 }

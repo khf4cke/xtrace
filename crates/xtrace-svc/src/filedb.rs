@@ -1,4 +1,4 @@
-//! ファイル操作の保存先 (fileops.db)。プロセス用 DB とは別ファイル・別スレッド。
+//! ファイル操作の保存先 (file.db)。プロセス用 DB とは別ファイル・別スレッド。
 //! 各行は `processes` (pid + 開始時刻) に紐付け、古い行は保持期間を過ぎたら消す。
 
 use std::{
@@ -279,7 +279,7 @@ impl FileDbWriter {
         ckpt_conn.busy_timeout(Duration::from_secs(5))?;
         let ckpt = std::thread::Builder::new()
             .name("filedb-checkpoint".into())
-            .spawn(move || checkpoint_loop(ckpt_conn, stop_rx, "fileops"))
+            .spawn(move || checkpoint_loop(ckpt_conn, stop_rx, "file"))
             .expect("spawn filedb-checkpoint");
         Ok(Self {
             tx: Some(tx),
@@ -359,13 +359,13 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if version > SCHEMA_VERSION {
         return Err(rusqlite::Error::InvalidParameterName(format!(
-            "fileops schema v{version} is newer than this app (v{SCHEMA_VERSION})"
+            "file schema v{version} is newer than this app (v{SCHEMA_VERSION})"
         )));
     }
     let old = (1..3).contains(&version);
     let reset = if old {
         crate::log!(
-            "fileops: schema v{version} is replaced by v{SCHEMA_VERSION} (old file events are discarded)"
+            "file: schema v{version} is replaced by v{SCHEMA_VERSION} (old file events are discarded)"
         );
         "DROP VIEW IF EXISTS file_ops; DROP TABLE IF EXISTS file_events; DROP TABLE IF EXISTS paths;
          DROP TABLE IF EXISTS volumes; DROP TABLE IF EXISTS drop_stats; DROP TABLE IF EXISTS processes; DROP TABLE IF EXISTS sessions;"
@@ -374,7 +374,7 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     };
     // v3: 列を足す (SCHEMA の新しいインデックスより先に)
     let add_columns: String = if version == 3 {
-        crate::log!("fileops: schema v3 is upgraded to v{SCHEMA_VERSION}");
+        crate::log!("file: schema v3 is upgraded to v{SCHEMA_VERSION}");
         V4_COLUMNS
             .iter()
             .map(|c| format!("ALTER TABLE file_events ADD COLUMN {c};"))
@@ -618,7 +618,7 @@ fn writer_loop(
             let started = Instant::now();
             crate::slow::begin();
             if let Err(e) = record_volumes(&conn) {
-                crate::log!("fileops: recording volumes failed: {e}");
+                crate::log!("file: recording volumes failed: {e}");
             }
             match apply_retention(&conn, retention_days) {
                 Ok(n) => {
@@ -627,13 +627,13 @@ fn writer_loop(
                         paths.cache.clear(); // 消えた paths.id を使わないように
                     }
                 }
-                Err(e) => crate::log!("fileops: retention failed: {e}"),
+                Err(e) => crate::log!("file: retention failed: {e}"),
             }
             // 長く操作のなかったプロセスの行は events が無くても消えるので、毎回忘れる
             procs.forget_rows();
-            crate::chain::log_head(&conn, "file_events", "fileops", &chain_prev);
+            crate::chain::log_head(&conn, "file_events", "file", &chain_prev);
             let ms = started.elapsed().as_millis() as u64;
-            crate::slow::end("fileops", "retention", 0, ms);
+            crate::slow::end("file", "retention", 0, ms);
             next_retention = Instant::now() + RETENTION_CHECK;
         }
 
@@ -667,7 +667,7 @@ fn writer_loop(
                 &mut chain_prev,
             );
             let ms = t.elapsed().as_millis() as u64;
-            crate::slow::end("fileops", "batch", batch.len(), ms);
+            crate::slow::end("file", "batch", batch.len(), ms);
             stats.flush_ms += ms;
             stats.max_flush_ms = stats.max_flush_ms.max(ms);
             match r {
@@ -676,7 +676,7 @@ fn writer_loop(
                     stats.batches += 1;
                 }
                 Err(e) => {
-                    crate::log!("fileops: batch of {} failed: {e}", batch.len());
+                    crate::log!("file: batch of {} failed: {e}", batch.len());
                     // ロールバックで消えた id を覚えたままにしない
                     procs.forget_rows();
                     paths.cache.clear();
@@ -691,7 +691,7 @@ fn writer_loop(
         }
     }
 
-    crate::chain::log_head(&conn, "file_events", "fileops", &chain_prev);
+    crate::chain::log_head(&conn, "file_events", "file", &chain_prev);
     let now = filetime_now();
     conn.execute(
         "UPDATE sessions SET ended_at = ?1, ended_at_utc = ?2, events_received = ?3,
@@ -926,7 +926,7 @@ fn apply_retention(conn: &Connection, days: u32) -> rusqlite::Result<u64> {
         let mut stmt = conn.prepare("PRAGMA incremental_vacuum")?;
         let mut rows = stmt.query([])?;
         while rows.next()?.is_some() {}
-        crate::log!("fileops: retention removed {total} rows older than {days} days");
+        crate::log!("file: retention removed {total} rows older than {days} days");
     }
     Ok(total)
 }
@@ -1040,7 +1040,7 @@ mod tests {
     #[ignore]
     fn bench_flush() {
         let dir = std::env::temp_dir().join(format!("xtrace-filedb-bench-{}", std::process::id()));
-        let path = dir.join("fileops.db");
+        let path = dir.join("file.db");
         let _ = std::fs::remove_dir_all(&dir);
         let mut conn = open(&path).unwrap();
         conn.execute(
@@ -1098,7 +1098,7 @@ mod tests {
     #[test]
     fn writes_and_links_processes() {
         let dir = std::env::temp_dir().join(format!("xtrace-filedb-test-{}", std::process::id()));
-        let path = dir.join("fileops.db");
+        let path = dir.join("file.db");
         let _ = std::fs::remove_dir_all(&dir);
         let mut conn = open(&path).unwrap();
         conn.execute(

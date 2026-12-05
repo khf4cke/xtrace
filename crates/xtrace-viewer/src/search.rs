@@ -258,13 +258,13 @@ pub fn search(dir: &Path, snap: &Snapshot, query: &str, scope: Scope) -> Results
         run("process.db", &|c, r| processes(c, snap, from, q, r));
     }
     if scope.files {
-        run("fileops.db", &|c, r| files(c, &map, from, q, r));
+        run("file.db", &|c, r| files(c, &map, from, q, r));
     }
     if scope.registry {
         run("registry.db", &|c, r| registry(c, &map, from, q, r));
     }
     if scope.images {
-        run("images.db", &|c, r| images(c, &map, from, q, r));
+        run("image.db", &|c, r| images(c, &map, from, q, r));
     }
     if scope.network {
         run("network.db", &|c, r| network(c, &map, from, q, r));

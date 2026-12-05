@@ -1,7 +1,7 @@
-//! 4 つの DB (process.db / fileops.db / registry.db / images.db) を読み取り専用で開いて、
+//! 4 つの DB (process.db / file.db / registry.db / image.db) を読み取り専用で開いて、
 //! プロセスの親子ツリーと、各プロセスが操作したファイル・レジストリ、読み込んだ DLL をまとめる。
 //!
-//! プロセスは (pid, 開始時刻 FILETIME) で一意。fileops.db / registry.db の `processes.start_time` は
+//! プロセスは (pid, 開始時刻 FILETIME) で一意。file.db / registry.db の `processes.start_time` は
 //! process.db の create 行の `timestamp` と同じ値なので、これで 3 つをつなぐ。
 
 use std::{
@@ -80,10 +80,10 @@ pub struct Proc {
     pub session: i64,
     /// まだ動いている (終了の記録が無く、今の起動以降 / 最新のセッションで起動した)
     pub alive: bool,
-    /// fileops.db / registry.db の processes.id
+    /// file.db / registry.db の processes.id
     pub file_ids: Vec<i64>,
     pub reg_ids: Vec<i64>,
-    /// images.db の processes.id
+    /// image.db の processes.id
     pub image_ids: Vec<i64>,
     /// network.db の processes.id
     pub net_ids: Vec<i64>,
@@ -288,12 +288,12 @@ pub fn load(dir: &Path, from: Option<i64>) -> Snapshot {
     }
     snap.alive_basis = rule.basis();
     for (file, kind) in [
-        ("fileops.db", Kind::File),
+        ("file.db", Kind::File),
         ("registry.db", Kind::Reg),
-        ("images.db", Kind::Image),
+        ("image.db", Kind::Image),
         ("network.db", Kind::Net),
     ] {
-        // images.db / network.db は後から足したので、無ければ何も言わない
+        // image.db / network.db は後から足したので、無ければ何も言わない
         if matches!(kind, Kind::Image | Kind::Net) && !dir.join(file).exists() {
             continue;
         }
@@ -843,15 +843,15 @@ pub fn load_detail(
     }
     if !image_ids.is_empty()
         && let Err(e) =
-            open(&dir.join("images.db")).and_then(|c| image_detail(&c, from, image_ids, &mut d))
+            open(&dir.join("image.db")).and_then(|c| image_detail(&c, from, image_ids, &mut d))
     {
-        d.warnings.push(format!("images.db: {e}"));
+        d.warnings.push(format!("image.db: {e}"));
     }
     if !file_ids.is_empty()
         && let Err(e) =
-            open(&dir.join("fileops.db")).and_then(|c| file_detail(&c, from, file_ids, &mut d))
+            open(&dir.join("file.db")).and_then(|c| file_detail(&c, from, file_ids, &mut d))
     {
-        d.warnings.push(format!("fileops.db: {e}"));
+        d.warnings.push(format!("file.db: {e}"));
     }
     if !reg_ids.is_empty()
         && let Err(e) =
@@ -889,7 +889,7 @@ pub fn load_histogram(dir: &Path, from: i64, to: i64, buckets: usize) -> Histogr
     };
     let size = h.bucket();
     for (file, table, kind) in [
-        ("fileops.db", "file_events", Kind::File),
+        ("file.db", "file_events", Kind::File),
         ("registry.db", "reg_events", Kind::Reg),
     ] {
         let r = open(&dir.join(file)).and_then(|c| {

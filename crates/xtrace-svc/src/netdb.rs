@@ -1,6 +1,6 @@
 //! ネットワーク通信の保存先 (network.db)。別ファイル・別スレッド。
 //! 通信の始まり (WFP の ALE_FLOW_ESTABLISHED) を 1 行ずつ `flows` に入れ、
-//! `processes` (pid + 開始時刻) に紐付ける (images.db などと同じ作り)。
+//! `processes` (pid + 開始時刻) に紐付ける (image.db などと同じ作り)。
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -61,7 +61,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     app_dropped       INTEGER NOT NULL DEFAULT 0  -- 書き込みが追いつかずアプリ側で捨てた数
 );
 
--- 通信したプロセス。pid + start_time で一意 (fileops.db の processes と同じ作り)
+-- 通信したプロセス。pid + start_time で一意 (file.db の processes と同じ作り)
 CREATE TABLE IF NOT EXISTS processes (
     id          INTEGER PRIMARY KEY,
     pid         INTEGER NOT NULL,

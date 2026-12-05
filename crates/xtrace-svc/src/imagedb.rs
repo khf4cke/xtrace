@@ -1,4 +1,4 @@
-//! イメージ (exe / DLL / ドライバ) の読み込みの保存先 (images.db)。別ファイル・別スレッド。
+//! イメージ (exe / DLL / ドライバ) の読み込みの保存先 (image.db)。別ファイル・別スレッド。
 //! 各行は `processes` (pid + 開始時刻) に紐付け、イメージはパスと SHA-256 の組で 1 回だけ保存する。
 
 use std::{
@@ -60,7 +60,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     app_dropped       INTEGER NOT NULL DEFAULT 0  -- 書き込みが追いつかずアプリ側で捨てた数
 );
 
--- 読み込んだプロセス。pid + start_time で一意 (fileops.db の processes と同じ作り)
+-- 読み込んだプロセス。pid + start_time で一意 (file.db の processes と同じ作り)
 CREATE TABLE IF NOT EXISTS processes (
     id          INTEGER PRIMARY KEY,
     pid         INTEGER NOT NULL,
@@ -86,7 +86,7 @@ CREATE TABLE IF NOT EXISTS images (
 );
 CREATE INDEX IF NOT EXISTS idx_images_sha ON images(sha256);
 
--- ボリュームのデバイス名とドライブ文字の対応 (fileops.db と同じ)
+-- ボリュームのデバイス名とドライブ文字の対応 (file.db と同じ)
 CREATE TABLE IF NOT EXISTS volumes (
     device      TEXT PRIMARY KEY,
     dos         TEXT NOT NULL,
@@ -262,7 +262,7 @@ impl ImageDbWriter {
         ckpt_conn.busy_timeout(Duration::from_secs(5))?;
         let ckpt = std::thread::Builder::new()
             .name("imagedb-checkpoint".into())
-            .spawn(move || checkpoint_loop(ckpt_conn, stop_rx, "images"))
+            .spawn(move || checkpoint_loop(ckpt_conn, stop_rx, "image"))
             .expect("spawn imagedb-checkpoint");
         Ok(Self {
             tx: Some(tx),
@@ -351,12 +351,12 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if version > SCHEMA_VERSION {
         return Err(rusqlite::Error::InvalidParameterName(format!(
-            "images schema v{version} is newer than this app (v{SCHEMA_VERSION})"
+            "image schema v{version} is newer than this app (v{SCHEMA_VERSION})"
         )));
     }
     // v1: 列を足す (SCHEMA の新しいインデックスより先に)
     if (1..SCHEMA_VERSION).contains(&version) {
-        crate::log!("images: schema v{version} is upgraded to v{SCHEMA_VERSION}");
+        crate::log!("image: schema v{version} is upgraded to v{SCHEMA_VERSION}");
     }
     let add_columns: String = if version == 1 {
         V2_COLUMNS
@@ -445,7 +445,7 @@ fn writer_loop(
             let started = Instant::now();
             crate::slow::begin();
             if let Err(e) = record_volumes(&conn) {
-                crate::log!("images: recording volumes failed: {e}");
+                crate::log!("image: recording volumes failed: {e}");
             }
             match apply_retention(&conn, retention_days) {
                 Ok(n) => {
@@ -454,12 +454,12 @@ fn writer_loop(
                         images.cache.clear();
                     }
                 }
-                Err(e) => crate::log!("images: retention failed: {e}"),
+                Err(e) => crate::log!("image: retention failed: {e}"),
             }
             procs.forget_rows();
-            crate::chain::log_head(&conn, "image_loads", "images", &chain_prev);
+            crate::chain::log_head(&conn, "image_loads", "image", &chain_prev);
             let ms = started.elapsed().as_millis() as u64;
-            crate::slow::end("images", "retention", 0, ms);
+            crate::slow::end("image", "retention", 0, ms);
             next_retention = Instant::now() + RETENTION_CHECK;
         }
 
@@ -494,7 +494,7 @@ fn writer_loop(
                 &mut chain_prev,
             );
             let ms = t.elapsed().as_millis() as u64;
-            crate::slow::end("images", "batch", batch.len(), ms);
+            crate::slow::end("image", "batch", batch.len(), ms);
             stats.flush_ms += ms;
             stats.max_flush_ms = stats.max_flush_ms.max(ms);
             match r {
@@ -507,7 +507,7 @@ fn writer_loop(
                     }
                 }
                 Err(e) => {
-                    crate::log!("images: batch of {} failed: {e}", batch.len());
+                    crate::log!("image: batch of {} failed: {e}", batch.len());
                     procs.forget_rows();
                     images.cache.clear();
                 }
@@ -521,7 +521,7 @@ fn writer_loop(
         }
     }
 
-    crate::chain::log_head(&conn, "image_loads", "images", &chain_prev);
+    crate::chain::log_head(&conn, "image_loads", "image", &chain_prev);
     let now = filetime_now();
     conn.execute(
         "UPDATE sessions SET ended_at = ?1, ended_at_utc = ?2, events_received = ?3,
@@ -765,10 +765,10 @@ fn signer_loop(mut conn: Connection, wake: Receiver<()>, stop: &AtomicBool) -> (
     loop {
         match backfill_signatures(&mut conn, &mut signs, stop) {
             Ok(n) if first && n > 0 => {
-                crate::log!("images: checked signatures of {n} earlier images");
+                crate::log!("image: checked signatures of {n} earlier images");
             }
             Ok(_) => {}
-            Err(e) => crate::log!("images: checking signatures failed: {e}"),
+            Err(e) => crate::log!("image: checking signatures failed: {e}"),
         }
         first = false;
         if stop.load(Ordering::Relaxed) {
@@ -839,7 +839,7 @@ fn apply_retention(conn: &Connection, days: u32) -> rusqlite::Result<u64> {
         let mut stmt = conn.prepare("PRAGMA incremental_vacuum")?;
         let mut rows = stmt.query([])?;
         while rows.next()?.is_some() {}
-        crate::log!("images: retention removed {total} rows older than {days} days");
+        crate::log!("image: retention removed {total} rows older than {days} days");
     }
     Ok(total)
 }
@@ -921,7 +921,7 @@ mod tests {
     #[test]
     fn writes_links_and_verifies() {
         let dir = std::env::temp_dir().join(format!("xtrace-imagedb-test-{}", std::process::id()));
-        let path = dir.join("images.db");
+        let path = dir.join("image.db");
         let _ = std::fs::remove_dir_all(&dir);
         let mut conn = open(&path).unwrap();
         conn.execute(
