@@ -52,8 +52,8 @@ cargo fmt --all
   `flt.rs` / `wfp_sys.rs` は build.rs の bindgen で作るバインディング。IRQL・ロック・プールの種類の決まりは
   README の「ドライバの仕様メモ」にあり、破ると BSOD になる (例: レジストリの値のコピー先は非ページプール、
   WFP のコールバックは DISPATCH_LEVEL、Drop で解放する型に `bool::then_some` を使わない)
-- **xtrace-svc**: `recorder.rs` がドライバから読み、`db.rs` (process.db) / `filedb.rs` / `regdb.rs` / `imagedb.rs` /
-  `netdb.rs` がそれぞれ別スレッドでまとめて INSERT する (WAL)。他の DB の行は `processes` (pid + 開始時刻) に紐付ける。
+- **xtrace-svc**: `recorder.rs` がドライバから読み、`db.rs` (process.db) / `filedb.rs` (file.db) /
+  `regdb.rs` (registry.db) / `imagedb.rs` (image.db) / `netdb.rs` (network.db) がそれぞれ別スレッドでまとめて INSERT する (WAL)。他の DB の行は `processes` (pid + 開始時刻) に紐付ける。
   `chain.rs` は改ざん検出のハッシュチェーン (各行に `chain_hash`。`--verify` で検証)。
   `netdb.rs` の `PacketMatcher` は PID の無い IP パケットを 5 タプル (ICMP は echo の id / seq や中の元パケット) で通信に紐付ける。
   `service.rs` はサービスの install / 実行、それ以外の `--show*` などはコンソールのコマンド (`main.rs`)
