@@ -31,16 +31,9 @@ use std::{
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params, types::Value};
 use sha2::{Digest, Sha256};
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, HANDLE, LUID},
-    Security::{
-        AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
-        TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
-    },
+    Foundation::HANDLE,
     Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetDriveTypeW, GetFileInformationByHandle},
-    System::Threading::{
-        GetCurrentProcess, GetCurrentThread, OpenProcessToken, SetThreadPriority,
-        THREAD_MODE_BACKGROUND_BEGIN,
-    },
+    System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN},
 };
 use xtrace_common::{FILE_FLAG_DELETE_CLEARED, FILE_FLAG_DIRECTORY, FileEvent};
 
@@ -652,38 +645,7 @@ impl Scope {
 
 /// SeBackupPrivilege を有効にする (FILE_FLAG_BACKUP_SEMANTICS で ACL に関係なく読めるように)
 fn enable_backup_privilege() -> std::io::Result<()> {
-    unsafe {
-        let mut token: HANDLE = std::ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &mut token) == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        let name: Vec<u16> = "SeBackupPrivilege".encode_utf16().chain([0]).collect();
-        let mut luid = LUID {
-            LowPart: 0,
-            HighPart: 0,
-        };
-        let mut result = Ok(());
-        if LookupPrivilegeValueW(std::ptr::null(), name.as_ptr(), &mut luid) == 0 {
-            result = Err(std::io::Error::last_os_error());
-        } else {
-            let tp = TOKEN_PRIVILEGES {
-                PrivilegeCount: 1,
-                Privileges: [LUID_AND_ATTRIBUTES {
-                    Luid: luid,
-                    Attributes: SE_PRIVILEGE_ENABLED,
-                }],
-            };
-            // 一部しか付けられなくても成功が返るので、GetLastError で確かめる
-            if AdjustTokenPrivileges(token, 0, &tp, 0, std::ptr::null_mut(), std::ptr::null_mut())
-                == 0
-                || std::io::Error::last_os_error().raw_os_error() != Some(0)
-            {
-                result = Err(std::io::Error::last_os_error());
-            }
-        }
-        CloseHandle(token);
-        result
-    }
+    crate::guard::enable_privilege("SeBackupPrivilege")
 }
 
 /// 開いたファイルの実体・サイズ・最終書き込み時刻 (ディレクトリの情報はハードリンクだと古いことがあるので、ハンドルから取る)

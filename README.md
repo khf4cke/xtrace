@@ -264,11 +264,24 @@ DB は読み取り専用で開くので、サービスが動いたままでよ�
 - インストール直後に開始し、OS 起動時も自動開始 (遅延なし) で起動直後から記録する。
   ドライバ `XTrace` は OS 起動の早い段階で読み込まれ (システム開始)、サービスがつながるまでの分をリングに溜める。
   リングがあふれた分は古い方から捨てて `dropped_total` に数える
-- 異常終了時は 5s / 10s / 30s 後に再起動 (0 以外の終了コードでも再起動)
+- 異常終了時は 5s / 10s / 30s 後に再起動 (0 以外の終了コードでも再起動)。強制終了 (`taskkill /F`) されても同じく戻る
+- 止められないように守る (`guard.rs`、install の最後に `xtrace-svc lock` を行う):
+  - サービス `XTraceSvc` とドライバ `XTrace` の SCM の権限を、止める・設定を変える・削除する・権限を変えるは SYSTEM だけにする
+    (Administrators は状態を見る・開始するだけ)。所有者も SYSTEM にする
+  - レジストリのサービスのキー `\REGISTRY\MACHINE\SYSTEM\CurrentControlSet\Services\XTraceSvc` と `...\XTrace` (下のキーも) は
+    継承を切って SYSTEM だけが書ける (Start を書き換えて無効にされないように)
+  - VM で管理者から試した結果: `sc stop` / `Stop-Service` / `sc config start= disabled` / `sc delete` / `sc sdset` / ドライバの `sc stop` /
+    レジストリの Start・Instances の書き換えはすべて「アクセスが拒否されました」。`taskkill /F` は 5 秒後に新しいプロセスで戻った
+  - 入れ替え・アンインストールでは、インストーラが一時的なタスクで SYSTEM として `xtrace-svc unlock` を実行して既定の権限に戻してから
+    止める (`common.ps1` の `Unlock-XTrace`)
+  - `xtrace-svc unlock` を管理者として実行すると、所有権を取ってから既定の権限に戻す (タスク スケジューラが動かないセーフモードでの復旧用)。
+    戻すときは `xtrace-svc lock`
+  - 誤操作やいたずらを防ぐためのもので、管理者は所有権を取れば戻せる。`fltmc unload xtrace` (SeLoadDriverPrivilege) は SCM の権限に
+    関係なく外せる。カーネルで守るのは別の作業 (案 2)
 - ログ: `C:\ProgramData\xtrace\xtrace-svc.log` (10MB を超えたら起動時に `.log.old` へ退避)
 - `C:\ProgramData\xtrace` (DB・ログ) は install 時に SYSTEM と Administrators だけに絞る (全ユーザーのコマンドラインを含むため)
-- 万一ブートのたびに BSOD する場合は、セーフモード (ドライバは読み込まれない) で起動して
-  `sc config XTrace start= demand` と `sc config XTraceSvc start= demand`
+- 万一ブートのたびに BSOD する場合は、セーフモード (ドライバは読み込まれない) で起動して、管理者のコマンドプロンプトで
+  `"C:\Program Files\xtrace\xtrace-svc.exe" unlock` → `sc config XTrace start= demand` と `sc config XTraceSvc start= demand`
 
 ### DB スキーマ
 

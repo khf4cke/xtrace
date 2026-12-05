@@ -8,6 +8,7 @@ mod dns;
 mod dnsmsg;
 mod enrich;
 mod filedb;
+mod guard;
 mod hashdb;
 mod imagedb;
 mod log;
@@ -70,6 +71,10 @@ enum Command {
     Verify,
     Install,
     Uninstall,
+    /// サービスとドライバを SYSTEM 以外が止められないようにする (install の最後にも行う)
+    Lock,
+    /// 守りを外す (SYSTEM として実行する。インストーラが入れ替えの前に使う)
+    Unlock,
     Service,
 }
 
@@ -461,9 +466,14 @@ fn main() {
                         .flat_map(|u| [OsString::from("--rdap-url"), OsString::from(u)]),
                 )
                 .collect();
-            report(service::install(launch))
+            match service::install(launch) {
+                Ok(()) => guard_result(guard::lock()),
+                Err(e) => report(Err(e)),
+            }
         }
         Command::Uninstall => report(service::uninstall()),
+        Command::Lock => guard_result(guard::lock()),
+        Command::Unlock => guard_result(guard::unlock()),
         Command::Service => {
             if let Err(e) = log::init_file(std::path::Path::new(SERVICE_LOG)) {
                 eprintln!("cannot open log {SERVICE_LOG}: {e}");
@@ -569,6 +579,16 @@ fn verify_all(targets: &[(PathBuf, &str, &str)]) -> i32 {
     code
 }
 
+fn guard_result(result: std::io::Result<()>) -> i32 {
+    match result {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("error: {e} (lock は管理者、unlock は SYSTEM として実行する)");
+            1
+        }
+    }
+}
+
 fn report(result: windows_service::Result<()>) -> i32 {
     match result {
         Ok(()) => 0,
@@ -627,6 +647,14 @@ fn parse_args() -> Args {
         }
         Some("uninstall") => {
             args.command = Command::Uninstall;
+            it.next();
+        }
+        Some("lock") => {
+            args.command = Command::Lock;
+            it.next();
+        }
+        Some("unlock") => {
+            args.command = Command::Unlock;
             it.next();
         }
         _ => {}
@@ -886,6 +914,12 @@ fn usage(msg: &str) -> ! {
         "       xtrace-svc install [OPTIONS]                        register Windows service"
     );
     eprintln!("       xtrace-svc uninstall                                remove Windows service");
+    eprintln!(
+        "       xtrace-svc lock                                     only SYSTEM can stop, reconfigure or delete the service and driver (done by install)"
+    );
+    eprintln!(
+        "       xtrace-svc unlock                                   [SYSTEM] restore the default permissions (before updating)"
+    );
     eprintln!("options: --db PATH                 process DB");
     eprintln!("         --file-db PATH            file operation DB");
     eprintln!("         --no-file-db              do not record file operations");

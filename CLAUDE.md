@@ -59,7 +59,8 @@ cargo fmt --all
   止まっていた間の変更は起動直後に NTFS の変更ジャーナル (`usn.rs`) から拾い、読んだ位置を `journals` 表に保存する。
   計算スレッドは結果を書き込みスレッドへ送るだけで、行は pid ときっかけの操作の時刻だけ持つ (processes 表は無い)。
   `netdb.rs` の `PacketMatcher` は PID の無い IP パケットを 5 タプル (ICMP は echo の id / seq や中の元パケット) で通信に紐付ける。
-  `service.rs` はサービスの install / 実行、それ以外の `--show*` などはコンソールのコマンド (`main.rs`)
+  `service.rs` はサービスの install / 実行、`guard.rs` はサービスとドライバを SYSTEM 以外が止められないようにする権限設定、
+  それ以外の `--show*` などはコンソールのコマンド (`main.rs`)
 - **xtrace-pcap**: 通信を pcapng に書き出す・IP / ICMP の解析・相手の詳しい情報 (`peer.rs`)。サービスとビューアで共用
 - **xtrace-rdap**: RDAP で IP の持ち主を調べる。回数の上限 (24 時間 500 回、うちビューア 100 回) はサービスと
   ビューアでファイルを共有して守る。利用条件のため結果を公開・配布しない
@@ -79,4 +80,6 @@ cargo fmt --all
   VM で `powershell -ExecutionPolicy Bypass -File C:\work\deploy.ps1` (サイレントインストール)
 - VM の DB を見る: `C:\work\sql.exe <db> "<sql>"`。複雑な SQL は引用符が崩れるので .ps1 に書いて送る。
   手元で見るときは `C:\work\dbcopy.ps1` (VACUUM INTO) で作ったコピーを持ってきてビューアで開く
+- サービスとドライバは SYSTEM 以外が止められない (`guard.rs`)。インストーラは自分で守りを外すので配布の手順は同じ。
+  手で止める・設定を変えるときは先に `"C:\Program Files\xtrace\xtrace-svc.exe" unlock` (終わったら `lock`)
 - VM の再起動は必ずユーザーに確かめてから

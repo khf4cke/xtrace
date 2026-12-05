@@ -34,8 +34,39 @@ function Wait-Stopped([string]$name) {
     if ((Get-Service $name).Status -ne 'Stopped') { throw "$name did not stop" }
 }
 
+# サービスかドライバが守られている (管理者に止める権限 WP が無い) か
+function Test-XTraceLocked {
+    foreach ($n in $SvcName, $DriverName) {
+        $sd = (sc.exe sdshow $n 2>$null) -join ''
+        if ($LASTEXITCODE -ne 0) { continue }
+        if ($sd -match '\(A;;([A-Z]*);;;BA\)' -and $Matches[1] -notmatch 'WP') { return $true }
+    }
+    $false
+}
+
+# 守りを外す: 管理者には外せないので、一時的なタスクで SYSTEM として xtrace-svc unlock を実行する
+function Unlock-XTrace {
+    if (-not (Test-XTraceLocked)) { return }
+    if (-not (Test-Path $SvcExe)) { throw "$SvcExe がないため守りを外せません" }
+    $task = 'XTraceUnlock'
+    $action = New-ScheduledTaskAction -Execute $SvcExe -Argument 'unlock'
+    $principal = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+    Register-ScheduledTask -TaskName $task -Action $action -Principal $principal -Force | Out-Null
+    try {
+        Start-ScheduledTask -TaskName $task
+        Start-Sleep -Milliseconds 500
+        for ($i = 0; $i -lt 60 -and (Get-ScheduledTask -TaskName $task).State -eq 'Running'; $i++) { Start-Sleep -Milliseconds 500 }
+        $rc = (Get-ScheduledTaskInfo -TaskName $task).LastTaskResult
+    } finally {
+        Unregister-ScheduledTask -TaskName $task -Confirm:$false
+    }
+    if ($rc -ne 0 -or (Test-XTraceLocked)) { throw "xtrace-svc unlock failed ($rc)" }
+    Write-Host "Unlocked $SvcName / $DriverName"
+}
+
 function Remove-XTraceService {
     if (-not (Get-Service $SvcName -ErrorAction SilentlyContinue)) { return }
+    Unlock-XTrace
     Wait-Stopped $SvcName
     sc.exe delete $SvcName | Out-Null
     Write-Host "Removed service $SvcName"
@@ -43,6 +74,7 @@ function Remove-XTraceService {
 
 # Driver Store の xtrace パッケージ (oemNN.inf) をすべて外し、残った開発版のサービス登録も消す
 function Remove-XTraceDriver {
+    Unlock-XTrace
     Wait-Stopped $DriverName
     Get-WindowsDriver -Online |
         Where-Object { $_.OriginalFileName -like '*\xtrace_driver.inf' } |
