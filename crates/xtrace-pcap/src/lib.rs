@@ -264,6 +264,20 @@ pub fn icmp_type(p: &[u8], info: &IpInfo) -> Option<(u8, u8)> {
     Some((*p.get(at)?, *p.get(at + 1)?))
 }
 
+/// ICMP / ICMPv6 の echo なら (要求か, 識別子, 番号)。echo の応答は要求と同じ識別子・番号で返ってくる
+pub fn icmp_echo(p: &[u8], info: &IpInfo) -> Option<(bool, u16, u16)> {
+    let (t, _) = icmp_type(p, info)?;
+    let request = match (info.protocol, t) {
+        (1, 8) | (58, 128) => true,
+        (1, 0) | (58, 129) => false,
+        _ => return None,
+    };
+    let at = info.header_len.checked_sub(4)?;
+    let id = u16::from_be_bytes([*p.get(at)?, *p.get(at + 1)?]);
+    let seq = u16::from_be_bytes([*p.get(at + 2)?, *p.get(at + 3)?]);
+    Some((request, id, seq))
+}
+
 /// ICMP / ICMPv6 のエラーなら (種類, コード, 中の元のパケット)。元のパケットは IP ヘッダと先頭 8 バイト以上
 pub fn icmp_error_inner(p: &[u8], info: &IpInfo) -> Option<(u8, u8, IpInfo)> {
     let (t, code) = icmp_type(p, info)?;
@@ -850,6 +864,7 @@ mod tests {
         assert_eq!((info.protocol, info.src_port, info.dst_port), (1, 0, 0));
         assert_eq!(info.header_len, 28);
         assert_eq!(icmp_type(&p, &info), Some((8, 0)));
+        assert_eq!(icmp_echo(&p, &info), Some((true, 1, 1)));
         assert!(icmp_error_inner(&p, &info).is_none());
         assert_eq!(icmp_name(false, 8, 0), "echo request");
         assert_eq!(icmp_name(false, 11, 0), "time exceeded (TTL)");

@@ -782,7 +782,7 @@ fn writer_loop(
                     procs.forget_rows();
                     // ロールバックした行を指さないように (この後の中身は書けなくなる)
                     flow_rows.clear();
-                    matcher.rows.clear();
+                    matcher.clear();
                 }
             }
             batch.clear();
@@ -791,9 +791,8 @@ fn writer_loop(
             if flow_rows.len() > FLOW_ROWS_MAX {
                 flow_rows.clear();
             }
-            if matcher.rows.len() > FLOW_ROWS_MAX || matcher.saved.len() > FLOW_ROWS_MAX {
-                matcher.rows.clear();
-                matcher.saved.clear();
+            if matcher.len() > FLOW_ROWS_MAX {
+                matcher.clear();
             }
         }
         if closed {
@@ -893,7 +892,7 @@ fn tuple_key(
     remote: IpAddr,
     remote_port: u16,
 ) -> TupleKey {
-    if matches!(protocol, 6 | 17) {
+    if has_ports(protocol) {
         (protocol, local, local_port, remote, remote_port)
     } else {
         (protocol, local, 0, remote, 0)
@@ -1150,12 +1149,74 @@ const SNIFF_MAX: usize = 50_000;
 /// パケットと通信の紐付け
 #[derive(Default)]
 struct PacketMatcher {
-    /// 5 タプル → flows.id (同じ 5 タプルなら新しい通信)
+    /// 5 タプル → flows.id (同じ 5 タプルなら新しい通信)。TCP / UDP
     rows: HashMap<TupleKey, i64>,
+    /// ポートの無いプロトコル: (プロトコル, ローカル IP, 相手 IP) → (通信の始まりの時刻, flows.id) の新しいもの。
+    /// 同じ相手に何本も通信がある (ping は 1 回ごと、tracert は 1 発ごと) ので、時刻の一番近いものに付ける
+    portless: HashMap<TupleKey, VecDeque<(i64, i64)>>,
+    /// ICMP の echo: (プロトコル, ローカル IP, 相手 IP, 識別子, 番号) → 要求のパケットを付けた flows.id。
+    /// 応答と、中に要求が入ったエラー (TTL 切れなど) はこれで要求と同じ通信に付ける
+    echo: HashMap<(u8, IpAddr, IpAddr, u16, u16), i64>,
     /// (flows.id, 向き) → これまでに保存したペイロードのバイト数
     saved: HashMap<(i64, u8), u64>,
     /// 1 通信・片方向あたり保存するペイロードのバイト数 (u32::MAX = 上限なし)
     capture_bytes: u32,
+}
+
+/// ポートの無いプロトコルで 1 つの (ローカル, 相手) に覚えておく通信の数
+const PORTLESS_PER_KEY: usize = 64;
+
+impl PacketMatcher {
+    /// 書き終えたバッチの通信 ((5 タプル, 始まりの時刻, flows.id)) を覚える
+    fn add(&mut self, flows: Vec<(TupleKey, i64, i64)>) {
+        for (key, ts, id) in flows {
+            if has_ports(key.0) {
+                self.rows.insert(key, id);
+            } else {
+                let list = self.portless.entry(key).or_default();
+                list.push_back((ts, id));
+                if list.len() > PORTLESS_PER_KEY {
+                    list.pop_front();
+                }
+            }
+        }
+    }
+
+    /// パケット (時刻 `ts`) の通信。`new` はこのバッチでまだ覚えていない通信。
+    /// ポートの無いプロトコルは、同じアドレスの通信のうち始まりが `ts` に一番近いもの
+    fn find(&self, new: &[(TupleKey, i64, i64)], key: TupleKey, ts: i64) -> Option<i64> {
+        if has_ports(key.0) {
+            return new
+                .iter()
+                .rev()
+                .find(|(k, _, _)| *k == key)
+                .map(|(_, _, id)| *id)
+                .or_else(|| self.rows.get(&key).copied());
+        }
+        let old = self.portless.get(&key).into_iter().flatten().copied();
+        let fresh = new
+            .iter()
+            .filter(|(k, _, _)| *k == key)
+            .map(|(_, t, id)| (*t, *id));
+        old.chain(fresh)
+            .min_by_key(|(t, id)| ((t - ts).unsigned_abs(), std::cmp::Reverse(*id)))
+            .map(|(_, id)| id)
+    }
+
+    fn len(&self) -> usize {
+        self.rows.len() + self.portless.len() + self.echo.len() + self.saved.len()
+    }
+
+    fn clear(&mut self) {
+        self.rows.clear();
+        self.portless.clear();
+        self.echo.clear();
+        self.saved.clear();
+    }
+}
+
+fn has_ports(protocol: u8) -> bool {
+    matches!(protocol, 6 | 17)
 }
 
 /// 名前解決の応答: IP アドレス → (問い合わせたプロセス, 時刻, 名前)
@@ -1308,7 +1369,7 @@ fn flush(
     // ロールバックした時に flow_rows を戻せるよう、このバッチで足したものは後で入れる
     let mut new_rows: Vec<(u64, i64)> = Vec::new();
     let mut ended: Vec<u64> = Vec::new();
-    let mut new_tuples: Vec<(TupleKey, i64)> = Vec::new();
+    let mut new_tuples: Vec<(TupleKey, i64, i64)> = Vec::new();
     {
         let mut insert = tx.prepare_cached(
             "INSERT INTO flows
@@ -1396,6 +1457,7 @@ fn flush(
                     if let (Ok(l), Ok(rem)) = (r.local_addr.parse(), r.remote_addr.parse()) {
                         new_tuples.push((
                             tuple_key(r.protocol, l, r.local_port, rem, r.remote_port),
+                            r.timestamp,
                             row_id,
                         ));
                     }
@@ -1508,7 +1570,7 @@ fn flush(
     crate::slow::mark("commit");
     *chains = c;
     flow_rows.extend(new_rows);
-    matcher.rows.extend(new_tuples);
+    matcher.add(new_tuples);
     for id in ended {
         flow_rows.remove(&id);
         // 終わりは同じバッチの中身より先に来ることがある (DNS はすぐソケットを閉じる) ので、バッチの後で忘れる
@@ -1558,7 +1620,7 @@ struct PacketRow<'a> {
 fn packet_row<'a>(
     p: &'a PacketRecord,
     m: &mut PacketMatcher,
-    new: &[(TupleKey, i64)],
+    new: &[(TupleKey, i64, i64)],
 ) -> PacketRow<'a> {
     let inbound = p.direction == xtrace_common::NET_DIR_INBOUND;
     let info = if p.flags & xtrace_common::NET_DATA_NO_IP_HEADER == 0 {
@@ -1591,29 +1653,52 @@ fn packet_row<'a>(
     } else {
         (i.src, i.src_port, i.dst, i.dst_port)
     };
-    let find = |key: TupleKey| {
-        new.iter()
-            .rev()
-            .find(|(k, _)| *k == key)
-            .map(|(_, id)| *id)
-            .or_else(|| m.rows.get(&key).copied())
-    };
-    row.flow_ref = find(tuple_key(i.protocol, l, lp, r, rp));
+    let ts = p.timestamp;
+    let find = |m: &PacketMatcher, key: TupleKey| m.find(new, key, ts);
+    let echo = xtrace_pcap::icmp_echo(&p.data, &i);
+    // echo の応答は要求と同じ識別子・番号で返ってくるので、要求を付けた通信に付ける
+    if let Some((false, id, seq)) = echo {
+        row.flow_ref = m.echo.get(&(i.protocol, l, r, id, seq)).copied();
+    }
+    if row.flow_ref.is_none() {
+        row.flow_ref = find(m, tuple_key(i.protocol, l, lp, r, rp));
+    }
+    if let (Some(flow), Some((true, id, seq))) = (row.flow_ref, echo) {
+        m.echo.insert((i.protocol, l, r, id, seq), flow);
+    }
     // 受信した ICMP のエラー (TTL 切れ・宛先到達不能など) は、返してきたのが途中のルーターなどで 5 タプルが
-    // 合わない。中に入っている元の (こちらが送った) パケットの 5 タプルで、その通信に紐付ける
+    // 合わない。中に入っている元の (こちらが送った) パケットで、その通信に紐付ける。元が echo の要求なら
+    // 識別子・番号で (tracert は同じ相手に何発も送るので、どの 1 発へのエラーか)、それ以外は 5 タプルで
     if row.flow_ref.is_none()
         && inbound
         && let Some((_, _, inner)) = xtrace_pcap::icmp_error_inner(&p.data, &i)
-        && let Some(id) = find(tuple_key(
-            inner.protocol,
-            inner.src,
-            inner.src_port,
-            inner.dst,
-            inner.dst_port,
-        ))
     {
-        row.flow_ref = Some(id);
-        row.flags |= xtrace_common::NET_DATA_ICMP_ERROR;
+        let inner_echo = p
+            .data
+            .get(i.header_len..)
+            .and_then(|q| xtrace_pcap::icmp_echo(q, &inner));
+        let by_echo = match inner_echo {
+            Some((true, id, seq)) => m
+                .echo
+                .get(&(inner.protocol, inner.src, inner.dst, id, seq))
+                .copied(),
+            _ => None,
+        };
+        if let Some(id) = by_echo.or_else(|| {
+            find(
+                m,
+                tuple_key(
+                    inner.protocol,
+                    inner.src,
+                    inner.src_port,
+                    inner.dst,
+                    inner.dst_port,
+                ),
+            )
+        }) {
+            row.flow_ref = Some(id);
+            row.flags |= xtrace_common::NET_DATA_ICMP_ERROR;
+        }
     }
     let keep_all = match row.flow_ref {
         Some(id) => {
@@ -2216,20 +2301,24 @@ Host: example.com
             [],
         )
         .unwrap();
-        // ICMP の通信: WFP はポートの欄に種類 (8 = echo request) とコードを入れてくる
-        let mut ping = NetEvent {
-            timestamp: 120,
-            flow_id: 120,
-            pid: 4,
-            kind: xtrace_common::NET_KIND_FLOW,
-            ip_version: 4,
-            protocol: 1,
-            local_port: 8,
-            remote_port: 0,
-            ..Default::default()
+        // ICMP の通信: WFP はポートの欄に種類 (8 = echo request) とコードを入れてくる。
+        // tracert のように同じ相手へ 1 発ごとに通信ができる (時刻 120, 121, 122 → flows.id 2, 3, 4)
+        let ping = |ts: i64| {
+            let mut e = NetEvent {
+                timestamp: ts,
+                flow_id: ts as u64,
+                pid: 4,
+                kind: xtrace_common::NET_KIND_FLOW,
+                ip_version: 4,
+                protocol: 1,
+                local_port: 8,
+                remote_port: 0,
+                ..Default::default()
+            };
+            e.local_addr[..4].copy_from_slice(&[10, 0, 0, 2]);
+            e.remote_addr[..4].copy_from_slice(&[1, 1, 1, 1]);
+            Msg::Flow(FlowRecord::from(&e))
         };
-        ping.local_addr[..4].copy_from_slice(&[10, 0, 0, 2]);
-        ping.remote_addr[..4].copy_from_slice(&[1, 1, 1, 1]);
         let ip4 = |protocol: u8, src: [u8; 4], dst: [u8; 4], body: &[u8]| {
             let mut p = vec![0x45, 0];
             p.extend_from_slice(&((20 + body.len()) as u16).to_be_bytes());
@@ -2239,8 +2328,14 @@ Host: example.com
             p.extend_from_slice(body);
             p
         };
-        let echo = ip4(1, [10, 0, 0, 2], [1, 1, 1, 1], &[8, 0, 0, 0, 0, 1, 0, 1]);
-        let reply = ip4(1, [1, 1, 1, 1], [10, 0, 0, 2], &[0, 0, 0, 0, 0, 1, 0, 1]);
+        // echo の要求 (識別子 1、番号 seq) と応答
+        let echo = |t: u8, seq: u8| [t, 0, 0, 0, 0, 1, 0, seq];
+        let request = |seq| ip4(1, [10, 0, 0, 2], [1, 1, 1, 1], &echo(8, seq));
+        let reply = |seq| ip4(1, [1, 1, 1, 1], [10, 0, 0, 2], &echo(0, seq));
+        // 1 発目 (番号 1) への途中のルーターからの TTL 切れ
+        let mut body = vec![11, 0, 0, 0, 0, 0, 0, 0];
+        body.extend_from_slice(&request(1));
+        let ttl_echo = ip4(1, [10, 0, 0, 1], [10, 0, 0, 2], &body);
         // TCP の通信の SYN に対して途中のルーターから TTL 切れ
         let f1 = xtrace_pcap::Flow {
             id: 0,
@@ -2269,9 +2364,9 @@ Host: example.com
             &[0, 1, 0, 2, 0, 8, 0, 0],
         ));
         let unknown = ip4(1, [9, 9, 9, 9], [10, 0, 0, 2], &body);
-        let packet = |dir: u8, data: Vec<u8>| {
+        let packet = |ts: i64, dir: u8, data: Vec<u8>| {
             Msg::Packet(PacketRecord {
-                timestamp: 125,
+                timestamp: ts,
                 direction: dir,
                 ip_version: 4,
                 flags: 0,
@@ -2279,27 +2374,41 @@ Host: example.com
                 data,
             })
         };
-        let batch = vec![
+        // 1 つ目のバッチ: 通信と要求。2 つ目: 応答とエラー (通信を覚えておいて後のバッチで付ける)
+        let first = vec![
             flow(7, 110, [93, 184, 215, 14], 443),
-            Msg::Flow(FlowRecord::from(&ping)),
-            packet(0, echo),
-            packet(1, reply),
-            packet(1, ttl),
-            packet(1, unknown),
+            ping(120),
+            packet(120, 0, request(1)),
+            ping(121),
+            packet(121, 0, request(2)),
+            ping(122),
+            packet(122, 0, request(3)),
+        ];
+        let second = vec![
+            // 時刻では 3 発目に近いが、番号で 2 発目・1 発目に付く
+            packet(123, 1, reply(2)),
+            packet(123, 1, ttl_echo),
+            packet(125, 1, ttl),
+            packet(125, 1, unknown),
+            // 応答の無い echo の要求以外 (ここでは番号の分からない応答) は時刻の近い通信に
+            packet(122, 1, reply(9)),
         ];
         let mut rows = HashMap::new();
         let mut chains = Chains::load(&conn).unwrap();
-        flush(
-            &mut conn,
-            1,
-            &mut ProcTable::default(),
-            &mut rows,
-            &mut PacketMatcher::default(),
-            &mut Sniffers::default(),
-            &batch,
-            &mut chains,
-        )
-        .unwrap();
+        let mut matcher = PacketMatcher::default();
+        for batch in [first, second] {
+            flush(
+                &mut conn,
+                1,
+                &mut ProcTable::default(),
+                &mut rows,
+                &mut matcher,
+                &mut Sniffers::default(),
+                &batch,
+                &mut chains,
+            )
+            .unwrap();
+        }
         let refs: Vec<(Option<i64>, i64)> = conn
             .prepare("SELECT flow_ref, flags & 16 FROM packets ORDER BY id")
             .unwrap()
@@ -2309,13 +2418,22 @@ Host: example.com
             .unwrap();
         assert_eq!(
             refs,
-            vec![(Some(2), 0), (Some(2), 0), (Some(1), 16), (None, 0)]
+            vec![
+                (Some(2), 0),
+                (Some(3), 0),
+                (Some(4), 0),
+                (Some(3), 0),
+                (Some(2), 16),
+                (Some(1), 16),
+                (None, 0),
+                (Some(4), 0),
+            ]
         );
         let v = crate::chain::verify(&conn, "packets", PACKET_VERIFY_SELECT).unwrap();
         assert!(v.broken.is_none());
         let p: String = conn
             .query_row(
-                "SELECT protocol || ' ' || remote_addr FROM net_flows WHERE flow_id = 120",
+                "SELECT protocol || ' ' || remote_addr FROM net_flows WHERE flow_id = 121",
                 [],
                 |r| r.get(0),
             )

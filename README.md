@@ -388,8 +388,11 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 - 中身は 1 通信・片方向あたり `--net-capture-bytes` (既定 1MiB) まで。それより後は保存しないが、`flow_ends` のバイト数は全体
 - パケットは 5 秒待ってから書く (TCP の SYN は通信の始まり (ALE) より先に来るので、通信の行が先に書かれるように)。
   紐付けは (プロトコル, ローカル IP・ポート, 相手 IP・ポート) で、ICMP などポートの無いプロトコルはアドレスだけで見る。
-  ICMP のエラー (届かない・TTL 切れなど) は中に入っている元のパケットの 5 タプルで元の通信 (TCP / UDP / ICMP) に紐付け、
-  `flags` の bit4 を立てる (tracert の各ホップの TTL 切れは、その時の echo request の通信に付く)。
+  同じ相手にポートの無い通信が何本もある時 (ping は 1 回ごと、tracert は 1 発ごとに WFP の通信になる) は、始まりの時刻が
+  パケットに一番近い通信に付ける。ICMP の echo の応答は、要求と同じ識別子・番号の要求を付けた通信に付ける。
+  ICMP のエラー (届かない・TTL 切れなど) は中に入っている元のパケットで元の通信 (TCP / UDP / ICMP) に紐付け、
+  `flags` の bit4 を立てる。元が echo の要求なら識別子・番号で、どの 1 発へのエラーかまで分かる
+  (tracert の各ホップの TTL 切れは、それを起こした echo request の通信に付く)。
   紐付いた通信は片方向のペイロードが `--net-capture-bytes` に達するまで全部、それ以降と紐付かないパケット
   (サービスの起動前からの接続、確立しなかった接続の SYN など) は IP・TCP/UDP のヘッダだけ保存する (bit1 切り詰め)
 - 例 (ある通信の TCP のフラグを順に): `SELECT direction, original_length, hex(substr(data, 34, 1)) FROM packets WHERE flow_ref = 12 ORDER BY id;` (IPv4)
