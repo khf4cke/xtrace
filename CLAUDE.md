@@ -40,7 +40,7 @@ cargo fmt --all
 
 ```
 カーネル (xtrace-driver)                    ユーザーモード (xtrace-svc, サービス XTraceSvc)          ビューア
- プロセス通知 / ミニフィルタ / レジストリ  ──IOCTL──▶ recorder.rs のメインループ ──▶ 5 つの SQLite DB ──▶ xtrace-viewer
+ プロセス通知 / ミニフィルタ / レジストリ  ──IOCTL──▶ recorder.rs のメインループ ──▶ 6 つの SQLite DB ──▶ xtrace-viewer
  コールバック / イメージ通知 / WFP           (\\.\XTrace)  各 DB は別ファイル・別スレッドの writer   (読み取り専用)
  → 種類ごとのリングバッファ                               ETW の DNS、相手の調査 (DNS / RDAP)
 ```
@@ -53,8 +53,10 @@ cargo fmt --all
   README の「ドライバの仕様メモ」にあり、破ると BSOD になる (例: レジストリの値のコピー先は非ページプール、
   WFP のコールバックは DISPATCH_LEVEL、Drop で解放する型に `bool::then_some` を使わない)
 - **xtrace-svc**: `recorder.rs` がドライバから読み、`db.rs` (process.db) / `filedb.rs` (file.db) /
-  `regdb.rs` (registry.db) / `imagedb.rs` (image.db) / `netdb.rs` (network.db) がそれぞれ別スレッドでまとめて INSERT する (WAL)。他の DB の行は `processes` (pid + 開始時刻) に紐付ける。
+  `regdb.rs` (registry.db) / `imagedb.rs` (image.db) / `netdb.rs` (network.db) / `hashdb.rs` (hash.db) がそれぞれ別スレッドでまとめて INSERT する (WAL)。他の DB の行は `processes` (pid + 開始時刻) に紐付ける。
   `chain.rs` は改ざん検出のハッシュチェーン (各行に `chain_hash`。`--verify` で検証)。
+  `hashdb.rs` は固定ドライブの全ファイルの SHA-256 (起動 60 秒後にスキャン、その後はファイル操作をきっかけに計算し直す)。
+  計算スレッドは結果を書き込みスレッドへ送るだけで、行は pid ときっかけの操作の時刻だけ持つ (processes 表は無い)。
   `netdb.rs` の `PacketMatcher` は PID の無い IP パケットを 5 タプル (ICMP は echo の id / seq や中の元パケット) で通信に紐付ける。
   `service.rs` はサービスの install / 実行、それ以外の `--show*` などはコンソールのコマンド (`main.rs`)
 - **xtrace-pcap**: 通信を pcapng に書き出す・IP / ICMP の解析・相手の詳しい情報 (`peer.rs`)。サービスとビューアで共用

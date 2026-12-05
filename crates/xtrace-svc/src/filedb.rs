@@ -532,7 +532,7 @@ fn query_process(pid: u32) -> Option<(i64, Option<String>)> {
 // ---- ボリュームとドライブ文字の対応 --------------------------------------------------
 
 /// 今のドライブ文字ごとのデバイス名 ("\Device\HarddiskVolume2", "C:")。UNC 用に \Device\Mup も入れる
-fn current_volumes() -> Vec<(String, String)> {
+pub(crate) fn current_volumes() -> Vec<(String, String)> {
     let mut list = vec![(r"\Device\Mup".to_owned(), r"\".to_owned())];
     let drives = unsafe { GetLogicalDrives() };
     for i in 0..26u8 {

@@ -25,6 +25,7 @@ use crate::{
     dns::DnsWatcher,
     enrich,
     filedb::FileDbWriter,
+    hashdb::HashDbWriter,
     imagedb::ImageDbWriter,
     log,
     netdb::NetDbWriter,
@@ -68,11 +69,15 @@ pub struct RunOptions {
     pub net_packet_bytes: u32,
     /// 通信の相手を自分から調べる (None なら調べない)
     pub net_lookup: Option<crate::peers::LookupOptions>,
+    /// ファイルのハッシュの保存先 (None なら計算しない)
+    pub hash_db: Option<PathBuf>,
+    /// hash.db の履歴の保持日数 (0 なら消さない)
+    pub hash_retention_days: u32,
 }
 
 impl RunOptions {
     fn reads_files(&self) -> bool {
-        self.file_events.is_some() || self.file_db.is_some()
+        self.file_events.is_some() || self.file_db.is_some() || self.hash_db.is_some()
     }
 
     fn reads_registry(&self) -> bool {
@@ -92,10 +97,10 @@ impl RunOptions {
 pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
     // 負荷が高い時もドライバのリングを先に空けられるよう、受信スレッドは優先度を上げる
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
-    let (device, writer, mut file_db, mut reg_db, mut image_db, mut net_db) =
+    let (device, writer, mut file_db, mut reg_db, mut image_db, mut net_db, mut hash_db) =
         open(opts).inspect_err(|e| log!("xtrace-svc: {e}"))?;
     log!(
-        "xtrace-svc {}: connected to {} (protocol v{}), db={}{}{}{}{}{}",
+        "xtrace-svc {}: connected to {} (protocol v{}), db={}{}{}{}{}{}{}",
         env!("CARGO_PKG_VERSION"),
         xtrace_common::USER_DEVICE_PATH,
         xtrace_common::PROTOCOL_VERSION,
@@ -130,6 +135,14 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
                 ", network db={} (keep {} days)",
                 p.display(),
                 opts.net_retention_days
+            ))
+            .unwrap_or_default(),
+        opts.hash_db
+            .as_ref()
+            .map(|p| format!(
+                ", hash db={} (keep history {} days)",
+                p.display(),
+                opts.hash_retention_days
             ))
             .unwrap_or_default(),
         opts.duration
@@ -271,6 +284,7 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
                 &mut file_buf,
                 print,
                 file_db.as_mut(),
+                hash_db.as_mut(),
                 &mut file_stats,
             ) {
                 Ok(pending) => file_pending = pending,
@@ -481,6 +495,22 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
             Err(e) => log!("registry: failed to close session: {e}"),
         }
     }
+    if let Some(h) = hash_db {
+        match h.finish() {
+            Ok(s) => log!(
+                "hash: inserted {} rows (session {}), hashed={} failed={} triggers dropped={}, retention removed={}, checkpoint total={}ms max={}ms",
+                s.inserted,
+                s.session_id,
+                s.hashed,
+                s.failed,
+                s.triggers_dropped,
+                s.retention_deleted,
+                s.checkpoint_ms,
+                s.max_checkpoint_ms
+            ),
+            Err(e) => log!("hash: failed to close session: {e}"),
+        }
+    }
     if let Some(f) = file_db {
         match f.finish() {
             Ok(s) => log!(
@@ -527,6 +557,7 @@ type Opened = (
     Option<RegDbWriter>,
     Option<ImageDbWriter>,
     Option<NetDbWriter>,
+    Option<HashDbWriter>,
 );
 
 fn open(opts: &RunOptions) -> Result<Opened, String> {
@@ -571,7 +602,14 @@ fn open(opts: &RunOptions) -> Result<Opened, String> {
         ),
         None => None,
     };
-    Ok((device, writer, file_db, reg_db, image_db, net_db))
+    let hash_db = match &opts.hash_db {
+        Some(p) => Some(
+            HashDbWriter::start(p, opts.hash_retention_days)
+                .map_err(|e| format!("failed to open database {}: {e}", p.display()))?,
+        ),
+        None => None,
+    };
+    Ok((device, writer, file_db, reg_db, image_db, net_db, hash_db))
 }
 
 #[derive(Default)]
@@ -672,6 +710,7 @@ fn drain_file_events(
     buf: &mut device::EventBuffer<FileEvent>,
     filter: Option<&str>,
     mut db: Option<&mut FileDbWriter>,
+    mut hash_db: Option<&mut HashDbWriter>,
     stats: &mut FileStats,
 ) -> std::io::Result<bool> {
     use std::io::Write;
@@ -700,6 +739,9 @@ fn drain_file_events(
         for ev in events {
             if let Some(db) = db.as_deref_mut() {
                 db.push_file(ev);
+            }
+            if let Some(h) = hash_db.as_deref_mut() {
+                h.push_file(ev);
             }
             if let Some(n) = stats.by_op.get_mut(ev.op as usize) {
                 *n += 1;

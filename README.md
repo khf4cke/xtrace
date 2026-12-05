@@ -69,6 +69,8 @@ Windows のプロセス起動/終了をカーネルドライバで捕捉し、SQ
 - [x] N7: 通信の相手の詳しい情報 (dig のような)。取った DNS の応答をレコードごとに保存し、新しい相手は自分から
   DNS (A / AAAA / MX / TXT / SOA と zone の NS、IP の逆引き) と RDAP (IP の持ち主) で調べる。TLS 1.2 のサーバー証明書も保存。`--show-peer`
 - [x] G4: ビューアの見た目を新しく (ライト / ダーク、左のレール、カードと札、ステータスバー、Ctrl+K のコマンドパレット)
+- [x] H1: 固定ドライブのすべてのファイルの SHA-256 を `hash.db` に保存。起動のたびに差分を確かめ、その後は
+  ファイル操作 (作成・書き換え・削除・名前の変更・ハードリンク) をきっかけに計算し直す (ハッシュチェーン付きの履歴)、`--show-hashes`
 
 ## 配布パッケージを作る (ホスト)
 
@@ -135,7 +137,8 @@ $exe = 'C:\Program Files\xtrace\xtrace-svc.exe'
 & $exe --export-pcap C:\work\cap.pcapng         # 直近 200 件の通信を pcapng (Wireshark) に書き出す
 & $exe --export-pcap C:\work\cap.pcapng 12,15   # flows.id を指定して書き出す
 & $exe --show-peer example.com                  # 相手 (名前か IP) の DNS・持ち主・TLS 証明書・通信したプロセス
-& $exe --verify                   # 5 つの DB のハッシュチェーンを検証 (改ざんがあれば BROKEN と終了コード 1)
+& $exe --show-hashes 50           # hash.db の直近 50 件のハッシュの履歴とスキャンの進み具合を表示
+& $exe --verify                   # すべての DB のハッシュチェーンを検証 (改ざんがあれば BROKEN と終了コード 1)
 & $exe --quiet --duration 10      # コンソールで 10 秒記録 (サービスを止めてから。Ctrl+C でも終了)
 & $exe --file-events work --duration 10   # パスに "work" を含むファイル操作も画面に出す
 & $exe --reg-events XtraceTest --duration 10   # キー/値の名前に "XtraceTest" を含むレジストリ操作も画面に出す
@@ -145,11 +148,12 @@ $exe = 'C:\Program Files\xtrace\xtrace-svc.exe'
 
 既定の DB は `C:\ProgramData\xtrace\process.db` (プロセス)、`C:\ProgramData\xtrace\file.db` (ファイル操作)、
 `C:\ProgramData\xtrace\registry.db` (レジストリ操作)、`C:\ProgramData\xtrace\image.db` (イメージの読み込み)、
-`C:\ProgramData\xtrace\network.db` (通信と DNS)。
+`C:\ProgramData\xtrace\network.db` (通信と DNS)、`C:\ProgramData\xtrace\hash.db` (ファイルの SHA-256)。
 `--db` / `--file-db PATH` / `--no-file-db` / `--file-retention-days N` (既定 7、0 で消さない) /
 `--reg-db PATH` / `--no-reg-db` / `--reg-retention-days N` (既定 7) /
 `--image-db PATH` / `--no-image-db` / `--image-retention-days N` (既定 7) /
 `--net-db PATH` / `--no-net-db` / `--net-retention-days N` (既定 7) /
+`--hash-db PATH` / `--no-hash-db` / `--hash-retention-days N` (履歴の保持日数。既定 0 = 消さない) /
 `--net-capture-bytes N` (1 通信・片方向あたり保存する中身のバイト数。既定 1048576、0 で中身を保存しない、`all` で上限なし)
 `--net-packet-bytes N` (本物の IP パケットを 1 つあたり何バイトまで取るか。既定 65575 = 全部、0 でパケットを取らない)
 `--no-net-lookup` (相手を自分から調べない) / `--no-rdap` (RDAP を使わない) / `--rdap-url URL` (決まった RDAP の入口を使う。末尾に IP アドレスを付ける。既定は IANA の一覧で各 RIR に直接聞く)
@@ -195,10 +199,21 @@ DB は読み取り専用で開くので、サービスが動いたままでよ�
   各 15 個まで線でつないだ図 (線の太さ = 回数)。対象をクリックすると、その対象の操作を時系列で出す
 - 「プロセスの詳細」の「ファイル」「レジストリ」: 対象ごと (操作回数の多い順、使った操作の種類、最初・最後の時刻) と
   時系列 (1 件ずつ、値・前の値などの詳細付き、先頭 20000 件まで) を切り替える。パス・キーで絞り込める。失敗した操作は赤
+- 「ファイル」には hash.db の SHA-256 も出す。中身を変える操作 (書き込み・サイズの変更・新規作成や上書き、名前の変更・
+  ハードリンクは新しいパス) はその後 120 秒以内に記録されたハッシュ (無ければ同じ中身で書き直したとみなして操作の時点の記録)、
+  それ以外 (開いただけ・削除など) は操作の時点の記録。対象ごとの一覧は最後の操作の後の中身。
+  マウスを乗せると記録の時刻・種類 (初回のスキャン・作成や書き換えなど)・きっかけの PID・サイズが出る。
+  記録が無い (対象外の場所・スキャンがまだ届いていない) と「-」、使用中で読めない・削除済みは橙
+- ファイルの行 (対象ごと・時系列のどちらでも) をクリックすると「ファイルの中身の履歴」の窓が開き、そのパスの
+  hash.db の記録を古い順に出す (記録した時刻・種類・SHA-256・サイズ・きっかけの PID)。前の記録から中身が変わった行は青、
+  削除は赤。名前の変更は「← 元のパス」(このパスへ来た) と「→ 先のパス」(ここから移った) で出し、その行をクリックすると
+  そのパスの履歴へ移る (名前を変えながら使われたファイルを前後にたどれる)
 - 「プロセスの詳細」の「DLL」: 読み込んだイメージ (exe 本体・DLL。System はドライバ) を最初の読み込みの順に。
   署名者 (デジタル署名の証明書の名前。署名が無ければ橙の「なし」、署名はあるが信頼できなければ橙で「(信頼されていない)」付き、
-  ファイルが消えていて調べられなければ「(ファイルを開けない)」)、回数、SHA-256。
-  署名者にマウスを乗せると OS が読み込み時に確かめた署名レベルも出る。パスで絞り込める
+  ファイルが消えていて調べられなければ「(ファイルを開けない)」)、回数、ディスクの記録、SHA-256。
+  署名者にマウスを乗せると OS が読み込み時に確かめた署名レベルも出る。パスで絞り込める。
+  「ディスクの記録」は読み込んだ時の SHA-256 (image.db) と、その時点のディスク上のファイルの記録 (hash.db。
+  読み込みより前の記録が無ければその後の最初の記録) を比べて「一致」(緑) / 「違う」(赤) / 「記録なし」を出す
 - 「プロセスの詳細」の「通信」: 対象ごと (相手の名前ごと。名前は TLS の SNI / HTTP の Host、無ければ DNS の応答から。
   どちらも無ければ IP で、灰色) に IP・宛先 (プロトコルとポート。相手から来た通信は「(受信)」とこちらのポート)・回数・
   送受信のバイト数・保存した中身のバイト数、時系列 (1 通信ずつ、向き → 外へ / ← 相手から) を切り替える。
@@ -449,12 +464,50 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
   `xtrace flow #<flows.id> pid=<pid> <実行ファイル> remote=<DNS の名前> server_name=<SNI>` を入れる
   (Wireshark の `frame.comment contains "powershell"` で絞れる)。作ったパケットの MAC アドレス・IP の ID や TTL・TCP のオプションやウィンドウは本物ではない
 
+### hash.db スキーマ
+
+`C:\ProgramData\xtrace\hash.db` (スキーマ v2。v1 の DB は起動時に `current_files` へ列を足して上げる)。他の DB と同じく別ファイル・別スレッドで書く。
+
+| 表 | 中身 |
+|---|---|
+| `file_hashes` | ハッシュの履歴。中身・サイズが変わった時だけ行を足し、行は書き換えない (ハッシュチェーン付き)。`kind`: 1 scan (初回の全件) / 2 offline (起動時に見つけた変化・新しいファイル) / 3 write (作成・書き換え) / 4 rename / 5 link (ハードリンク) / 6 delete / 7 missing (起動時に無くなっていた) / 8 linked (ハードリンクの別の名前から書き換えられた)。`path_id`・`old_path_id` (rename / link の元、linked では書き換えに使われた名前)・`size`・`mtime` (最終書き込み時刻)・`sha256` (小文字の 16 進)・`error` (読めなかった時の Win32 エラー、-1 はクラウドのファイルなので読まなかった)・`pid` と `event_time` (きっかけの操作。file.db の `file_events` と時刻で突き合わせられる) |
+| `current_files` | 今あるファイルの最新の状態 (サイズ・時刻・SHA-256・確かめた時刻)。v2: ファイルの実体 `volume_serial` + `file_index` (GetFileInformationByHandle) とハードリンクの数 `links`。起動時の差分の確認に使い、保持期間では消さない |
+| `paths` | NT パス (大文字・小文字を区別しない) |
+| `scans` | ボリュームごとのスキャンの記録 (見た数・計算した数・読めなかった数・無くなっていた数・最後まで終わったか) |
+| `volumes` | デバイス名とドライブ文字 (file.db と同じ) |
+
+ビュー `hashes` (履歴に種類の名前・パス・`dos_path`・`dos_old_path` を付けたもの) と `current_hashes` (今の状態)。
+
+- 対象は固定ドライブ (`GetDriveTypeW` が DRIVE_FIXED) のすべてのファイル。USB やネットワークドライブ、
+  `C:\ProgramData\xtrace` (DB 自身) は外す。ジャンクションとシンボリックリンクはたどらない
+- スキャン: サービスが起動して 60 秒後に始め、CPU と I/O の優先度を下げて (THREAD_MODE_BACKGROUND_BEGIN) 歩く。
+  `current_files` とサイズ・最終書き込み時刻が同じファイルは計算しない。初回 (そのボリュームで最後まで終わったスキャンが無い) は
+  `kind` = 1、2 回目以降は止まっていた間の変化として 2 (新しい・変わった) と 7 (無くなった)
+- リアルタイム: ドライバのファイル操作のうち、作成 (新規・上書き)・書き込み (ハンドルを閉じた時)・サイズの変更・
+  削除の指定・名前の変更・ハードリンクを受け取る。同じファイルへの操作が 2 秒止まったら (続いていても最初から 60 秒で) 確かめて計算する。
+  削除は実際に消えたかを確かめてから記録する (取り消せるため)。同じ中身で書き直しただけなら履歴の行は足さない
+- 名前の変更は、新しいパスの行 (`kind` = 4、`old_path_id` に元のパス) を別に足す。元のパスの行は履歴にそのまま残る。
+  フォルダの名前の変更は、その下のファイルすべてに行を足す
+- ハードリンク (WinSxS と System32 など、同じ実体に名前が複数あるもの) は 1 回だけ読む。読んだファイルの実体
+  (ボリュームのシリアル + ファイル番号) とサイズ・時刻・SHA-256 を覚えておき、同じ実体で同じサイズ・時刻の別の名前は読まずに同じ値を使う。
+  スキャンでは `links` が 2 以上の行だけ、ディレクトリの一覧ではなくファイル自身の時刻で比べる (別の名前からの書き込みは一覧に出ないため)。
+  実体の分からない行 (v1 で記録したもの) は、属性を読む権利だけで開いて実体を聞き、中身が変わっていなければ読まずに実体だけ埋める
+- ハードリンクの 1 つの名前で書き換えると、`current_files` で同じ実体を持つ他の名前にも `kind` = 8 の行 (`old_path_id` に書き換えた名前) を足す
+- 読むときは SeBackupPrivilege と FILE_FLAG_BACKUP_SEMANTICS で ACL に関係なく開き、共有は読み・書き・削除をすべて許す。
+  使用中で開けない (共有違反 32 など) ものは `error` に入れる。クラウドのプレースホルダー (OneDrive など、読むとダウンロードが
+  始まるもの) は読まない
+- スキャンとリアルタイムの計算が重なったときは、確かめ始めた時刻の新しい方を残す (`current_files.updated_at`)
+- 計算中のファイルを他のプロセスが共有なしで開こうとすると、計算が終わるまで共有違反になる (ウイルス対策ソフトと同じ問題)。
+  大きいファイルほど時間がかかる
+- 例 (ある SHA-256 のファイルが今どこにあるか): `SELECT dos_path FROM current_hashes WHERE sha256 = '...';`
+- 例 (あるファイルの中身の移り変わり): `SELECT time_utc, kind, sha256, pid FROM hashes WHERE dos_path = 'C:\work\a.txt' OR dos_old_path = 'C:\work\a.txt';`
+
 ### 改ざん検出 (ハッシュチェーン)
 
-- `process_events` / `file_events` / `reg_events` / `image_loads` / `flows` / `flow_data` / `flow_ends` / `dns_queries` の各行に `chain_hash = SHA-256(前の行の chain_hash || 行の内容)` を持たせる。
+- `process_events` / `file_events` / `reg_events` / `image_loads` / `flows` / `flow_data` / `flow_ends` / `dns_queries` / `file_hashes` の各行に `chain_hash = SHA-256(前の行の chain_hash || 行の内容)` を持たせる。
   行の内容は id ではなく解決済みの値 (パス文字列、プロセスの pid・開始時刻・イメージパスなど) なので、
   `paths` / `keys` / `processes` 側を書き換えても検出できる
-- `xtrace-svc --verify` で 5 つの DB を検証する。値の書き換え・途中の行の削除・参照先の書き換えは `BROKEN` (終了コード 1)
+- `xtrace-svc --verify` ですべての DB を検証する。値の書き換え・途中の行の削除・参照先の書き換えは `BROKEN` (終了コード 1)
 - 保持期間で消すときは id の小さい順に消し、最後に消した行のハッシュを `chain_state` に残してそこから検証する
 - 末尾の行をまとめて消されるとチェーンだけでは分からないので、各チェーンの先頭 (最新の id とハッシュ) を
   1 時間ごとと停止時にログ (`chain head id=... hash=...`) に出す。`--verify` の `head` と照合する

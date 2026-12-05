@@ -8,6 +8,7 @@ mod dns;
 mod dnsmsg;
 mod enrich;
 mod filedb;
+mod hashdb;
 mod imagedb;
 mod log;
 mod netdb;
@@ -41,6 +42,9 @@ const DEFAULT_IMAGE_DB: &str = r"C:\ProgramData\xtrace\image.db";
 const DEFAULT_IMAGE_RETENTION_DAYS: u32 = 7;
 const DEFAULT_NET_DB: &str = r"C:\ProgramData\xtrace\network.db";
 const DEFAULT_NET_RETENTION_DAYS: u32 = 7;
+const DEFAULT_HASH_DB: &str = r"C:\ProgramData\xtrace\hash.db";
+/// ハッシュの履歴は既定では消さない (今の状態は保持期間に関係なく残る)
+const DEFAULT_HASH_RETENTION_DAYS: u32 = 0;
 /// 1 通信・片方向あたり保存する中身のバイト数の既定
 const DEFAULT_NET_CAPTURE_BYTES: u32 = 1 << 20;
 /// IP パケットを 1 つあたり取る上限 (IPv6 ヘッダ + 最大の IP ペイロード)
@@ -57,6 +61,7 @@ enum Command {
     ShowReg(u32),
     ShowImages(u32),
     ShowNet(u32),
+    ShowHashes(u32),
     /// 通信の相手 (IP アドレスか名前) の詳しい情報
     ShowPeer(String),
     /// 出力先と flows.id (空なら直近の通信)
@@ -90,6 +95,9 @@ struct Args {
     net_retention_days: Option<u32>,
     net_capture_bytes: Option<u32>,
     net_packet_bytes: Option<u32>,
+    hash_db: Option<PathBuf>,
+    no_hash_db: bool,
+    hash_retention_days: Option<u32>,
     /// 相手を自分から調べない
     no_net_lookup: bool,
     /// RDAP を使わない
@@ -134,6 +142,14 @@ fn main() {
         .unwrap_or(DEFAULT_NET_RETENTION_DAYS);
     let net_capture_bytes = args.net_capture_bytes.unwrap_or(DEFAULT_NET_CAPTURE_BYTES);
     let net_packet_bytes = args.net_packet_bytes.unwrap_or(DEFAULT_NET_PACKET_BYTES);
+    let hash_db = (!args.no_hash_db).then(|| {
+        args.hash_db
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_HASH_DB))
+    });
+    let hash_retention_days = args
+        .hash_retention_days
+        .unwrap_or(DEFAULT_HASH_RETENTION_DAYS);
     let net_lookup = (!args.no_net_lookup).then(|| peers::LookupOptions {
         dns: true,
         rdap: (!args.no_rdap).then(|| {
@@ -157,6 +173,19 @@ fn main() {
                 .clone()
                 .unwrap_or_else(|| PathBuf::from(DEFAULT_FILE_DB));
             match filedb::show_recent(&path, n) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("failed to read {}: {e}", path.display());
+                    1
+                }
+            }
+        }
+        Command::ShowHashes(n) => {
+            let path = args
+                .hash_db
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_HASH_DB));
+            match hashdb::show_recent(&path, n) {
                 Ok(()) => 0,
                 Err(e) => {
                     eprintln!("failed to read {}: {e}", path.display());
@@ -304,6 +333,13 @@ fn main() {
                     netdb::PACKET_VERIFY_SELECT,
                 ),
             ];
+            v.push((
+                args.hash_db
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from(DEFAULT_HASH_DB)),
+                "file_hashes",
+                hashdb::VERIFY_SELECT,
+            ));
             v.extend(
                 netdb::PEER_VERIFY
                     .iter()
@@ -320,6 +356,7 @@ fn main() {
                 reg_db.as_deref(),
                 image_db.as_deref(),
                 net_db.as_deref(),
+                hash_db.as_deref(),
             ]
             .into_iter()
             .flatten()
@@ -381,6 +418,18 @@ fn main() {
                         .iter()
                         .flat_map(|p| [OsString::from("--net-db"), p.clone().into_os_string()]),
                 )
+                .chain(
+                    args.hash_db
+                        .iter()
+                        .flat_map(|p| [OsString::from("--hash-db"), p.clone().into_os_string()]),
+                )
+                .chain(args.no_hash_db.then(|| OsString::from("--no-hash-db")))
+                .chain(args.hash_retention_days.iter().flat_map(|d| {
+                    [
+                        OsString::from("--hash-retention-days"),
+                        OsString::from(d.to_string()),
+                    ]
+                }))
                 .chain(args.no_net_db.then(|| OsString::from("--no-net-db")))
                 .chain(args.net_retention_days.iter().flat_map(|d| {
                     [
@@ -437,6 +486,8 @@ fn main() {
                 net_capture_bytes,
                 net_packet_bytes,
                 net_lookup: net_lookup.clone(),
+                hash_db: hash_db.clone(),
+                hash_retention_days,
             };
             match service::run_dispatcher(opts) {
                 Ok(()) => 0,
@@ -468,6 +519,8 @@ fn main() {
                 net_capture_bytes,
                 net_packet_bytes,
                 net_lookup: net_lookup.clone(),
+                hash_db: hash_db.clone(),
+                hash_retention_days,
             };
             match recorder::run(&opts, &CONSOLE_STOP) {
                 Ok(()) => 0,
@@ -478,7 +531,7 @@ fn main() {
     std::process::exit(code);
 }
 
-/// `--verify`: 4 つの DB のハッシュチェーンを確かめる。どれかが壊れていれば 1、読めなければ 2 を返す。
+/// `--verify`: すべての DB のハッシュチェーンを確かめる。どれかが壊れていれば 1、読めなければ 2 を返す。
 fn verify_all(targets: &[(PathBuf, &str, &str)]) -> i32 {
     let mut code = 0;
     for (path, table, select) in targets {
@@ -559,6 +612,9 @@ fn parse_args() -> Args {
         net_retention_days: None,
         net_capture_bytes: None,
         net_packet_bytes: None,
+        hash_db: None,
+        no_hash_db: false,
+        hash_retention_days: None,
         no_net_lookup: false,
         no_rdap: false,
         rdap_url: None,
@@ -759,6 +815,28 @@ fn parse_args() -> Args {
                         .unwrap_or_else(|| usage("--file-retention-days needs a number")),
                 )
             }
+            "--hash-db" => {
+                args.hash_db = Some(
+                    it.next()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| usage("--hash-db needs a path")),
+                )
+            }
+            "--no-hash-db" => args.no_hash_db = true,
+            "--hash-retention-days" => {
+                args.hash_retention_days = Some(
+                    it.next()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or_else(|| usage("--hash-retention-days needs a number")),
+                )
+            }
+            "--show-hashes" => {
+                args.command = Command::ShowHashes(
+                    it.next()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or_else(|| usage("--show-hashes needs a count")),
+                )
+            }
             "--show-files" => {
                 args.command = Command::ShowFiles(
                     it.next()
@@ -792,13 +870,16 @@ fn usage(msg: &str) -> ! {
         "       xtrace-svc --show-net N [--net-db PATH]             show recent network flows"
     );
     eprintln!(
+        "       xtrace-svc --show-hashes N [--hash-db PATH]        show recent file hashes and scan progress"
+    );
+    eprintln!(
         "       xtrace-svc --show-peer ADDR|NAME [--net-db PATH]   show what is known about a peer (DNS, owner, TLS)"
     );
     eprintln!(
         "       xtrace-svc --export-pcap OUT [ID,..] [--net-db P]  write flows (default: recent 200) as pcapng"
     );
     eprintln!(
-        "       xtrace-svc --verify [--db P] [--file-db P] [--reg-db P] [--image-db P] [--net-db P] check hash chains of all DBs"
+        "       xtrace-svc --verify [--db P] [--file-db P] [--reg-db P] [--image-db P] [--net-db P] [--hash-db P] check hash chains of all DBs"
     );
     eprintln!(
         "       xtrace-svc install [OPTIONS]                        register Windows service"
@@ -824,6 +905,13 @@ fn usage(msg: &str) -> ! {
     eprintln!("         --no-net-db               do not record network flows");
     eprintln!(
         "         --net-retention-days N    delete network flows older than N days (default {DEFAULT_NET_RETENTION_DAYS}, 0 = keep)"
+    );
+    eprintln!(
+        "         --hash-db PATH            file hash DB (SHA-256 of every file on fixed drives, kept up to date)"
+    );
+    eprintln!("         --no-hash-db              do not hash files");
+    eprintln!(
+        "         --hash-retention-days N   delete hash history older than N days (default {DEFAULT_HASH_RETENTION_DAYS}, 0 = keep)"
     );
     eprintln!(
         "         --net-capture-bytes N     save up to N bytes of content per flow and direction (default {DEFAULT_NET_CAPTURE_BYTES}, 0 = none, all = no limit)"
@@ -853,7 +941,7 @@ fn usage(msg: &str) -> ! {
         "         --net-events [FILTER]     also print network flows whose line contains FILTER (pid, address, port)"
     );
     eprintln!(
-        "data dir: {DATA_DIR} (process.db, file.db, registry.db, image.db, network.db, xtrace-svc.log)"
+        "data dir: {DATA_DIR} (process.db, file.db, registry.db, image.db, network.db, hash.db, xtrace-svc.log)"
     );
     std::process::exit(2);
 }

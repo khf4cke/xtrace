@@ -598,6 +598,10 @@ fn finish(snap: &mut Snapshot) {
 #[derive(Debug, Clone)]
 pub struct Target {
     pub name: String,
+    /// ファイルだけ: 最後の操作の後の中身 (hash.db)
+    pub hash: Option<FileHash>,
+    /// hash.db を引くための NT パスと時刻 (最後の操作 / 最後の書き換え)
+    pub(crate) key: Option<(String, i64, Option<i64>)>,
     pub count: u64,
     /// 操作の種類 (重複なし、カンマ区切り)
     pub ops: String,
@@ -610,6 +614,10 @@ pub struct Target {
 #[derive(Debug, Clone)]
 pub struct Op {
     pub time: String,
+    /// ファイルだけ: その操作の後の中身 (hash.db)
+    pub hash: Option<FileHash>,
+    /// hash.db を引くための NT パス・時刻・中身を変える操作か
+    pub(crate) key: Option<(String, i64, bool)>,
     pub op: String,
     pub target: String,
     pub detail: String,
@@ -649,6 +657,9 @@ pub struct Module {
     pub signature: &'static str,
     pub kernel: bool,
     pub sha256: Option<String>,
+    /// 読み込んだ時のディスク上のファイルの記録 (hash.db)
+    pub disk: Option<FileHash>,
+    pub(crate) key: Option<(String, i64)>,
 }
 
 /// 通信の 1 行 (network.db の flows)
@@ -859,7 +870,254 @@ pub fn load_detail(
     {
         d.warnings.push(format!("registry.db: {e}"));
     }
+    let hash_db = dir.join("hash.db");
+    // hash.db は後から足したので、無ければ何も言わない
+    if (!d.files.is_empty() || !d.file_ops.is_empty() || !d.modules.is_empty())
+        && hash_db.exists()
+        && let Err(e) = open(&hash_db).and_then(|c| attach_hashes(&c, &mut d))
+    {
+        d.warnings.push(format!("hash.db: {e}"));
+    }
     d
+}
+
+// ---- ファイルの中身のハッシュ (hash.db) --------------------------------------------
+
+/// ファイル操作のうち中身を変えるもの (file_ops の列で書く)
+const MODIFIES: &str =
+    "(op IN ('write', 'set_size') OR create_result IN ('created', 'overwritten', 'superseded'))";
+
+/// 中身を変える操作の後、この時間までに記録されたハッシュをその操作の結果とみなす
+/// (サービスは操作が止まって 2 秒後、続いていても 60 秒で計算する)
+const HASH_WINDOW: i64 = 120 * 10_000_000;
+
+/// hash.db の履歴の 1 行
+#[derive(Debug, Clone)]
+pub struct FileHash {
+    pub sha256: Option<String>,
+    /// 読めなかった時の Win32 エラー (-1 はクラウドのファイルなので読まなかった)
+    pub error: Option<i64>,
+    pub size: Option<i64>,
+    /// 記録した時刻 (ローカル)
+    pub time: String,
+    pub kind: &'static str,
+    /// きっかけの操作をしたプロセス
+    pub pid: Option<i64>,
+    /// 削除・消えていた (中身は消える前のもの)
+    pub gone: bool,
+    timestamp: i64,
+}
+
+impl FileHash {
+    /// 一覧に出す短い文字
+    pub fn text(&self) -> String {
+        match (&self.sha256, self.error) {
+            _ if self.gone => "(削除済み)".into(),
+            (Some(s), _) => s.clone(),
+            (None, Some(-1)) => "(クラウドのファイル: 読んでいない)".into(),
+            (None, Some(32)) => "(使用中で読めない)".into(),
+            (None, Some(e)) => format!("(読めない: エラー {e})"),
+            (None, None) => "-".into(),
+        }
+    }
+
+    /// マウスを載せた時の説明
+    pub fn describe(&self) -> String {
+        let mut s = format!("{}\n{} の記録 ({})", self.text(), self.time, self.kind);
+        if let Some(size) = self.size {
+            s.push_str(&format!("\nサイズ {}", bytes(size)));
+        }
+        if let Some(pid) = self.pid {
+            s.push_str(&format!("\nきっかけ: PID {pid}"));
+        }
+        s
+    }
+}
+
+fn hash_kind(kind: i64) -> (&'static str, bool) {
+    match kind {
+        1 => ("初回のスキャン", false),
+        2 => ("起動時の差分", false),
+        3 => ("作成・書き換え", false),
+        4 => ("名前の変更", false),
+        5 => ("ハードリンク", false),
+        6 => ("削除", true),
+        7 => ("起動時に無くなっていた", true),
+        8 => ("別名からの書き換え", false),
+        _ => ("?", false),
+    }
+}
+
+/// `t` の時点の中身 (それより前の最後の記録)
+fn hash_at(rows: &[FileHash], t: i64) -> Option<&FileHash> {
+    rows.iter().rev().find(|h| h.timestamp <= t)
+}
+
+/// `t` の操作で中身を変えた後の中身 (少し後までの最初の記録。無ければ同じ中身で書き直しただけとみなす)
+fn hash_after(rows: &[FileHash], t: i64) -> Option<&FileHash> {
+    rows.iter()
+        .find(|h| h.timestamp >= t && h.timestamp <= t + HASH_WINDOW)
+        .or_else(|| hash_at(rows, t))
+}
+
+/// 読み込んだ時のイメージの中身 (前の記録が無ければ後のスキャンなど、最初の記録)
+fn hash_for_load(rows: &[FileHash], t: i64) -> Option<&FileHash> {
+    hash_at(rows, t).or_else(|| rows.iter().find(|h| !h.gone))
+}
+
+/// 1 つのファイルの中身の履歴の 1 行
+#[derive(Debug, Clone)]
+pub struct HashHistoryRow {
+    pub hash: FileHash,
+    /// 名前の変更・ハードリンクの元のパス (このパスへ来た)
+    pub from: Option<String>,
+    /// このパスから名前を変えた・リンクを作った先
+    pub to: Option<String>,
+    /// from / to の NT パス (クリックでその履歴へ移る)
+    pub other_nt: Option<String>,
+}
+
+/// 1 つのファイルの中身の履歴 (hash.db の file_hashes を古い順に)
+#[derive(Debug, Clone)]
+pub struct HashHistory {
+    /// 表示用のパス (ドライブ文字があればそれ)
+    pub path: String,
+    /// NT パス
+    pub nt_path: String,
+    pub rows: Vec<HashHistoryRow>,
+    pub error: Option<String>,
+}
+
+/// NT パスの列をドライブ文字のパスにする式 (hash.db の volumes から。無ければ NT パスのまま)
+fn dos_of(col: &str) -> String {
+    format!(
+        "coalesce((SELECT v.dos || substr({col}, length(v.device) + 1) FROM volumes v
+           WHERE substr({col}, 1, length(v.device) + 1) = v.device || '\\'
+           ORDER BY length(v.device) DESC LIMIT 1), {col})"
+    )
+}
+
+/// `nt_path` の中身の履歴。そのパスの行と、そのパスから名前を変えた・リンクを作った行
+pub fn load_hash_history(dir: &Path, nt_path: &str) -> HashHistory {
+    let mut h = HashHistory {
+        path: nt_path.to_owned(),
+        nt_path: nt_path.to_owned(),
+        rows: Vec::new(),
+        error: None,
+    };
+    let db = dir.join("hash.db");
+    if !db.exists() {
+        h.error = Some("hash.db がありません (ハッシュを記録しない版のサービス)".into());
+        return h;
+    }
+    let r = open(&db).and_then(|c| {
+        h.path = c.query_row(&format!("SELECT {}", dos_of("?1")), [nt_path], |r| r.get(0))?;
+        let sql = format!(
+            "SELECT h.timestamp, {}, h.kind, h.size, h.sha256, h.error, h.pid,
+                    h.path_id = me.id, {}, {}, a.path, b.path
+               FROM file_hashes h
+               JOIN paths a ON a.id = h.path_id
+               LEFT JOIN paths b ON b.id = h.old_path_id,
+               (SELECT id FROM paths WHERE path = ?1) me
+              WHERE h.path_id = me.id OR h.old_path_id = me.id
+              ORDER BY h.id",
+            local_time("h.timestamp", true),
+            dos_of("a.path"),
+            dos_of("b.path"),
+        );
+        let mut stmt = c.prepare(&sql)?;
+        h.rows = stmt
+            .query_map([nt_path], |r| {
+                let (kind, gone) = hash_kind(r.get(2)?);
+                let here: bool = r.get(7)?;
+                let path: String = r.get(8)?;
+                let old: Option<String> = r.get(9)?;
+                Ok(HashHistoryRow {
+                    hash: FileHash {
+                        timestamp: r.get(0)?,
+                        time: r.get(1)?,
+                        kind,
+                        gone,
+                        size: r.get(3)?,
+                        sha256: r.get(4)?,
+                        error: r.get(5)?,
+                        pid: r.get(6)?,
+                    },
+                    from: if here { old } else { None },
+                    to: (!here).then_some(path),
+                    other_nt: if here { r.get(11)? } else { Some(r.get(10)?) },
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(())
+    });
+    if let Err(e) = r {
+        h.error = Some(format!("hash.db: {e}"));
+    }
+    h
+}
+
+/// 一覧のファイル・イメージに hash.db の記録を付ける
+fn attach_hashes(c: &Connection, d: &mut Detail) -> rusqlite::Result<()> {
+    let mut stmt = c.prepare(&format!(
+        "SELECT h.timestamp, {}, h.kind, h.size, h.sha256, h.error, h.pid
+           FROM file_hashes h JOIN paths p ON p.id = h.path_id
+          WHERE p.path = ?1 ORDER BY h.id",
+        local_time("h.timestamp", false)
+    ))?;
+    // NT パス (小文字) → 履歴
+    let mut cache: HashMap<String, Vec<FileHash>> = HashMap::new();
+    let mut rows_of = |path: &str| -> rusqlite::Result<Vec<FileHash>> {
+        let key = path.to_lowercase();
+        if let Some(v) = cache.get(&key) {
+            return Ok(v.clone());
+        }
+        let v: Vec<FileHash> = stmt
+            .query_map([path], |r| {
+                let (kind, gone) = hash_kind(r.get(2)?);
+                Ok(FileHash {
+                    timestamp: r.get(0)?,
+                    time: r.get(1)?,
+                    kind,
+                    gone,
+                    size: r.get(3)?,
+                    sha256: r.get(4)?,
+                    error: r.get(5)?,
+                    pid: r.get(6)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        cache.insert(key, v.clone());
+        Ok(v)
+    };
+    for t in &mut d.files {
+        if let Some((path, last, last_change)) = &t.key {
+            let rows = rows_of(path)?;
+            // 最後の操作が書き換えならその後、そうでなければ最後の操作の時点
+            t.hash = match last_change {
+                Some(ch) if ch >= last => hash_after(&rows, *ch),
+                _ => hash_at(&rows, *last),
+            }
+            .cloned();
+        }
+    }
+    for o in &mut d.file_ops {
+        if let Some((path, at, modifies)) = &o.key {
+            let rows = rows_of(path)?;
+            o.hash = if *modifies {
+                hash_after(&rows, *at)
+            } else {
+                hash_at(&rows, *at)
+            }
+            .cloned();
+        }
+    }
+    for m in &mut d.modules {
+        if let Some((path, at)) = &m.key {
+            m.disk = hash_for_load(&rows_of(path)?, *at).cloned();
+        }
+    }
+    Ok(())
 }
 
 // ---- 時間軸の図: 時間ごとの操作数 ----------------------------------------------
@@ -935,7 +1193,8 @@ fn file_detail(c: &Connection, from: i64, ids: &[i64], d: &mut Detail) -> rusqli
     let path = "coalesce(dos_path, path)";
     // ファイルごと (操作の多い順)
     let sql = format!(
-        "SELECT {path}, count(*), group_concat(DISTINCT op), min({t}), max({t}), sum(status < 0)
+        "SELECT {path}, count(*), group_concat(DISTINCT op), min({t}), max({t}), sum(status < 0),
+                path, max(timestamp), max(CASE WHEN {MODIFIES} THEN timestamp END)
          FROM file_ops WHERE process_id IN ({ids}) AND timestamp >= ?1
          GROUP BY path ORDER BY count(*) DESC LIMIT {DETAIL_LIMIT}"
     );
@@ -949,13 +1208,16 @@ fn file_detail(c: &Connection, from: i64, ids: &[i64], d: &mut Detail) -> rusqli
                 first: r.get(3)?,
                 last: r.get(4)?,
                 failed: r.get::<_, i64>(5)? as u64,
+                hash: None,
+                key: Some((r.get(6)?, r.get(7)?, r.get(8)?)),
             })
         })?
         .collect::<Result<_, _>>()?;
     // 時系列
     let sql = format!(
         "SELECT {t}, op, status, {path}, coalesce(dos_new_path, new_path), create_result,
-                write_count, write_bytes, mapped_write, is_dir, info
+                write_count, write_bytes, mapped_write, is_dir, info,
+                coalesce(new_path, path), timestamp, coalesce({MODIFIES} OR new_path IS NOT NULL, 0)
          FROM file_ops WHERE process_id IN ({ids}) AND timestamp >= ?1
          ORDER BY id LIMIT {}",
         DETAIL_LIMIT + 1
@@ -1000,6 +1262,8 @@ fn file_detail(c: &Connection, from: i64, ids: &[i64], d: &mut Detail) -> rusqli
                 target: r.get(3)?,
                 detail: detail.join(" / "),
                 failed: status < 0,
+                hash: None,
+                key: Some((r.get(11)?, r.get(12)?, r.get(13)?)),
             })
         })?
         .collect::<Result<_, _>>()?;
@@ -1036,6 +1300,8 @@ fn reg_detail(c: &Connection, from: i64, ids: &[i64], d: &mut Detail) -> rusqlit
                 first: r.get(3)?,
                 last: r.get(4)?,
                 failed: r.get::<_, i64>(5)? as u64,
+                hash: None,
+                key: None,
             })
         })?
         .collect::<Result<_, _>>()?;
@@ -1080,6 +1346,8 @@ fn reg_detail(c: &Connection, from: i64, ids: &[i64], d: &mut Detail) -> rusqlit
                 target,
                 detail: detail.join(" "),
                 failed: status < 0,
+                hash: None,
+                key: None,
             })
         })?
         .collect::<Result<_, _>>()?;
@@ -1110,7 +1378,7 @@ fn image_detail(c: &Connection, from: i64, ids: &[i64], d: &mut Detail) -> rusql
     };
     let sql = format!(
         "SELECT coalesce(dos_path, path), {t}, count(*), max(signature_level), max(kernel), sha256,
-                {sign_cols}
+                {sign_cols}, path, min(timestamp)
          FROM image_ops WHERE process_id IN ({ids}) AND timestamp >= ?1
          GROUP BY image_id ORDER BY min(timestamp) LIMIT {DETAIL_LIMIT}"
     );
@@ -1139,6 +1407,8 @@ fn image_detail(c: &Connection, from: i64, ids: &[i64], d: &mut Detail) -> rusql
                 signature: signature_name(level),
                 kernel: r.get::<_, i64>(4)? != 0,
                 sha256: r.get(5)?,
+                disk: None,
+                key: Some((r.get(8)?, r.get(9)?)),
             })
         })?
         .collect::<Result<_, _>>()?;
@@ -1313,6 +1583,36 @@ pub fn peer_report(db: &Path, target: &str) -> Result<xtrace_pcap::peer::Report,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picks_hash_for_operation() {
+        let h = |ts: i64, sha: &str, kind: i64| {
+            let (kind, gone) = hash_kind(kind);
+            FileHash {
+                sha256: Some(sha.into()),
+                error: None,
+                size: None,
+                time: String::new(),
+                kind,
+                pid: None,
+                gone,
+                timestamp: ts,
+            }
+        };
+        let s = 10_000_000; // 1 秒
+        let rows = vec![h(0, "scan", 1), h(100 * s, "w1", 3), h(500 * s, "w2", 3)];
+        let sha = |x: Option<&FileHash>| x.and_then(|h| h.sha256.clone());
+        // 読んだだけ: その時点の中身
+        assert_eq!(sha(hash_at(&rows, 99 * s)), Some("scan".into()));
+        // 書き込み: 少し後の記録
+        assert_eq!(sha(hash_after(&rows, 98 * s)), Some("w1".into()));
+        // 後の記録が遠い (同じ中身で書き直した): その時点の中身
+        assert_eq!(sha(hash_after(&rows, 200 * s)), Some("w1".into()));
+        // 最初の記録より前に読み込んだイメージ: 最初の記録
+        assert_eq!(sha(hash_for_load(&rows, -5)), Some("scan".into()));
+        let deleted = vec![h(0, "a", 1), h(10 * s, "a", 6)];
+        assert!(hash_at(&deleted, 20 * s).unwrap().gone);
+    }
 
     fn p(pid: u32, ppid: Option<u32>, start: i64, end: Option<i64>) -> Proc {
         let mut p = Proc::new(

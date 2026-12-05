@@ -286,6 +286,8 @@ struct App {
     image_net_rx: Option<(ImageKey, usize, Receiver<Detail>)>,
     /// 「イメージ」の画面
     img: images::ImageState,
+    /// ファイルの中身の履歴の窓
+    hash_hist: Option<data::HashHistory>,
 }
 
 /// Ctrl+K の検索の窓: プロセスは打つたびに、他の DB は Enter で横断検索する
@@ -355,6 +357,7 @@ impl App {
             image_net: None,
             image_net_rx: None,
             img: images::ImageState::default(),
+            hash_hist: None,
         };
         app.reload(None);
         app
@@ -1516,11 +1519,12 @@ impl App {
                         (&d.regs, &d.reg_ops)
                     };
                     let what = if files { "ファイル" } else { "キー" };
-                    match self.list_mode {
+
+                    let picked = match self.list_mode {
                         ListMode::Grouped => {
                             let rows: Vec<&Target> =
                                 targets.iter().filter(|t| keep(&t.name)).collect();
-                            targets_table(ui, what, &rows);
+                            targets_table(ui, what, &rows)
                         }
                         ListMode::Timeline => {
                             let rows: Vec<&Op> = ops.iter().filter(|o| keep(&o.target)).collect();
@@ -1532,8 +1536,11 @@ impl App {
                                     "キー : 値"
                                 },
                                 &rows,
-                            );
+                            )
                         }
+                    };
+                    if let Some(path) = picked {
+                        self.open_hash_history(&path);
                     }
                 }
             }
@@ -2652,25 +2659,47 @@ fn op_bars(ui: &mut Ui, detail: Option<&Detail>) {
     ui.separator();
 }
 
-fn targets_table(ui: &mut Ui, what: &str, rows: &[&Target]) {
+/// ファイル / キーごとの一覧。ファイルの行をクリックしたら、その NT パスを返す (中身の履歴を開く)
+fn targets_table(ui: &mut Ui, what: &str, rows: &[&Target]) -> Option<String> {
     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
     if rows.is_empty() {
         ui.label(RichText::new("ありません").weak());
-        return;
+        return None;
     }
     let danger = ui.visuals().error_fg_color;
+    // ファイルは hash.db の SHA-256 も出す (キーには無い)
+    let hashes = rows.iter().any(|t| t.key.is_some());
+    if hashes {
+        // 文字を選べるラベルはクリックを取ってしまうので、行のクリックに回す
+        ui.style_mut().interaction.selectable_labels = false;
+    }
+    let mut picked = None;
     TableBuilder::new(ui)
         .striped(true)
         .resizable(true)
+        .sense(if hashes {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        })
         .column(Column::remainder().at_least(300.0).clip(true))
         .column(Column::auto().at_least(50.0))
         .column(Column::initial(180.0).clip(true))
         .column(Column::exact(180.0))
         .column(Column::exact(180.0))
+        .columns(Column::initial(200.0).clip(true), usize::from(hashes))
         .header(theme::HEAD_H, |mut h| {
-            for t in [what, "回数", "操作", "最初", "最後"] {
+            let heads = [
+                what,
+                "回数",
+                "操作",
+                "最初",
+                "最後",
+                "SHA-256 (最後の操作の後)",
+            ];
+            for t in &heads[..5 + usize::from(hashes)] {
                 h.col(|ui| {
-                    ui.label(theme::bold(t, 12.0).color(theme::pal(ui).weak));
+                    ui.label(theme::bold(*t, 12.0).color(theme::pal(ui).weak));
                 });
             }
         })
@@ -2700,28 +2729,48 @@ fn targets_table(ui: &mut Ui, what: &str, rows: &[&Target]) {
                 row.col(|ui| {
                     ui.label(&t.last);
                 });
+                if hashes {
+                    row.col(|ui| hash_cell(ui, t.hash.as_ref()));
+                }
+                if row.response().clicked() {
+                    picked = t.key.as_ref().map(|k| k.0.clone());
+                }
             });
         });
+    picked
 }
 
-fn ops_table(ui: &mut Ui, what: &str, rows: &[&Op]) {
+/// 時系列の一覧。ファイルの行をクリックしたら、その NT パスを返す (中身の履歴を開く)
+fn ops_table(ui: &mut Ui, what: &str, rows: &[&Op]) -> Option<String> {
     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
     if rows.is_empty() {
         ui.label(RichText::new("ありません").weak());
-        return;
+        return None;
     }
     let danger = ui.visuals().error_fg_color;
+    let hashes = rows.iter().any(|o| o.key.is_some());
+    if hashes {
+        ui.style_mut().interaction.selectable_labels = false;
+    }
+    let mut picked = None;
     TableBuilder::new(ui)
         .striped(true)
         .resizable(true)
+        .sense(if hashes {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        })
         .column(Column::exact(180.0))
         .column(Column::auto().at_least(80.0))
         .column(Column::initial(520.0).clip(true))
         .column(Column::remainder().clip(true))
+        .columns(Column::initial(200.0).clip(true), usize::from(hashes))
         .header(theme::HEAD_H, |mut h| {
-            for t in ["時刻", "操作", what, "詳細"] {
+            let heads = ["時刻", "操作", what, "詳細", "SHA-256 (操作の後)"];
+            for t in &heads[..4 + usize::from(hashes)] {
                 h.col(|ui| {
-                    ui.label(theme::bold(t, 12.0).color(theme::pal(ui).weak));
+                    ui.label(theme::bold(*t, 12.0).color(theme::pal(ui).weak));
                 });
             }
         })
@@ -2743,8 +2792,15 @@ fn ops_table(ui: &mut Ui, what: &str, rows: &[&Op]) {
                 row.col(|ui| {
                     ui.label(&o.detail).on_hover_text(&o.detail);
                 });
+                if hashes {
+                    row.col(|ui| hash_cell(ui, o.hash.as_ref()));
+                }
+                if row.response().clicked() {
+                    picked = o.key.as_ref().map(|k| k.0.clone());
+                }
             });
         });
+    picked
 }
 
 /// 横断検索の結果。行をクリックしたらその行を返す
@@ -2813,6 +2869,197 @@ fn hits_table(ui: &mut Ui, rows: &[&search::Hit]) -> Option<search::Hit> {
     picked
 }
 
+impl App {
+    /// ファイルの中身の履歴の窓を開く (同じ DB から 1 ファイル分を読むだけなので、その場で読む)
+    fn open_hash_history(&mut self, nt_path: &str) {
+        let Some(snap) = &self.snap else { return };
+        self.hash_hist = Some(data::load_hash_history(&snap.dir, nt_path));
+    }
+
+    fn hash_history_window(&mut self, ctx: &egui::Context) {
+        let Some(h) = self.hash_hist.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut follow = None;
+        egui::Window::new("ファイルの中身の履歴")
+            .open(&mut open)
+            .default_size([1000.0, 420.0])
+            .min_width(900.0)
+            .resizable(true)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                ui.label(theme::bold(&h.path, 14.0)).on_hover_text(&h.nt_path);
+                if let Some(e) = &h.error {
+                    ui.label(RichText::new(e).color(ui.visuals().warn_fg_color));
+                    return;
+                }
+                let changes = h.rows.iter().filter(|r| r.to.is_none()).count();
+                ui.label(
+                    RichText::new(format!(
+                        "記録 {changes} 件 (中身・サイズが変わった時、名前の変更・削除の時に記録する。同じ中身で書き直しただけなら記録しない)"
+                    ))
+                    .weak(),
+                );
+                ui.add_space(6.0);
+                if h.rows.is_empty() {
+                    ui.label(
+                        RichText::new("記録がありません (対象外の場所か、スキャンがまだ届いていない)").weak(),
+                    );
+                    return;
+                }
+                follow = hash_history_table(ui, &h.rows);
+            });
+        if !open {
+            self.hash_hist = None;
+        } else if let Some(p) = follow {
+            self.open_hash_history(&p);
+        }
+    }
+}
+
+/// 中身の履歴の表。名前の変更の元・先の行をクリックしたら、そのパスを返す
+fn hash_history_table(ui: &mut Ui, rows: &[data::HashHistoryRow]) -> Option<String> {
+    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+    ui.style_mut().interaction.selectable_labels = false;
+    let p = theme::pal(ui);
+    let mut picked = None;
+    let mut prev: Option<&str> = None;
+    // 中身が前の記録から変わった行に印を付ける
+    let changed: Vec<bool> = rows
+        .iter()
+        .map(|r| {
+            let sha = r.hash.sha256.as_deref();
+            let c = r.to.is_none()
+                && !r.hash.gone
+                && sha.is_some()
+                && prev.is_some_and(|p| Some(p) != sha);
+            if r.to.is_none() && sha.is_some() {
+                prev = sha;
+            }
+            c
+        })
+        .collect();
+    TableBuilder::new(ui)
+        .striped(true)
+        .resizable(true)
+        .sense(egui::Sense::click())
+        .column(Column::exact(180.0))
+        .column(Column::initial(130.0).clip(true))
+        .column(Column::initial(300.0).clip(true))
+        .column(Column::auto().at_least(70.0))
+        .column(Column::auto().at_least(60.0))
+        .column(Column::remainder().clip(true))
+        .header(theme::HEAD_H, |mut hd| {
+            for t in [
+                "記録した時刻",
+                "種類",
+                "SHA-256",
+                "サイズ",
+                "PID",
+                "名前の変更",
+            ] {
+                hd.col(|ui| {
+                    ui.label(theme::bold(t, 12.0).color(p.weak));
+                });
+            }
+        })
+        .body(|body| {
+            body.rows(theme::ROW_H, rows.len(), |mut row| {
+                let i = row.index();
+                let r = &rows[i];
+                row.col(|ui| {
+                    ui.label(&r.hash.time);
+                });
+                row.col(|ui| {
+                    let kind = if r.to.is_some() {
+                        format!("{} (ここから)", r.hash.kind)
+                    } else {
+                        r.hash.kind.to_owned()
+                    };
+                    let t = RichText::new(kind);
+                    ui.label(if r.hash.gone {
+                        t.color(p.danger_fg)
+                    } else if changed[i] {
+                        theme::bold(r.hash.kind, 12.5).color(p.accent)
+                    } else {
+                        t
+                    });
+                });
+                row.col(|ui| {
+                    let t = RichText::new(r.hash.text()).monospace();
+                    ui.label(if changed[i] { t.color(p.accent) } else { t })
+                        .on_hover_text(if changed[i] {
+                            format!("{}\n前の記録から中身が変わった", r.hash.describe())
+                        } else {
+                            r.hash.describe()
+                        });
+                });
+                row.col(|ui| {
+                    ui.label(r.hash.size.map(data::bytes).unwrap_or_default());
+                });
+                row.col(|ui| {
+                    ui.label(r.hash.pid.map(|p| p.to_string()).unwrap_or_default());
+                });
+                row.col(|ui| {
+                    let text = match (&r.from, &r.to) {
+                        (_, Some(to)) => format!("→ {to}"),
+                        (Some(from), None) => format!("← {from}"),
+                        _ => String::new(),
+                    };
+                    if !text.is_empty() {
+                        ui.label(RichText::new(&text).monospace())
+                            .on_hover_text(format!("{text}\nクリックでそのパスの履歴へ"));
+                    }
+                });
+                if row.response().clicked() && (r.from.is_some() || r.to.is_some()) {
+                    picked = r.other_nt.clone();
+                }
+            });
+        });
+    picked
+}
+
+/// hash.db の SHA-256 の欄 (記録が無ければ「-」)
+fn hash_cell(ui: &mut Ui, h: Option<&data::FileHash>) {
+    match h {
+        Some(h) => {
+            let t = RichText::new(h.text()).monospace();
+            let t = if h.sha256.is_some() && !h.gone {
+                t.weak()
+            } else {
+                t.color(ui.visuals().warn_fg_color)
+            };
+            ui.label(t).on_hover_text(h.describe());
+        }
+        None => {
+            ui.label(RichText::new("-").weak())
+                .on_hover_text("hash.db に記録がありません (対象外の場所か、計算する前)");
+        }
+    }
+}
+
+/// 読み込んだイメージとディスク上のファイルの記録 (hash.db) が合うか
+fn disk_cell(ui: &mut Ui, m: &data::Module) {
+    let p = theme::pal(ui);
+    let Some(h) = &m.disk else {
+        ui.label(RichText::new("記録なし").weak())
+            .on_hover_text("hash.db にこのファイルの記録がありません");
+        return;
+    };
+    let (text, color, why) = match (&m.sha256, &h.sha256) {
+        (Some(a), Some(b)) if a == b => ("一致", p.ok, "読み込んだ中身とディスク上の記録が同じ"),
+        (Some(_), Some(_)) => (
+            "違う",
+            p.danger_fg,
+            "読み込んだ中身とディスク上の記録が違う (読み込みの前後に書き換えられた)",
+        ),
+        _ => ("比べられない", p.weak, "どちらかのハッシュがありません"),
+    };
+    ui.label(theme::bold(text, 12.5).color(color))
+        .on_hover_text(format!("{why}\n\nディスク上の記録: {}", h.describe()));
+}
+
 /// 読み込んだイメージの一覧 (最初の読み込みの順)
 fn modules_table(ui: &mut Ui, rows: &[&data::Module]) {
     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
@@ -2828,9 +3075,17 @@ fn modules_table(ui: &mut Ui, rows: &[&data::Module]) {
         .column(Column::initial(520.0).clip(true))
         .column(Column::initial(220.0).clip(true))
         .column(Column::auto().at_least(40.0))
+        .column(Column::auto().at_least(90.0))
         .column(Column::remainder().clip(true))
         .header(theme::HEAD_H, |mut h| {
-            for t in ["最初の読み込み", "イメージ", "署名者", "回数", "SHA-256"] {
+            for t in [
+                "最初の読み込み",
+                "イメージ",
+                "署名者",
+                "回数",
+                "ディスクの記録",
+                "SHA-256",
+            ] {
                 h.col(|ui| {
                     ui.label(theme::bold(t, 12.0).color(theme::pal(ui).weak));
                 });
@@ -2860,6 +3115,7 @@ fn modules_table(ui: &mut Ui, rows: &[&data::Module]) {
                 row.col(|ui| {
                     ui.label(m.count.to_string());
                 });
+                row.col(|ui| disk_cell(ui, m));
                 row.col(|ui| {
                     let sha = m.sha256.as_deref().unwrap_or("-");
                     ui.label(RichText::new(sha).monospace().weak())
@@ -2923,6 +3179,7 @@ impl eframe::App for App {
         if self.palette.open {
             self.command_palette(&ctx);
         }
+        self.hash_history_window(&ctx);
     }
 }
 
