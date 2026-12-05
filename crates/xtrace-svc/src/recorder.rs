@@ -466,13 +466,14 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
     if let Some(i) = image_db {
         match i.finish() {
             Ok(s) => log!(
-                "image: inserted {} in {} batches (session {}), app dropped={}, retention removed={}, sha256 computed={} failed={}, signatures checked={} undecided={}, flush total={}ms max={}ms, checkpoint total={}ms max={}ms",
+                "image: inserted {} in {} batches (session {}), app dropped={}, retention removed={}, sha256 computed={} from hash.db={} failed={}, signatures checked={} undecided={}, flush total={}ms max={}ms, checkpoint total={}ms max={}ms",
                 s.inserted,
                 s.batches,
                 s.session_id,
                 s.app_dropped,
                 s.retention_deleted,
                 s.hashes_computed,
+                s.hashes_reused,
                 s.hash_failed,
                 s.signatures_checked,
                 s.signatures_unknown,
@@ -591,7 +592,7 @@ fn open(opts: &RunOptions) -> Result<Opened, String> {
     };
     let image_db = match &opts.image_db {
         Some(p) => Some(
-            ImageDbWriter::start(p, opts.image_retention_days)
+            ImageDbWriter::start(p, opts.image_retention_days, opts.hash_db.as_deref())
                 .map_err(|e| format!("failed to open database {}: {e}", p.display()))?,
         ),
         None => None,

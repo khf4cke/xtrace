@@ -814,7 +814,11 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
   - file / registry は `insert` がほぼ全部 (file 最大 21 秒、registry 最大 6.6 秒)。再起動で OS のキャッシュが空になり、
     大きな DB (registry.db 368MB、file.db 196MB) の索引をディスクから読み直しているため。コミットは速い
   - images は SHA-256 の計算がほぼ全部 (1,000 件で 18 秒)。ハッシュのキャッシュはメモリだけなので、起動のたびに読み込まれた
-    DLL を全部読み直している
+    DLL を全部読み直している。→ メモリのキャッシュに無ければ hash.db の `current_files` (全ファイルの SHA-256) を
+    パス・サイズ・更新時刻で引き、一致すればそれを使うようにした (ログの `sha256 computed=N from hash.db=M`)。
+    次の再起動では 1,000 件の SHA-256 が 10 秒 (前は 54〜72 秒)、サービスの起動し直しでは計算 1 件・hash.db から 60 件
+  - 大きな転送や DB のコピーの最中に file / network のコミットが同時に 45〜75 秒止まったことがある (VM のディスク全体が
+    詰まった時)。どの DB もアプリ側で捨てた数は 0 (12/04 以降)
   - 保持期間の処理が起動直後に走り、file 14.5 秒、registry 5.5 秒、image 5.6 秒かかって溜まった分の書き込みと重なっている
 
 ### テスト結果 (N1〜N5: 通信, Win10 22H2 VM)

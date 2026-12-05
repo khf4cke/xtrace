@@ -4,8 +4,11 @@ use std::{
     collections::HashMap,
     fs::File,
     io::{self, Read},
-    time::SystemTime,
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
 };
+
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use sha2::{Digest, Sha256};
 use windows_sys::Win32::Security::{LookupAccountSidW, SID_NAME_USE};
@@ -97,16 +100,51 @@ fn lookup_account(sid: &[u8]) -> Option<String> {
     })
 }
 
-/// 実行ファイルの SHA-256 キャッシュ (NT パス → サイズ・更新時刻・ハッシュ)
+/// 実行ファイルの SHA-256 キャッシュ (NT パス → サイズ・更新時刻・ハッシュ)。
+/// 無ければ hash.db の今のファイルの表 (全ファイルの SHA-256) を引き、それにも無ければ計算する
 #[derive(Default)]
 pub struct HashCache {
     map: HashMap<String, (u64, Option<SystemTime>, String)>,
+    /// hash.db (読み取り専用)。サービスを起動し直すたびに読み込み済みの DLL をすべて計算し直さないため
+    known: Option<Connection>,
+    /// hash.db にあった数
+    pub reused: u64,
     pub computed: u64,
     pub hits: u64,
     pub failed: u64,
 }
 
 impl HashCache {
+    /// hash.db も引くキャッシュ。開けなければ (まだ無い・別の場所など) 引かずに計算する
+    pub fn with_hash_db(path: Option<&Path>) -> Self {
+        let known = path.and_then(|p| {
+            Connection::open_with_flags(
+                p,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .ok()
+        });
+        Self {
+            known,
+            ..Default::default()
+        }
+    }
+
+    /// hash.db で、同じサイズ・更新時刻 (FILETIME) で計算済みのハッシュ
+    fn lookup_known(&self, nt_path: &str, size: u64, mtime: Option<SystemTime>) -> Option<String> {
+        let conn = self.known.as_ref()?;
+        let mtime = filetime(mtime?)?;
+        conn.query_row(
+            "SELECT c.sha256 FROM paths p JOIN current_files c ON c.path_id = p.id
+             WHERE p.path = ?1 AND c.size = ?2 AND c.mtime = ?3 AND c.sha256 IS NOT NULL",
+            rusqlite::params![nt_path, size as i64, mtime],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
     /// NT パスのファイルをハッシュする。サイズと更新時刻が同じならキャッシュを返す。
     pub fn sha256(&mut self, nt_path: &str) -> Option<String> {
         if nt_path.is_empty() {
@@ -130,6 +168,12 @@ impl HashCache {
             self.hits += 1;
             return Some(h.clone());
         }
+        if let Some(h) = self.lookup_known(nt_path, size, mtime) {
+            self.reused += 1;
+            self.map
+                .insert(nt_path.to_string(), (size, mtime, h.clone()));
+            return Some(h);
+        }
         match hash_file(&path) {
             Ok(h) => {
                 self.computed += 1;
@@ -143,6 +187,14 @@ impl HashCache {
             }
         }
     }
+}
+
+/// SystemTime を FILETIME (1601 年からの 100ns) にする
+fn filetime(t: SystemTime) -> Option<i64> {
+    let d = t.duration_since(UNIX_EPOCH).ok()?;
+    i64::try_from(d.as_nanos() / 100)
+        .ok()?
+        .checked_add(116_444_736_000_000_000)
 }
 
 fn hash_file(path: &str) -> io::Result<String> {
@@ -183,5 +235,48 @@ mod tests {
         assert_eq!(integrity_label(0x2000), "Medium");
         assert_eq!(integrity_label(0x3000), "High");
         assert_eq!(integrity_label(0x4000), "System");
+    }
+
+    #[test]
+    fn reuses_hashes_from_hash_db() {
+        let dir = std::env::temp_dir().join(format!("xtrace-enrich-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.dll");
+        std::fs::write(&file, b"hello").unwrap();
+        let nt = crate::sign::tests::nt(file.to_str().unwrap());
+        let meta = std::fs::metadata(&file).unwrap();
+        let mtime = filetime(meta.modified().unwrap()).unwrap();
+
+        let db = dir.join("hash.db");
+        let c = Connection::open(&db).unwrap();
+        c.execute_batch(
+            "CREATE TABLE paths (id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE COLLATE NOCASE);
+             CREATE TABLE current_files (path_id INTEGER PRIMARY KEY, size INTEGER NOT NULL,
+                 mtime INTEGER NOT NULL, sha256 TEXT);",
+        )
+        .unwrap();
+        c.execute("INSERT INTO paths VALUES (1, ?1)", [&nt])
+            .unwrap();
+        c.execute(
+            "INSERT INTO current_files VALUES (1, 5, ?1, 'from-hash-db')",
+            [mtime],
+        )
+        .unwrap();
+
+        // サイズと更新時刻が同じなら hash.db の値を使う
+        let mut cache = HashCache::with_hash_db(Some(&db));
+        assert_eq!(cache.sha256(&nt).as_deref(), Some("from-hash-db"));
+        assert_eq!((cache.reused, cache.computed), (1, 0));
+
+        // 更新時刻が違えば計算する
+        c.execute("UPDATE current_files SET mtime = mtime + 1", [])
+            .unwrap();
+        let mut cache = HashCache::with_hash_db(Some(&db));
+        let h = cache.sha256(&nt).unwrap();
+        assert!(h.starts_with("2cf24dba"), "{h}"); // SHA-256("hello")
+        assert_eq!((cache.reused, cache.computed), (0, 1));
+        drop(c);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

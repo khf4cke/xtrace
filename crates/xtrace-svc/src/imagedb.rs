@@ -201,6 +201,8 @@ pub struct ImageDbStats {
     pub flush_ms: u64,
     pub max_flush_ms: u64,
     pub hashes_computed: u64,
+    /// hash.db の値を使えた数
+    pub hashes_reused: u64,
     pub hash_failed: u64,
     /// デジタル署名を調べたファイルの数
     pub signatures_checked: u64,
@@ -227,7 +229,13 @@ const SIGN_RECHECK: Duration = Duration::from_secs(600);
 const SIGN_CHUNK: usize = 32;
 
 impl ImageDbWriter {
-    pub fn start(path: &Path, retention_days: u32) -> rusqlite::Result<Self> {
+    /// `hash_db` があれば、読み込んだイメージの SHA-256 をそこから引く (無ければ計算する)
+    pub fn start(
+        path: &Path,
+        retention_days: u32,
+        hash_db: Option<&Path>,
+    ) -> rusqlite::Result<Self> {
+        let hash_db = hash_db.map(Path::to_path_buf);
         let conn = open(path)?;
         let now = filetime_now();
         conn.execute(
@@ -255,7 +263,16 @@ impl ImageDbWriter {
         let (tx, rx) = sync_channel(QUEUE_MAX);
         let thread = std::thread::Builder::new()
             .name("imagedb-writer".into())
-            .spawn(move || writer_loop(conn, session_id, retention_days, rx, wake_tx))
+            .spawn(move || {
+                writer_loop(
+                    conn,
+                    session_id,
+                    retention_days,
+                    rx,
+                    wake_tx,
+                    hash_db.as_deref(),
+                )
+            })
             .expect("spawn imagedb-writer");
         let (stop_tx, stop_rx) = channel();
         let ckpt_conn = Connection::open(path)?;
@@ -426,6 +443,7 @@ fn writer_loop(
     retention_days: u32,
     rx: Receiver<Msg>,
     wake_signer: SyncSender<()>,
+    hash_db: Option<&Path>,
 ) -> rusqlite::Result<ImageDbStats> {
     let mut stats = ImageDbStats {
         session_id,
@@ -434,7 +452,7 @@ fn writer_loop(
     let mut chain_prev = crate::chain::load(&conn, "image_loads")?;
     let mut procs = ProcTable::default();
     let mut images = ImageStore::default();
-    let mut hashes = HashCache::default();
+    let mut hashes = HashCache::with_hash_db(hash_db);
     let mut batch: Vec<Msg> = Vec::with_capacity(BATCH_MAX);
     let mut deadline: Option<Instant> = None;
     let mut last_dropped = 0u64;
@@ -535,6 +553,7 @@ fn writer_loop(
         ],
     )?;
     stats.hashes_computed = hashes.computed;
+    stats.hashes_reused = hashes.reused;
     stats.hash_failed = hashes.failed;
     Ok(stats)
 }
