@@ -258,7 +258,15 @@ pub fn report(
             let (depth, subject, issuer, nb, na, san, sha) = c?;
             p!(" {depth} subject: {subject}");
             p!("   issuer:  {issuer}");
-            p!("   valid:   {nb} - {na}");
+            // 証明書の時刻は UTC なので、ほかの時刻と同じく `time` で表示用 (ビューアはローカル時刻) にする
+            let show = |s: &str| {
+                iso_to_filetime(s)
+                    .map(time)
+                    // 表示用にできなければ (9999 年の終わりなど) 元の UTC のまま
+                    .filter(|t| t.contains('-'))
+                    .unwrap_or_else(|| s.to_owned())
+            };
+            p!("   valid:   {} - {}", show(&nb), show(&na));
             if !san.is_empty() {
                 p!("   san:     {san}");
             }
@@ -380,4 +388,52 @@ pub fn version_name(v: u16) -> String {
         _ => return format!("0x{v:04x}"),
     }
     .into()
+}
+
+/// 証明書の有効期限 `YYYY-MM-DDTHH:MM:SSZ` (UTC) を FILETIME にする
+fn iso_to_filetime(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() != 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[19] != b'Z' {
+        return None;
+    }
+    let n = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
+    let (y, m, d) = (n(0..4)?, n(5..7)?, n(8..10)?);
+    let (hh, mm, ss) = (n(11..13)?, n(14..16)?, n(17..19)?);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 60 {
+        return None;
+    }
+    // 1970-01-01 からの日数 (グレゴリオ暦)
+    let y2 = if m <= 2 { y - 1 } else { y };
+    let era = y2.div_euclid(400);
+    let yoe = y2 - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some((days * 86_400 + hh * 3600 + mm * 60 + ss) * 10_000_000 + 116_444_736_000_000_000)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::iso_to_filetime;
+
+    #[test]
+    fn cert_time_to_filetime() {
+        assert_eq!(iso_to_filetime("1601-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            iso_to_filetime("1970-01-01T00:00:00Z"),
+            Some(116_444_736_000_000_000)
+        );
+        // うるう年 (2000-02-29 の翌日)
+        assert_eq!(
+            iso_to_filetime("2000-03-01T00:00:00Z"),
+            Some(951_868_800 * 10_000_000 + 116_444_736_000_000_000)
+        );
+        assert_eq!(
+            iso_to_filetime("2025-01-02T03:04:05Z"),
+            Some(1_735_787_045 * 10_000_000 + 116_444_736_000_000_000)
+        );
+        assert_eq!(iso_to_filetime("2025-01-02 03:04:05"), None);
+        assert_eq!(iso_to_filetime("20250102030405Z"), None);
+    }
 }
