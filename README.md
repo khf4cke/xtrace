@@ -524,7 +524,7 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 
 | 表 | 中身 |
 |---|---|
-| `file_hashes` | ハッシュの履歴。中身・サイズが変わった時だけ行を足し、行は書き換えない (ハッシュチェーン付き)。`kind`: 1 scan (初回の全件) / 2 offline (起動時に見つけた変化・新しいファイル) / 3 write (作成・書き換え) / 4 rename / 5 link (ハードリンク) / 6 delete / 7 missing (起動時に無くなっていた) / 8 linked (ハードリンクの別の名前から書き換えられた)。`path_id`・`old_path_id` (rename / link の元、linked では書き換えに使われた名前)・`size`・`mtime` (最終書き込み時刻)・`sha256` (小文字の 16 進)・`error` (読めなかった時の Win32 エラー、-1 はクラウドのファイルなので読まなかった)・`pid` と `event_time` (きっかけの操作。file.db の `file_events` と時刻で突き合わせられる) |
+| `file_hashes` | ハッシュの履歴。中身・サイズが変わった時だけ行を足し、行は書き換えない (ハッシュチェーン付き)。`kind`: 1 scan (初回の全件) / 2 offline (起動時に見つけた変化・新しいファイル) / 3 write (作成・書き換え) / 4 rename / 5 link (ハードリンク) / 6 delete / 7 missing (起動時に無くなっていた) / 8 linked (ハードリンクの別の名前から書き換えられた)。`path_id`・`old_path_id` (rename / link の元、linked では書き換えに使われた名前)・`size`・`mtime` (最終書き込み時刻)・`sha256` (小文字の 16 進)・`error` (読めなかった時の Win32 エラー、-1 はクラウドのファイル・-3 はアプリ実行エイリアスなので読まなかった)・`pid` と `event_time` (きっかけの操作。file.db の `file_events` と時刻で突き合わせられる) |
 | `current_files` | 今あるファイルの最新の状態 (サイズ・時刻・SHA-256・確かめた時刻)。v2: ファイルの実体 `volume_serial` + `file_index` (GetFileInformationByHandle) とハードリンクの数 `links`。起動時の差分の確認に使い、保持期間では消さない |
 | `paths` | NT パス (大文字・小文字を区別しない) |
 | `scans` | ボリュームごとのスキャンの記録 (見た数・計算した数・読めなかった数・無くなっていた数・最後まで終わったか) |
@@ -550,7 +550,12 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 - ハードリンクの 1 つの名前で書き換えると、`current_files` で同じ実体を持つ他の名前にも `kind` = 8 の行 (`old_path_id` に書き換えた名前) を足す
 - 読むときは SeBackupPrivilege と FILE_FLAG_BACKUP_SEMANTICS で ACL に関係なく開き、共有は読み・書き・削除をすべて許す。
   使用中で開けない (共有違反 32 など) ものは `error` に入れる。クラウドのプレースホルダー (OneDrive など、読むとダウンロードが
-  始まるもの) は読まない
+  始まるもの) は読まない (-1)。アプリ実行エイリアス (`WindowsApps` の `winget.exe` などの 0 バイトの再解析ポイント。開くと
+  1920 になる) も失敗ではなく読まなかった扱い (-3) にする
+- VM で読めなかったもの (失敗 81 件): 共有違反 32 が 59 件 (レジストリのハイブ `config\SYSTEM`・`SAM` などとその `.LOG1/2`、
+  ユーザーの `NTUSER.DAT`、検索・WebCache・catroot2 の ESE の DB、`pagefile.sys`・`hiberfil.sys`)、1920 が 18 件 (アプリ実行エイリアス。
+  上の -3 にした)、アクセス拒否 5 が 4 件 (`System Volume Information` のシャドウコピーと `$TxfLog`)。
+  32 と 5 は OS が排他で使っているもので、ボリュームシャドウを使わないと読めない (中身も常に変わる) ので失敗のままにしている
 - スキャンとリアルタイムの計算が重なったときは、確かめ始めた時刻の新しい方を残す (`current_files.updated_at`)
 - 変更ジャーナル (NTFS の USN ジャーナル): サービスが止まっていた間 (ドライバも止まっていた間を含む) の変更は、起動してすぐ
   `journals` に保存した位置から今までのジャーナルを読んで反映する。ジャーナルにはファイル番号で、中身の書き換え・作成・削除・

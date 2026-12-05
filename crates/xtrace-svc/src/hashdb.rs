@@ -67,6 +67,10 @@ const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x4_0000;
 const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
 /// `error` 列: 読まなかった (クラウドのファイルなど)
 const ERROR_SKIPPED: i32 = -1;
+/// 開けない再解析ポイント (アプリ実行エイリアスなど。開くと ERROR_CANT_ACCESS_FILE 1920)。中身は無いので読まなかった扱い
+const ERROR_REPARSE: i32 = -3;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+const ERROR_CANT_ACCESS_FILE: i32 = 1920;
 
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
@@ -123,7 +127,7 @@ CREATE TABLE IF NOT EXISTS file_hashes (
     size         INTEGER,            -- バイト数
     mtime        INTEGER,            -- 最終書き込み時刻 (FILETIME)
     sha256       TEXT,               -- 小文字の 16 進。計算できなかったら NULL
-    error        INTEGER,            -- 計算できなかった理由 (Win32 エラー、-1 = クラウドのファイルなので読まなかった)
+    error        INTEGER,            -- 計算できなかった理由 (Win32 エラー、-1 = クラウドのファイルなので読まなかった、-3 = 開けない再解析ポイント (アプリ実行エイリアスなど))
     pid          INTEGER,            -- きっかけの操作をしたプロセス (3〜6 のみ)
     event_time   INTEGER,            -- きっかけの操作の時刻 (file.db の file_events.timestamp)
     chain_hash   BLOB                -- 改ざん検出用 (chain.rs)
@@ -792,6 +796,11 @@ fn compute(
                 (Some(r.sha256), None)
             }
             Err(None) => return None,
+            Err(Some(ERROR_CANT_ACCESS_FILE))
+                if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 =>
+            {
+                (None, Some(ERROR_REPARSE))
+            }
             Err(Some(e)) => {
                 counters.failed.fetch_add(1, Ordering::Relaxed);
                 (None, Some(e))
@@ -1220,7 +1229,7 @@ fn scan_volume(
             match h.error {
                 None if h.reused => stats.reused += 1,
                 None => stats.hashed += 1,
-                Some(ERROR_SKIPPED) => {}
+                Some(ERROR_SKIPPED | ERROR_REPARSE) => {}
                 Some(_) => stats.failed += 1,
             }
             send(Msg::Hashed(h))?;
@@ -2292,6 +2301,9 @@ pub fn show_recent(path: &Path, n: u32) -> rusqlite::Result<()> {
         let hash = match (sha, error) {
             (Some(s), _) => s,
             (None, Some(-1)) => "(not read: cloud file)".to_owned(),
+            (None, Some(-3)) => {
+                "(not read: reparse point such as an app execution alias)".to_owned()
+            }
             (None, Some(e)) => format!("(error {e})"),
             (None, None) => "-".to_owned(),
         };
@@ -2567,5 +2579,47 @@ mod tests {
                 .broken
                 .is_none()
         );
+    }
+
+    #[test]
+    fn app_execution_aliases_are_not_failures() {
+        // アプリ実行エイリアス (WindowsApps の 0 バイトの再解析ポイント)。無いマシンでは確かめない
+        let Some(dir) =
+            std::env::var_os("LOCALAPPDATA").map(|d| Path::new(&d).join(r"Microsoft\WindowsApps"))
+        else {
+            return;
+        };
+        let Some(alias) = std::fs::read_dir(&dir).ok().and_then(|mut it| {
+            it.find_map(|e| {
+                let e = e.ok()?;
+                let m = e.metadata().ok()?;
+                (m.is_file() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+                    .then(|| e.path())
+            })
+        }) else {
+            return;
+        };
+        let nt = nt_path_of(&alias.to_string_lossy()).unwrap();
+        let meta = std::fs::symlink_metadata(&alias).unwrap();
+        let counters = Counters::default();
+        let h = compute(
+            &nt,
+            &meta,
+            Kind::Scan,
+            None,
+            1,
+            None,
+            &AtomicBool::new(false),
+            &counters,
+            &mut LinkCache::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            (h.sha256.as_deref(), h.error),
+            (None, Some(ERROR_REPARSE)),
+            "{}",
+            alias.display()
+        );
+        assert_eq!(counters.failed.load(Ordering::Relaxed), 0);
     }
 }
