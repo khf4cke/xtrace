@@ -358,7 +358,7 @@ fn load_flows(conn: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<Flow>> {
     Ok(out)
 }
 
-/// network.db の packets にある本物のパケット (表が無い古い DB なら空)
+/// network.db の packets にある本物のパケット (表が無ければ空)
 fn load_packets(conn: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<RealPacket>> {
     let exists: bool = conn.query_row(
         "SELECT count(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'packets'",

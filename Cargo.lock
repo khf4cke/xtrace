@@ -5038,6 +5038,7 @@ dependencies = [
  "embed-manifest",
  "rusqlite",
  "windows-sys 0.101.0",
+ "xtrace-common",
  "xtrace-pcap",
  "xtrace-rdap",
 ]

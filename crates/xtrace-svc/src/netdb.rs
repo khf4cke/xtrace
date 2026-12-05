@@ -41,11 +41,6 @@ const PACKET_WAIT: i64 = NAME_WAIT + 2 * 10_000_000;
 /// 通信に紐付かないパケット (サービスの起動前からの通信など) で IP ヘッダを読めないものに残すバイト数
 const UNPARSED_KEEP: usize = 64;
 
-/// 1: 初版
-/// 2: packets (IP 層で取った本物のパケット)
-/// 3: dns_messages / dns_records / ip_owners / tls_handshakes / tls_certs (通信の相手の詳しい情報)
-pub const SCHEMA_VERSION: i64 = 3;
-
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
     id                INTEGER PRIMARY KEY,
@@ -564,15 +559,7 @@ impl Drop for NetDbWriter {
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     let conn = open_configured(path)?;
-    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if version > SCHEMA_VERSION {
-        return Err(rusqlite::Error::InvalidParameterName(format!(
-            "network schema v{version} is newer than this app (v{SCHEMA_VERSION})"
-        )));
-    }
-    conn.execute_batch(&format!(
-        "BEGIN; {SCHEMA} {VIEWS} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
-    ))?;
+    crate::schema::create_or_check(&conn, "network", &format!("{SCHEMA} {VIEWS}"))?;
     crate::chain::load(&conn, "flows")?;
     crate::chain::load(&conn, "dns_queries")?;
     crate::chain::load(&conn, "flow_data")?;

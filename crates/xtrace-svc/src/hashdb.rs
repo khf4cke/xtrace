@@ -76,17 +76,6 @@ const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
 const DRIVE_FIXED: u32 = 3;
 
-/// 1: 初版 / 2: current_files にファイル ID とリンクの数 (ハードリンクを 1 回だけ読み、書き込みを他の名前にも反映する)
-/// / 3: journals (変更ジャーナルをどこまで読んだか)
-pub const SCHEMA_VERSION: i64 = 3;
-
-/// v1 → v2 で current_files に足す列
-const V2_COLUMNS: &[&str] = &[
-    "volume_serial INTEGER",
-    "file_index INTEGER",
-    "links INTEGER",
-];
-
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
     id                INTEGER PRIMARY KEY,
@@ -146,7 +135,7 @@ CREATE TABLE IF NOT EXISTS current_files (
     error       INTEGER,
     updated_at  INTEGER NOT NULL,    -- この値を確かめた時刻 (FILETIME)
     hash_ref    INTEGER,             -- 最後に足した file_hashes.id (保持期間で消えていることがある)
-    -- v2: ファイルの実体 (GetFileInformationByHandle)。ハードリンクの名前どうしは同じ値になる
+    -- ファイルの実体 (GetFileInformationByHandle)。ハードリンクの名前どうしは同じ値になる
     volume_serial INTEGER,
     file_index    INTEGER,
     links         INTEGER            -- ハードリンクの数 (2 以上なら起動時の差分の確認でディレクトリの情報を信じない)
@@ -169,7 +158,7 @@ CREATE TABLE IF NOT EXISTS scans (
     completed   INTEGER NOT NULL DEFAULT 0
 );
 
--- v3: ボリュームごとの変更ジャーナル (USN ジャーナル) をどこまで反映したか。次の起動ではここから読む
+-- ボリュームごとの変更ジャーナル (USN ジャーナル) をどこまで反映したか。次の起動ではここから読む
 CREATE TABLE IF NOT EXISTS journals (
     device      TEXT PRIMARY KEY,
     journal_id  INTEGER NOT NULL,   -- ジャーナルを作り直すと変わる (変わっていたら読めない)
@@ -289,7 +278,7 @@ enum Msg {
         pid: Option<u32>,
         event_time: Option<i64>,
     },
-    /// 中身は変わっていないが、実体 (v1 で記録した行には無い) が分かった
+    /// 中身は変わっていないが、実体 (読めなかった行には無い) が分かった
     Identity {
         path: String,
         file: FileId,
@@ -552,36 +541,7 @@ fn trigger(ev: &FileEvent) -> Option<Trigger> {
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     let conn = open_configured(path)?;
-    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if version > SCHEMA_VERSION {
-        return Err(rusqlite::Error::InvalidParameterName(format!(
-            "hash schema v{version} is newer than this app (v{SCHEMA_VERSION})"
-        )));
-    }
-    // v1: 列を足す (SCHEMA の新しいインデックスより先に)
-    if (1..SCHEMA_VERSION).contains(&version) {
-        crate::log!("hash: schema v{version} is upgraded to v{SCHEMA_VERSION}");
-    }
-    let add_columns: String = if version == 1 {
-        V2_COLUMNS
-            .iter()
-            .map(|c| format!("ALTER TABLE current_files ADD COLUMN {c};"))
-            .collect()
-    } else {
-        String::new()
-    };
-    conn.execute_batch(&format!(
-        "BEGIN; {add_columns} {SCHEMA} {VIEWS} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
-    ))?;
-    // 開けない再解析ポイント (アプリ実行エイリアス) を失敗 (1920) から読まなかった扱い (-3) にした。
-    // 今の状態の表だけ直す (履歴の file_hashes はチェーンに入っているので書き換えない)
-    let n = conn.execute(
-        "UPDATE current_files SET error = ?1 WHERE error = ?2",
-        params![ERROR_REPARSE, ERROR_CANT_ACCESS_FILE],
-    )?;
-    if n > 0 {
-        crate::log!("hash: {n} unopenable reparse points are marked as not read");
-    }
+    crate::schema::create_or_check(&conn, "hash", &format!("{SCHEMA} {VIEWS}"))?;
     crate::chain::load(&conn, "file_hashes")?;
     Ok(conn)
 }
@@ -1115,7 +1075,7 @@ fn scan_all(
     }
 }
 
-/// 小文字のパス → (パス, サイズ, 時刻, ハードリンクの数。実体がまだ分からない (v1 の行・読めなかった行) なら None)
+/// 小文字のパス → (パス, サイズ, 時刻, ハードリンクの数。実体がまだ分からない (読めなかった行) なら None)
 type Snapshot = HashMap<String, (String, i64, i64, Option<i64>)>;
 
 fn snapshot(conn: &Connection, device: &str) -> rusqlite::Result<Snapshot> {
@@ -1196,7 +1156,7 @@ fn scan_volume(
             let mut mtime = meta.last_write_time() as i64;
             if let Some((_, s, m, l)) = known.remove(&lower) {
                 // ハードリンクのディレクトリの情報は、別の名前から書き換えると古いままになる。ファイル自身に聞く。
-                // 実体がまだ分からない行 (v1 で記録したもの) は、開いて実体だけ聞き、中身が同じなら読まずに埋める
+                // 実体がまだ分からない行 (前に読めなかったもの) は、開いて実体だけ聞き、中身が同じなら読まずに埋める
                 let mut found = None;
                 match l {
                     Some(l) if l > 1 => {

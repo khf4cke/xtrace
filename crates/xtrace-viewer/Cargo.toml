@@ -9,6 +9,7 @@ description = "Viewer that reads the xtrace databases and draws the process tree
 eframe = "0.38.0"
 egui = "0.38.0"
 egui_extras = "0.38.0"
+xtrace-common.workspace = true
 xtrace-pcap.workspace = true
 xtrace-rdap.workspace = true
 rusqlite ={ version = "0.43.0", features = ["bundled"] }

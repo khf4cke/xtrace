@@ -18,6 +18,7 @@ mod peers;
 mod recorder;
 mod regdb;
 mod regval;
+mod schema;
 mod selfcheck;
 mod service;
 mod sign;

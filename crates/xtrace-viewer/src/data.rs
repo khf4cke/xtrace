@@ -29,7 +29,26 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     c.busy_timeout(Duration::from_secs(5))?;
+    check_schema(&c)?;
     Ok(c)
+}
+
+/// xtrace の初版 (v1) の DB か確かめる。試作の DB や新しい版の DB は、表の形が違うので読まない
+fn check_schema(c: &Connection) -> rusqlite::Result<()> {
+    use xtrace_common::{DB_APPLICATION_ID, DB_SCHEMA_VERSION};
+    let app: i32 = c.pragma_query_value(None, "application_id", |r| r.get(0))?;
+    let version: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let msg = if app != DB_APPLICATION_ID {
+        "xtrace の初版より前の試作で作った DB か、xtrace の DB ではないので読みません".to_owned()
+    } else if version != DB_SCHEMA_VERSION {
+        format!("スキーマ v{version} の DB は読めません (このビューアは v{DB_SCHEMA_VERSION})")
+    } else {
+        return Ok(());
+    };
+    Err(rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_NOTADB),
+        Some(msg),
+    ))
 }
 
 /// FILETIME の列をローカル時刻の文字列にする SQL 式
@@ -293,7 +312,7 @@ pub fn load(dir: &Path, from: Option<i64>) -> Snapshot {
         ("image.db", Kind::Image),
         ("network.db", Kind::Net),
     ] {
-        // image.db / network.db は後から足したので、無ければ何も言わない
+        // image.db / network.db は記録しない設定 (--no-image-db など) なら無いので、何も言わない
         if matches!(kind, Kind::Image | Kind::Net) && !dir.join(file).exists() {
             continue;
         }
@@ -871,7 +890,7 @@ pub fn load_detail(
         d.warnings.push(format!("registry.db: {e}"));
     }
     let hash_db = dir.join("hash.db");
-    // hash.db は後から足したので、無ければ何も言わない
+    // hash.db は記録しない設定 (--no-hash-db) なら無いので、何も言わない
     if (!d.files.is_empty() || !d.file_ops.is_empty() || !d.modules.is_empty())
         && hash_db.exists()
         && let Err(e) = open(&hash_db).and_then(|c| attach_hashes(&c, &mut d))
@@ -915,8 +934,7 @@ impl FileHash {
             _ if self.gone => "(削除済み)".into(),
             (Some(s), _) => s.clone(),
             (None, Some(-1)) => "(クラウドのファイル: 読んでいない)".into(),
-            // 1920 は -3 にする前の記録 (履歴の行はチェーンに入っているので書き換えない)
-            (None, Some(-3 | 1920)) => "(アプリ実行エイリアスなど: 読んでいない)".into(),
+            (None, Some(-3)) => "(アプリ実行エイリアスなど: 読んでいない)".into(),
             (None, Some(32)) => "(使用中で読めない)".into(),
             (None, Some(e)) => format!("(読めない: エラー {e})"),
             (None, None) => "-".into(),
@@ -1371,16 +1389,9 @@ fn reg_detail(c: &Connection, from: i64, ids: &[i64], d: &mut Detail) -> rusqlit
 fn image_detail(c: &Connection, from: i64, ids: &[i64], d: &mut Detail) -> rusqlite::Result<()> {
     let ids = id_list(ids);
     let t = local_time("min(timestamp)", true);
-    // スキーマ v1 (署名の列が無い) の DB も読めるように
-    let version: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    let sign_cols = if version >= 2 {
-        "signer, sign_status"
-    } else {
-        "NULL, NULL"
-    };
     let sql = format!(
         "SELECT coalesce(dos_path, path), {t}, count(*), max(signature_level), max(kernel), sha256,
-                {sign_cols}, path, min(timestamp)
+                signer, sign_status, path, min(timestamp)
          FROM image_ops WHERE process_id IN ({ids}) AND timestamp >= ?1
          GROUP BY image_id ORDER BY min(timestamp) LIMIT {DETAIL_LIMIT}"
     );
@@ -1493,7 +1504,7 @@ fn icmp_errors(c: &Connection, flows: &mut [NetFlow]) {
         xtrace_pcap::ICMP_ERROR_FLAG,
         id_list(&ids)
     );
-    // 古い記録には packets が無い
+    // 読めなければ ICMP のエラーを付けないだけにする
     let Ok(mut stmt) = c.prepare(&sql) else {
         return;
     };
@@ -1559,21 +1570,6 @@ pub fn bytes(b: i64) -> String {
 /// 通信の相手 (名前か IP) について network.db に分かっていることを dig のような文章にする
 pub fn peer_report(db: &Path, target: &str) -> Result<xtrace_pcap::peer::Report, String> {
     let c = open(db).map_err(|e| format!("network.db: {e}"))?;
-    let has_peer_tables = c
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'dns_records'",
-            [],
-            |_| Ok(()),
-        )
-        .optional()
-        .map_err(|e| e.to_string())?
-        .is_some();
-    if !has_peer_tables {
-        return Err(
-            "この記録には相手の詳しい情報がありません (N7 より前の版の xtrace-svc で記録したもの)"
-                .into(),
-        );
-    }
     let sql = format!("SELECT {}", local_time("?1", false));
     let time = |ft: i64| -> String {
         c.query_row(&sql, [ft], |r| r.get(0))

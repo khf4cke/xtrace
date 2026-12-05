@@ -80,7 +80,7 @@ impl Control {
         Ok(returned as usize)
     }
 
-    /// 守りの状態と新しい nonce。古いドライバ (v9 まで) は ERROR_INVALID_FUNCTION (1) を返す
+    /// 守りの状態と新しい nonce
     fn challenge(&self) -> io::Result<UnlockState> {
         let mut st = UnlockState::default();
         let out = unsafe {
@@ -162,8 +162,6 @@ pub fn unlock(signature: Option<&str>) -> io::Result<()> {
                     ));
                 }
                 Ok(_) => {}
-                // v9 までのドライバには守りが無い
-                Err(e) if e.raw_os_error() == Some(1) => {}
                 Err(e) => return Err(e),
             },
         }

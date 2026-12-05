@@ -35,20 +35,6 @@ const RETENTION_CHECK: Duration = Duration::from_secs(3600);
 const DELETE_CHUNK: i64 = 20_000;
 const KEY_CACHE_MAX: usize = 50_000;
 
-/// 1: 最初の版
-/// 2: 変更前の値 (old_*)、キー名変更の新しいキー (new_key_id)、chain_hash を追加
-pub const SCHEMA_VERSION: i64 = 2;
-
-/// v1 → v2 で足す列
-const V2_COLUMNS: &[&str] = &[
-    "new_key_id INTEGER REFERENCES keys(id)",
-    "old_value_type INTEGER",
-    "old_data BLOB",
-    "old_data_size INTEGER",
-    "old_value TEXT",
-    "chain_hash BLOB",
-];
-
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
     id                INTEGER PRIMARY KEY,
@@ -374,25 +360,7 @@ impl Drop for RegDbWriter {
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     let conn = open_configured(path)?;
-    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if version > SCHEMA_VERSION {
-        return Err(rusqlite::Error::InvalidParameterName(format!(
-            "registry schema v{version} is newer than this app (v{SCHEMA_VERSION})"
-        )));
-    }
-    // v1: 列を足す (CREATE TABLE IF NOT EXISTS は既存の表を変えないため)
-    let add_columns: String = if version == 1 {
-        crate::log!("registry: schema v1 is upgraded to v{SCHEMA_VERSION}");
-        V2_COLUMNS
-            .iter()
-            .map(|c| format!("ALTER TABLE reg_events ADD COLUMN {c};"))
-            .collect()
-    } else {
-        String::new()
-    };
-    conn.execute_batch(&format!(
-        "BEGIN; {add_columns} {SCHEMA} {VIEWS} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
-    ))?;
+    crate::schema::create_or_check(&conn, "registry", &format!("{SCHEMA} {VIEWS}"))?;
     crate::chain::load(&conn, "reg_events")?;
     Ok(conn)
 }

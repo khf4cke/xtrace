@@ -492,12 +492,7 @@ fn images(
     q: &str,
     res: &mut Results,
 ) -> rusqlite::Result<()> {
-    let version: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    let (signer, signer_cond) = if version >= 2 {
-        ("i.signer, i.sign_status", "OR signer LIKE ?2 ESCAPE '\\'")
-    } else {
-        ("NULL, NULL", "")
-    };
+    let (signer, signer_cond) = ("i.signer, i.sign_status", "OR signer LIKE ?2 ESCAPE '\\'");
     let vols = volumes(c);
     let sql = format!(
         "WITH m AS (SELECT id FROM images

@@ -37,22 +37,6 @@ const DELETE_CHUNK: i64 = 20_000;
 const EXITED_GRACE: i64 = 60 * 10_000_000;
 pub(crate) const FILETIME_DAY: i64 = 86_400 * 10_000_000;
 
-/// 1: 初版 (F5) / 2: パスを paths に分離、time_utc 列をビューへ / 3: パスを NT 形式のまま保存、volumes を追加
-/// / 4: ファイル ID (files)、属性・サイズ・リンク・セキュリティの変更、chain_hash を追加
-/// (v1, v2 は検証環境でしか使っていないので作り直す。v3 は列を足す)
-pub const SCHEMA_VERSION: i64 = 4;
-
-/// v3 → v4 で file_events に足す列
-const V4_COLUMNS: &[&str] = &[
-    "file_ref INTEGER REFERENCES files(id)",
-    "info INTEGER",
-    "set_created INTEGER",
-    "set_accessed INTEGER",
-    "set_written INTEGER",
-    "set_changed INTEGER",
-    "chain_hash BLOB",
-];
-
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
     id                INTEGER PRIMARY KEY,
@@ -117,7 +101,6 @@ CREATE TABLE IF NOT EXISTS file_events (
     create_result   INTEGER,            -- create のみ (0 置換 / 1 オープン / 2 作成 / 3 上書き)
     write_count     INTEGER,            -- write のみ
     write_bytes     INTEGER,            -- write のみ
-    -- v4
     file_ref        INTEGER REFERENCES files(id),
     info            INTEGER,            -- set_basic: 属性 / set_size: 新しいサイズ / set_security: SECURITY_INFORMATION
     set_created     INTEGER,            -- set_basic: 設定した作成時刻 (FILETIME, 0 = 変更なし, -1 = 自動更新停止)
@@ -356,39 +339,8 @@ impl Drop for FileDbWriter {
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     let conn = open_configured(path)?;
-    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if version > SCHEMA_VERSION {
-        return Err(rusqlite::Error::InvalidParameterName(format!(
-            "file schema v{version} is newer than this app (v{SCHEMA_VERSION})"
-        )));
-    }
-    let old = (1..3).contains(&version);
-    let reset = if old {
-        crate::log!(
-            "file: schema v{version} is replaced by v{SCHEMA_VERSION} (old file events are discarded)"
-        );
-        "DROP VIEW IF EXISTS file_ops; DROP TABLE IF EXISTS file_events; DROP TABLE IF EXISTS paths;
-         DROP TABLE IF EXISTS volumes; DROP TABLE IF EXISTS drop_stats; DROP TABLE IF EXISTS processes; DROP TABLE IF EXISTS sessions;"
-    } else {
-        ""
-    };
-    // v3: 列を足す (SCHEMA の新しいインデックスより先に)
-    let add_columns: String = if version == 3 {
-        crate::log!("file: schema v3 is upgraded to v{SCHEMA_VERSION}");
-        V4_COLUMNS
-            .iter()
-            .map(|c| format!("ALTER TABLE file_events ADD COLUMN {c};"))
-            .collect()
-    } else {
-        String::new()
-    };
-    conn.execute_batch(&format!(
-        "BEGIN; {reset} {add_columns} {SCHEMA} {VIEWS} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
-    ))?;
+    crate::schema::create_or_check(&conn, "file", &format!("{SCHEMA} {VIEWS}"))?;
     crate::chain::load(&conn, "file_events")?;
-    if old {
-        conn.execute_batch("VACUUM")?;
-    }
     Ok(conn)
 }
 

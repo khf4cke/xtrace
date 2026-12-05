@@ -17,8 +17,8 @@ pub type Hash = [u8; 32];
 pub const STATE_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS chain_state (
     tbl          TEXT PRIMARY KEY,
-    anchor_id    INTEGER NOT NULL,  -- この id 以下の行は検証しない (消した / チェーン導入前)
-    anchor_hash  BLOB    NOT NULL   -- anchor_id の行の chain_hash (導入前なら 32 バイトの 0)
+    anchor_id    INTEGER NOT NULL,  -- この id 以下の行は検証しない (保持期間で消した。最初は 0)
+    anchor_hash  BLOB    NOT NULL   -- anchor_id の行の chain_hash (最初は 32 バイトの 0)
 );
 "#;
 
@@ -62,14 +62,11 @@ pub fn hex(h: &[u8]) -> String {
     h.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// チェーンの状態を用意して、最後の行のハッシュを返す。chain_state が無ければ「今ある行の次から」始める。
+/// チェーンの状態を用意して、最後の行のハッシュを返す。chain_state が無ければ表の最初 (id 0) から始める
 pub fn load(conn: &Connection, table: &str) -> rusqlite::Result<Hash> {
     conn.execute_batch(STATE_SCHEMA)?;
     conn.execute(
-        &format!(
-            "INSERT OR IGNORE INTO chain_state (tbl, anchor_id, anchor_hash)
-                 SELECT ?1, coalesce(max(id), 0), zeroblob(32) FROM {table}"
-        ),
+        "INSERT OR IGNORE INTO chain_state (tbl, anchor_id, anchor_hash) VALUES (?1, 0, zeroblob(32))",
         [table],
     )?;
     let last: Option<Vec<u8>> = conn
@@ -112,7 +109,7 @@ pub fn move_anchor(conn: &Connection, table: &str, upto: i64) -> rusqlite::Resul
             params![table, upto, h],
         )?;
     } else {
-        // チェーン導入前の行: 検証範囲の外なのでアンカー id だけ進める
+        // chain_hash の無い行 (書き込みスレッドは必ず付けるので、普通は無い): アンカー id だけ進める
         conn.execute(
             "UPDATE chain_state SET anchor_id = ?2 WHERE tbl = ?1 AND anchor_id < ?2",
             params![table, upto],

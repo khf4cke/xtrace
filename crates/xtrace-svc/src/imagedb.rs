@@ -33,18 +33,6 @@ const DELETE_CHUNK: i64 = 20_000;
 /// カーネルのイメージ (ドライバ) を紐付けるプロセス
 const SYSTEM_PID: u32 = 4;
 
-/// 1: 初版 / 2: images にデジタル署名 (signer, sign_status, sign_kind, sign_error) を追加 /
-/// 3: 列は同じ。v2 で「なし」とした行を調べ直す (カタログを引けない時に「なし」としていたため)
-pub const SCHEMA_VERSION: i64 = 3;
-
-/// v1 → v2 で images に足す列
-const V2_COLUMNS: &[&str] = &[
-    "signer TEXT",
-    "sign_status INTEGER",
-    "sign_kind INTEGER",
-    "sign_error INTEGER",
-];
-
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
     id                INTEGER PRIMARY KEY,
@@ -77,7 +65,7 @@ CREATE TABLE IF NOT EXISTS images (
     id      INTEGER PRIMARY KEY,
     path    TEXT NOT NULL,          -- OS が渡した名前 (\Device\HarddiskVolume3\... / \SystemRoot\...)
     sha256  TEXT NOT NULL,          -- 読めなかった時は ''
-    -- v2: デジタル署名 (サービスが WinVerifyTrust で調べる。失効は確認しない)
+    -- デジタル署名 (サービスが WinVerifyTrust で調べる。失効は確認しない)
     signer       TEXT,              -- 署名者 (証明書のサブジェクトの表示名)。署名なしは NULL
     sign_status  INTEGER,           -- 1 有効 / 2 署名はあるが信頼できない / 0 なし / -1 ファイルを開けない / NULL 未確認
     sign_kind    INTEGER,           -- 1 埋め込み / 2 カタログ
@@ -365,35 +353,7 @@ impl Drop for ImageDbWriter {
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     let conn = open_configured(path)?;
-    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if version > SCHEMA_VERSION {
-        return Err(rusqlite::Error::InvalidParameterName(format!(
-            "image schema v{version} is newer than this app (v{SCHEMA_VERSION})"
-        )));
-    }
-    // v1: 列を足す (SCHEMA の新しいインデックスより先に)
-    if (1..SCHEMA_VERSION).contains(&version) {
-        crate::log!("image: schema v{version} is upgraded to v{SCHEMA_VERSION}");
-    }
-    let add_columns: String = if version == 1 {
-        V2_COLUMNS
-            .iter()
-            .map(|c| format!("ALTER TABLE images ADD COLUMN {c};"))
-            .collect()
-    } else {
-        String::new()
-    };
-    // v2 以前: 「なし」は OS の終了中などカタログを引けない時の誤りがあり得るので、未確認に戻して調べ直す
-    let recheck = if (1..3).contains(&version) {
-        // v1 の行は元から NULL なので何もしない
-        "UPDATE images SET signer = NULL, sign_status = NULL, sign_kind = NULL, sign_error = NULL
-         WHERE sign_status = 0;"
-    } else {
-        ""
-    };
-    conn.execute_batch(&format!(
-        "BEGIN; {add_columns} {recheck} {SCHEMA} {VIEWS} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
-    ))?;
+    crate::schema::create_or_check(&conn, "image", &format!("{SCHEMA} {VIEWS}"))?;
     crate::chain::load(&conn, "image_loads")?;
     Ok(conn)
 }
@@ -604,7 +564,7 @@ fn flush(
                 session_id, process_id, image_id, chain_hash)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         )?;
-        // 署名は前の版 (v1) で入れた行には無いので、あれば埋める
+        // 署名がまだ未確認 (NULL) の行は、ほかの読み込みで分かった署名があれば埋める
         let mut image_stmt = tx.prepare_cached(
             "INSERT INTO images (path, sha256, signer, sign_status, sign_kind, sign_error)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)

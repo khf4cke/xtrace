@@ -13,7 +13,13 @@ pub const SYMLINK_NAME: &str = r"\DosDevices\XTrace";
 pub const USER_DEVICE_PATH: &str = r"\\.\XTrace";
 
 /// プロトコルのバージョン。構造体レイアウトを変えたら上げる。
-pub const PROTOCOL_VERSION: u32 = 10;
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// DB のスキーマの版 (SQLite の `PRAGMA user_version`)。6 つの DB で共通。表や列を変えたら上げ、
+/// サービスに前の版からの移行を書く
+pub const DB_SCHEMA_VERSION: i64 = 1;
+/// xtrace の DB の印 (SQLite の `PRAGMA application_id`、"xtrc")。初版より前の試作の DB には無い
+pub const DB_APPLICATION_ID: i32 = 0x7874_7263;
 
 /// 文字列フィールドの最大長 (UTF-16 コードユニット数)。超えた分は切り詰める。
 pub const MAX_IMAGE_PATH: usize = 520;
@@ -179,7 +185,7 @@ pub struct ProcessEvent {
     pub command_line_len: u16,
     /// 切り詰めが発生したら bit0=image, bit1=cmdline
     pub truncated: u32,
-    // ---- 以下 v2 (Create のみ。新プロセスのプライマリトークンから取得) ----
+    // ---- 以下 Create のみ (新プロセスのプライマリトークンから取得) ----
     /// `TOKEN_INFO_VALID` | `TOKEN_ELEVATED`
     pub token_flags: u32,
     /// Windows のセッション ID (0 = サービス, 1 以上 = ログオンセッション)
@@ -312,7 +318,6 @@ pub struct FileEvent {
     pub path_len: u16,
     pub new_path_len: u16,
     pub _reserved: u32,
-    // ---- 以下 v5 ----
     /// FileIdInformation のボリュームシリアル番号 (FILE_FLAG_HAS_FILE_ID のとき有効)
     pub volume_serial: u64,
     /// 128 ビットのファイル ID。名前変更・移動をまたいで同じファイルを追うのに使う

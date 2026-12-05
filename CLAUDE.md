@@ -47,6 +47,8 @@ cargo fmt --all
 
 - **xtrace-common** (`no_std`): ドライバとサービスが共有する `#[repr(C)]` のイベント構造体・IOCTL・`PROTOCOL_VERSION`。
   構造体やフラグを変えたら `PROTOCOL_VERSION` を上げ、ドライバとサービスを一緒に入れ替える (版が違うと接続を拒む)。
+  DB の表や列を変えたら `DB_SCHEMA_VERSION` (6 つの DB で共通、初版は 1) を上げ、サービスの `schema.rs` に前の版からの移行を書く
+  (今は版が違う DB をサービスもビューアも開かない)。
   `protect.rs` は自己防衛の共有部分 (解除の Ed25519 署名の確認、守るファイル・キーの名前の判定。ホストでテストできる)。
   `unlock.pub` は解除の公開鍵 (秘密鍵はホストの `%USERPROFILE%\.xtrace\unlock.key` だけ。リポジトリに入れない)
 - **xtrace-driver** (WDM + ミニフィルタ、windows-drivers-rs): 種類ごとに別のリング (プロセス / ファイル / レジストリ /

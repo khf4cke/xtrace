@@ -22,19 +22,6 @@ const BATCH_MAX: usize = 100;
 const BATCH_INTERVAL: Duration = Duration::from_secs(1);
 const HEAD_LOG_INTERVAL: Duration = Duration::from_secs(3600);
 
-/// 1: 初版 / 2: user_sid, user_name, integrity, elevated, win_session, sha256 を追加 / 3: chain_hash を追加
-pub const SCHEMA_VERSION: i64 = 3;
-
-/// v1 → v2 で追加した列
-const V2_COLUMNS: &[&str] = &[
-    "user_sid TEXT",
-    "user_name TEXT",
-    "integrity INTEGER",
-    "elevated INTEGER",
-    "win_session INTEGER",
-    "sha256 TEXT",
-];
-
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
     id                INTEGER PRIMARY KEY,
@@ -65,15 +52,14 @@ CREATE TABLE IF NOT EXISTS process_events (
     truncated        INTEGER NOT NULL DEFAULT 0, -- bit0 = image, bit1 = cmdline
     exit_status      INTEGER,             -- exit のみ
     start_id         INTEGER REFERENCES process_events(id), -- exit → 対応する create
-    -- v2 (create のみ)
+    -- ここから create のみ
     user_sid         TEXT,                -- 'S-1-5-21-...'
     user_name        TEXT,                -- 'DOMAIN\user' (解決できなければ NULL)
     integrity        INTEGER,             -- 整合性レベル RID (0x2000 = Medium など)
     elevated         INTEGER,             -- 1 = 管理者として昇格済み
     win_session      INTEGER,             -- Windows セッション ID
     sha256           TEXT,                -- 実行ファイルのハッシュ (取得できなければ NULL)
-    -- v3
-    chain_hash       BLOB                 -- 改ざん検出用 (chain.rs)。v3 より前の行は NULL
+    chain_hash       BLOB                 -- 改ざん検出用 (chain.rs)
 );
 CREATE INDEX IF NOT EXISTS idx_pe_time ON process_events(timestamp);
 CREATE INDEX IF NOT EXISTS idx_pe_pid  ON process_events(pid, timestamp);
@@ -259,37 +245,11 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     Ok(conn)
 }
 
-/// 新規 DB は最新スキーマで作り、古い DB には足りない列を追加する
+/// 新しい DB なら表を作り、既にある DB は同じ版か確かめる (schema.rs)
 fn migrate(conn: &Connection) -> rusqlite::Result<()> {
-    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if version > SCHEMA_VERSION {
-        return Err(rusqlite::Error::InvalidParameterName(format!(
-            "database schema v{version} is newer than this app (v{SCHEMA_VERSION})"
-        )));
-    }
-    conn.execute_batch("BEGIN")?;
-    let result = (|| {
-        // 既存テーブルには何もしない (列の追加は下で行う)
-        conn.execute_batch(SCHEMA)?;
-        if version == 1 {
-            for col in V2_COLUMNS {
-                conn.execute_batch(&format!("ALTER TABLE process_events ADD COLUMN {col}"))?;
-            }
-        }
-        if (1..3).contains(&version) {
-            conn.execute_batch("ALTER TABLE process_events ADD COLUMN chain_hash BLOB")?;
-        }
-        crate::chain::load(conn, "process_events")?;
-        conn.execute_batch(VIEWS)?;
-        conn.pragma_update(None, "user_version", SCHEMA_VERSION)
-    })();
-    match result {
-        Ok(()) => conn.execute_batch("COMMIT"),
-        Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK");
-            Err(e)
-        }
-    }
+    crate::schema::create_or_check(conn, "process", &format!("{SCHEMA} {VIEWS}"))?;
+    crate::chain::load(conn, "process_events")?;
+    Ok(())
 }
 
 fn writer_loop(

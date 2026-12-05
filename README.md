@@ -18,6 +18,10 @@ Windows のプロセス起動/終了をカーネルドライバで捕捉し、SQ
 
 ## 進捗
 
+初版 (0.1.0) までの開発の記録。ここと「テスト結果」に出てくるプロトコル・スキーマの版 (v2〜v10 など) や DB の移行は
+初版より前の試作の時のもので、初版でプロトコル (`PROTOCOL_VERSION`) も DB のスキーマ (`DB_SCHEMA_VERSION`) も 1 に戻し、
+試作の DB からの移行は無くした (試作の DB は開かない。下の「DB スキーマ」)。
+
 - [x] フェーズ 2: 最小ドライバ (`PsSetCreateProcessNotifyRoutineEx` → `DbgPrint`)
 - [x] フェーズ 3: デバイス + リングバッファ (1024 件) + IOCTL / 通知イベント、コンソール表示
 - [x] フェーズ 4: SQLite (WAL, バッチ INSERT, `processes` ビュー, `--show`)
@@ -345,7 +349,10 @@ DB は読み取り専用で開くので、サービスが動いたままでよ�
 - `user_name` は SID をアプリ側で `LookupAccountSid` したもの (キャッシュあり)
 - `sha256` はアプリ側で `\\?\GLOBALROOT` + NT パスを開いて計算する。パス・サイズ・更新時刻が同じならキャッシュを使う。
   ファイルが消えていたりロックされていると NULL
-- スキーマ v1 の DB は起動時に自動で列追加される (`PRAGMA user_version` で管理)
+- 6 つの DB (process / file / registry / image / network / hash) は同じ版 (`PRAGMA user_version` = 1、初版) と xtrace の印
+  (`PRAGMA application_id` = 0x78747263 "xtrc") を持つ。初版より前の試作で作った DB (印が無い) や版の違う DB は、
+  表の形が違うまま書き込まないよう、サービスもビューアも開かない (別の場所へ移すと、サービスが新しく作る)。
+  表や列を変える時は版を上げ、サービスに前の版からの移行を書く
 - `start_id` はアプリが見た範囲でしか紐付かない (アプリ起動前に始まったプロセス、ドロップされた起動イベントは NULL)
 - 例: `SELECT * FROM processes WHERE image_path LIKE '%\powershell.exe' ORDER BY id DESC LIMIT 20;`
 
@@ -375,7 +382,6 @@ DB は読み取り専用で開くので、サービスが動いたままでよ�
 - 例: `SELECT time_utc, op, process, dos_path FROM file_ops WHERE dos_path LIKE 'C:\Users\%' ORDER BY id DESC LIMIT 50;`
 - パスはドライバから受け取った NT 形式 (`\Device\HarddiskVolume2\...`、UNC は `\Device\Mup\server\share\...`) のまま保存する。
   `dos_path` は今の `volumes` から作るので、対応の無いボリューム (シャドウコピーなど) は NULL
-- スキーマ v1, v2 (検証中の版) の file.db は起動時に作り直す (中身は捨てる)。v3 は列を足して v4 にする (中身は残る)
 - write はハンドルを閉じた時に 1 行 (回数とバイト数の合計)。`del` などの削除は delete op ではなく
   create 行の `flags & 8` (delete-on-close) で表れることがある (`file_ops.delete_on_close`)
 - `processes.source` 1 = ドライバの起動通知で知ったプロセス。この場合 `start_time` は process.db の起動行の `timestamp` と同じ値:
@@ -402,7 +408,7 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 
 ### registry.db スキーマ
 
-`C:\ProgramData\xtrace\registry.db` (スキーマ v3。v1 は起動時に列を足して移行。v2 → v3 は「なし」の行を未確認に戻して調べ直す)。file.db と同じく別ファイル・別スレッドで書く。
+`C:\ProgramData\xtrace\registry.db`。file.db と同じく別ファイル・別スレッドで書く。
 
 | テーブル/ビュー | 内容 |
 |---|---|
@@ -424,7 +430,7 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 
 ### image.db スキーマ
 
-`C:\ProgramData\xtrace\image.db` (スキーマ v2。v1 は起動時に列を足して移行)。file.db と同じく別ファイル・別スレッドで書く。
+`C:\ProgramData\xtrace\image.db`。file.db と同じく別ファイル・別スレッドで書く。
 
 | テーブル/ビュー | 内容 |
 |---|---|
@@ -441,7 +447,7 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 - 署名の確認 (`WinVerifyTrust`) は時間がかかることがあるので、書き込みのスレッドとは別のスレッド (imagedb-signer) で行う。
   書き込みのスレッドは、同じ中身 (SHA-256) を前に調べた記録が DB にあればそれを入れ、無ければ NULL (未確認) で入れて
   署名のスレッドを起こす。署名のスレッドは未確認の行を調べ、32 件ずつ短いトランザクションで埋める。
-  サービスの起動時と 10 分ごとにも未確認の行を見直す (前の版で入れた行や、決められなかった行)。
+  サービスの起動時と 10 分ごとにも未確認の行 (決められなかった行) を見直す。
   読み込みからすぐ消されたファイルは調べられず -1 になる
 - 埋め込みの署名が無く、カタログも引けなかった時 (OS の終了中などで CryptSvc が止まっている。`CryptCATAdminEnumCatalogFromHash` が
   ERROR_NOT_FOUND 以外で失敗) は「なし」と決めず NULL (未確認) で入れ、上の調べ直しで埋める。同じファイルは 60 秒は調べ直さない
@@ -453,7 +459,7 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 
 ### network.db スキーマ
 
-`C:\ProgramData\xtrace\network.db` (スキーマ v3。v1 から表を足しただけなので、古い DB もそのまま開ける)。file.db と同じく別ファイル・別スレッドで書く。
+`C:\ProgramData\xtrace\network.db`。file.db と同じく別ファイル・別スレッドで書く。
 
 | テーブル/ビュー | 内容 |
 |---|---|
@@ -526,7 +532,7 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 
 ### hash.db スキーマ
 
-`C:\ProgramData\xtrace\hash.db` (スキーマ v3。v1 の DB は起動時に `current_files` へ列を足し、v2 には `journals` を足して上げる)。他の DB と同じく別ファイル・別スレッドで書く。
+`C:\ProgramData\xtrace\hash.db`。他の DB と同じく別ファイル・別スレッドで書く。
 
 | 表 | 中身 |
 |---|---|
@@ -552,13 +558,12 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 - ハードリンク (WinSxS と System32 など、同じ実体に名前が複数あるもの) は 1 回だけ読む。読んだファイルの実体
   (ボリュームのシリアル + ファイル番号) とサイズ・時刻・SHA-256 を覚えておき、同じ実体で同じサイズ・時刻の別の名前は読まずに同じ値を使う。
   スキャンでは `links` が 2 以上の行だけ、ディレクトリの一覧ではなくファイル自身の時刻で比べる (別の名前からの書き込みは一覧に出ないため)。
-  実体の分からない行 (v1 で記録したもの) は、属性を読む権利だけで開いて実体を聞き、中身が変わっていなければ読まずに実体だけ埋める
+  実体の分からない行 (前に読めなかったもの) は、属性を読む権利だけで開いて実体を聞き、中身が変わっていなければ読まずに実体だけ埋める
 - ハードリンクの 1 つの名前で書き換えると、`current_files` で同じ実体を持つ他の名前にも `kind` = 8 の行 (`old_path_id` に書き換えた名前) を足す
 - 読むときは SeBackupPrivilege と FILE_FLAG_BACKUP_SEMANTICS で ACL に関係なく開き、共有は読み・書き・削除をすべて許す。
   使用中で開けない (共有違反 32 など) ものは `error` に入れる。クラウドのプレースホルダー (OneDrive など、読むとダウンロードが
   始まるもの) は読まない (-1)。アプリ実行エイリアス (`WindowsApps` の `winget.exe` などの 0 バイトの再解析ポイント。開くと
-  1920 になる) も失敗ではなく読まなかった扱い (-3) にする。前の版で 1920 にした `current_files` の行は起動時に -3 に直す
-  (履歴の `file_hashes` はチェーンに入っているので書き換えず、ビューアが 1920 も同じ「アプリ実行エイリアスなど: 読んでいない」と出す)
+  1920 になる) も失敗ではなく読まなかった扱い (-3) にする
 - VM で読めなかったもの (失敗 81 件): 共有違反 32 が 59 件 (レジストリのハイブ `config\SYSTEM`・`SAM` などとその `.LOG1/2`、
   ユーザーの `NTUSER.DAT`、検索・WebCache・catroot2 の ESE の DB、`pagefile.sys`・`hiberfil.sys`)、1920 が 18 件 (アプリ実行エイリアス。
   上の -3 にした)、アクセス拒否 5 が 4 件 (`System Volume Information` のシャドウコピーと `$TxfLog`)。
@@ -603,7 +608,7 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 - 保持期間で消すときは id の小さい順に消し、最後に消した行のハッシュを `chain_state` に残してそこから検証する
 - 末尾の行をまとめて消されるとチェーンだけでは分からないので、各チェーンの先頭 (最新の id とハッシュ) を
   1 時間ごとと停止時にログ (`chain head id=... hash=...`) に出す。`--verify` の `head` と照合する
-- 導入前からある行 (移行した DB の既存行) は検証の対象外 (`after id N` の N より前)
+- 各チェーンは表の最初の行から始まる (`chain_state` の最初のアンカーは id 0)。`after id N` の N は保持期間で消した最後の行
 - DB を書き換えられる管理者がハッシュを計算し直せば通ってしまう (鍵を使わない)。ログも同じマシンにある。
   そこで各チェーンの先頭を VM の外に控える: ホストの `.\scripts\chain-anchor.ps1` が VM で `xtrace-svc --chain-heads`
   (`HEAD <表> <id> <ハッシュ>`) を実行し、`%USERPROFILE%\.xtrace\anchors\<VM>.txt` に足していく。
@@ -627,7 +632,7 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 - 守っている間 (`protect::enforcing`) は `filter_unload` が FLTFL_FILTER_UNLOAD_MANDATORY でない限り STATUS_FLT_DO_NOT_DETACH を返す。
   InstanceQueryTeardown を登録していないので `fltmc detach` も断られる。解除中なら `fltmc unload` はサービスが接続中でも外せ、
   サービスは読み取りエラーで異常終了する
-- 守りの IOCTL (v10): GET_CHALLENGE (状態と新しい nonce)、UNLOCK (nonce への Ed25519 署名、nonce は成否によらず 1 回で捨てる)、
+- 守りの IOCTL: GET_CHALLENGE (状態と新しい nonce)、UNLOCK (nonce への Ed25519 署名、nonce は成否によらず 1 回で捨てる)、
   LOCK、GET_LOCK_STATE (状態だけ)。時刻は KeQueryUnbiasedInterruptTime (時計を戻されても延びない)。
   署名の確認は `xtrace-common` の `protect.rs` (ed25519-compact、no_std) で、ホストのテストと同じコードがカーネルで動く
 - 守っている間、ほかの IOCTL は通知先を登録したハンドル (FILE_OBJECT) からだけ受け付ける
