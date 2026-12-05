@@ -640,7 +640,10 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
   始まるので、メタデータの `ipHeaderSize` だけ前に戻って IP ヘッダから取る。IP ヘッダは前の MDL にあることがある
   (NetBIOS のブロードキャストなど) ので、NET_BUFFER の `MdlChain` の先頭から `DataOffset - ipHeaderSize` の位置を読む
   (戻れなければ bit3 を立てる)。
-  この層には PID が無いので、通信への紐付けはサービスが 5 タプルで行う。16MB の可変長リング (`IOCTL_XTRACE_READ_NET_PACKETS`)
+  この層には PID が無いので、通信への紐付けはサービスが 5 タプルで行う。16MB の可変長リング (`IOCTL_XTRACE_READ_NET_PACKETS`)。
+  リングが半分を超えて埋まっている間は先頭 256 バイト (ヘッダ) だけ取る (bit1 切り詰め)。丸ごと取ると大きな転送
+  (scp の 169MB で 12MB 分捨てた) であふれるため。サービスは 1 回に 4MB 以上読めたら待たずに読み直す。
+  1GB の scp の往復 (約 167 万パケット) で捨てたパケットは 0 だった
 - フローが消える時 (`flowDeleteFn`) に終わりと送受信のバイト数を積む。アンロードは残っているフローの文脈を
   `FwpsFlowRemoveContext0` で外してから、コールアウトの登録解除が通るまで待つ
 - 起動直後は WFP (BFE) がまだ動いていないので、BFE が動き出した時にフィルタを登録する (それまでの通信は捕捉しない)。

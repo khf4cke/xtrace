@@ -210,6 +210,8 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
     let mut result = Ok(());
 
     let mut file_pending = false;
+    // パケットをたくさん読めた (大きな転送の最中)。待たずに読み直してドライバのリングをあふれさせない
+    let mut packets_busy = false;
     'outer: while !stop.load(Ordering::Relaxed) {
         if let Some(d) = opts.duration
             && start.elapsed() >= d
@@ -219,6 +221,7 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
         // 1 秒ごとに起きて停止要求を確認する。ファイル側の読み残しがあれば待たない
         // (ドライバはリングが空→非空になった時しかシグナルしないため)
         if !file_pending
+            && !packets_busy
             && !reg_pending
             && !image_pending
             // ネットワークはドライバが知らせないので、記録する時は短い間隔で読みに行く
@@ -350,18 +353,21 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
                 log!("read network data failed: {e} (network capture is off)");
                 net_enabled = false;
             }
-            if net_enabled
-                && packets_enabled
-                && let Err(e) = drain_net_packets(
+            packets_busy = false;
+            if net_enabled && packets_enabled {
+                match drain_net_packets(
                     &device,
                     &mut packet_buf,
                     print,
                     net_db.as_mut(),
                     &mut net_stats,
-                )
-            {
-                log!("read network packets failed: {e} (packet capture is off)");
-                packets_enabled = false;
+                ) {
+                    Ok(busy) => packets_busy = busy,
+                    Err(e) => {
+                        log!("read network packets failed: {e} (packet capture is off)");
+                        packets_enabled = false;
+                    }
+                }
             }
         }
     }
@@ -1312,17 +1318,18 @@ fn drain_net_data(
     out.flush()
 }
 
-/// IP パケットのリングを空になるまで読む
+/// IP パケットのリングを空になるまで読む。たくさん読めた (ドライバのリングの 4 分の 1、4MB 以上) 時は true
 fn drain_net_packets(
     device: &Device,
     buf: &mut device::NetDataBuffer,
     filter: Option<&str>,
     mut db: Option<&mut NetDbWriter>,
     stats: &mut NetStats,
-) -> std::io::Result<()> {
+) -> std::io::Result<bool> {
     use std::io::Write;
     let filter = filter.map(str::to_lowercase);
     let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    let mut total = 0usize;
     for _ in 0..16 {
         let (header, records) = device.read_net_packets(buf)?;
         if stats.packets_dropped_at_start.is_none() {
@@ -1338,6 +1345,7 @@ fn drain_net_packets(
             stats.packets_dropped = header.dropped_total;
         }
         let used: usize = records.iter().map(|r| r.header.record_len as usize).sum();
+        total += used;
         let n = records.len();
         for r in records {
             let h = r.header;
@@ -1386,5 +1394,6 @@ fn drain_net_packets(
             break;
         }
     }
-    out.flush()
+    out.flush()?;
+    Ok(total >= 4 << 20)
 }

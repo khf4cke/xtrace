@@ -50,6 +50,8 @@ const MAX_RECORD_DATA: usize = DATA_RING_BYTES / 4;
 const PACKET_RING_BYTES: usize = 16 << 20;
 /// 1 パケットの上限 (IPv4 / IPv6 の最大 + 拡張ヘッダの余裕。LSO の大きなパケットはここで切る)
 const MAX_PACKET_DATA: usize = 65_535 + 40;
+/// パケットのリングが半分を超えて埋まっている時に取るバイト数 (IPv6 の拡張ヘッダ + TCP のオプションまで入る)
+const PACKET_HEADER_SNAP: usize = 256;
 const DATA_HDR: usize = size_of::<NetDataHeader>();
 /// 1 通信・片方向あたり保存するバイト数の既定 (サービスが IOCTL で変える)
 const DEFAULT_CAPTURE_BYTES: u32 = 1 << 20;
@@ -1100,6 +1102,13 @@ unsafe fn push_packet(
             return;
         }
         let irql = KeAcquireSpinLockRaiseToDpc(&raw mut (*n).lock);
+        // リングが半分を超えて埋まっている間 (大きな転送の最中) は、ヘッダの分だけ取る。
+        // サービスは大きな通信の中身を上限から先は捨てるので、丸ごと取ってあふれさせるより、パケットを数え漏らさない方がよい
+        let want = if (*n).packets.used > (*n).packets.size / 2 {
+            want.min(PACKET_HEADER_SNAP)
+        } else {
+            want
+        };
         match (*n).packets.reserve(want) {
             Some(rec) => {
                 let got = copy_mdl_chain(chain, data_offset - back, rec.add(DATA_HDR), want);
