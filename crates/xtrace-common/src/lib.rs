@@ -3,6 +3,8 @@
 
 #![no_std]
 
+pub mod protect;
+
 /// デバイス名 (カーネル側)
 pub const DEVICE_NAME: &str = r"\Device\XTrace";
 /// シンボリックリンク (カーネル側)
@@ -11,7 +13,7 @@ pub const SYMLINK_NAME: &str = r"\DosDevices\XTrace";
 pub const USER_DEVICE_PATH: &str = r"\\.\XTrace";
 
 /// プロトコルのバージョン。構造体レイアウトを変えたら上げる。
-pub const PROTOCOL_VERSION: u32 = 9;
+pub const PROTOCOL_VERSION: u32 = 10;
 
 /// 文字列フィールドの最大長 (UTF-16 コードユニット数)。超えた分は切り詰める。
 pub const MAX_IMAGE_PATH: usize = 520;
@@ -111,6 +113,39 @@ pub const IOCTL_XTRACE_SET_NET_CONFIG: u32 = ctl_code(
     0x807,
     METHOD_BUFFERED,
     FILE_READ_ACCESS | FILE_WRITE_ACCESS,
+);
+
+/// v10 出力: `protect::UnlockState` (守りの状態と、解除の署名に使う nonce)。呼ぶたびに nonce を作り直す
+pub const IOCTL_XTRACE_GET_CHALLENGE: u32 = ctl_code(
+    FILE_DEVICE_UNKNOWN,
+    0x809,
+    METHOD_BUFFERED,
+    FILE_READ_ACCESS | FILE_WRITE_ACCESS,
+);
+
+/// v10 入力: 直前の GET_CHALLENGE の nonce への署名 (`protect::SIGNATURE_LEN` バイト)。
+/// 正しければ `protect::UNLOCK_SECONDS` の間だけ守りを外す。正しくなければ STATUS_ACCESS_DENIED
+pub const IOCTL_XTRACE_UNLOCK: u32 = ctl_code(
+    FILE_DEVICE_UNKNOWN,
+    0x80A,
+    METHOD_BUFFERED,
+    FILE_READ_ACCESS | FILE_WRITE_ACCESS,
+);
+
+/// v10: すぐに守りに戻す (入出力なし)
+pub const IOCTL_XTRACE_LOCK: u32 = ctl_code(
+    FILE_DEVICE_UNKNOWN,
+    0x80B,
+    METHOD_BUFFERED,
+    FILE_READ_ACCESS | FILE_WRITE_ACCESS,
+);
+
+/// v10 出力: `protect::UnlockState` (nonce は 0。作り直さない)。サービスが停止の要求を断るかの判断に使う
+pub const IOCTL_XTRACE_GET_LOCK_STATE: u32 = ctl_code(
+    FILE_DEVICE_UNKNOWN,
+    0x80C,
+    METHOD_BUFFERED,
+    FILE_READ_ACCESS,
 );
 
 // ---- イベント --------------------------------------------------------------

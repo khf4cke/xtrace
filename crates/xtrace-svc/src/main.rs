@@ -23,6 +23,7 @@ mod sign;
 mod slow;
 mod sniff;
 mod tlscert;
+mod unlock;
 mod usn;
 
 use std::{
@@ -71,10 +72,16 @@ enum Command {
     Verify,
     Install,
     Uninstall,
-    /// サービスとドライバを SYSTEM 以外が止められないようにする (install の最後にも行う)
+    /// サービスとドライバを SYSTEM 以外が止められないようにし、ドライバの守りもすぐに戻す
     Lock,
-    /// 守りを外す (SYSTEM として実行する。インストーラが入れ替えの前に使う)
-    Unlock,
+    /// 守りを外す (ドライバが守っている時は、ホストで作った署名を付ける)
+    Unlock(Option<String>),
+    /// ドライバに解除用の nonce を作らせて表示する
+    Challenge,
+    /// [ホスト] 解除の署名に使う鍵を作り、公開鍵を表示する
+    Keygen,
+    /// [ホスト] nonce に署名する
+    SignUnlock(String),
     Service,
 }
 
@@ -472,8 +479,11 @@ fn main() {
             }
         }
         Command::Uninstall => report(service::uninstall()),
-        Command::Lock => guard_result(guard::lock()),
-        Command::Unlock => guard_result(guard::unlock()),
+        Command::Lock => guard_result(unlock::lock()),
+        Command::Unlock(sig) => guard_result(unlock::unlock(sig.as_deref())),
+        Command::Challenge => guard_result(unlock::challenge()),
+        Command::Keygen => guard_result(unlock::keygen()),
+        Command::SignUnlock(nonce) => guard_result(unlock::sign(&nonce)),
         Command::Service => {
             if let Err(e) = log::init_file(std::path::Path::new(SERVICE_LOG)) {
                 eprintln!("cannot open log {SERVICE_LOG}: {e}");
@@ -583,7 +593,7 @@ fn guard_result(result: std::io::Result<()>) -> i32 {
     match result {
         Ok(()) => 0,
         Err(e) => {
-            eprintln!("error: {e} (lock は管理者、unlock は SYSTEM として実行する)");
+            eprintln!("error: {e} (管理者として実行していますか?)");
             1
         }
     }
@@ -654,8 +664,24 @@ fn parse_args() -> Args {
             it.next();
         }
         Some("unlock") => {
-            args.command = Command::Unlock;
             it.next();
+            let sig = it.next_if(|a| !a.starts_with("-"));
+            args.command = Command::Unlock(sig);
+        }
+        Some("challenge") => {
+            args.command = Command::Challenge;
+            it.next();
+        }
+        Some("keygen") => {
+            args.command = Command::Keygen;
+            it.next();
+        }
+        Some("sign-unlock") => {
+            it.next();
+            let nonce = it
+                .next()
+                .unwrap_or_else(|| usage("sign-unlock needs the nonce"));
+            args.command = Command::SignUnlock(nonce);
         }
         _ => {}
     }
@@ -915,10 +941,19 @@ fn usage(msg: &str) -> ! {
     );
     eprintln!("       xtrace-svc uninstall                                remove Windows service");
     eprintln!(
-        "       xtrace-svc lock                                     only SYSTEM can stop, reconfigure or delete the service and driver (done by install)"
+        "       xtrace-svc lock                                     only SYSTEM can stop, reconfigure or delete the service and driver; protect them in the driver now"
     );
     eprintln!(
-        "       xtrace-svc unlock                                   [SYSTEM] restore the default permissions (before updating)"
+        "       xtrace-svc challenge                                print a nonce to sign for unlock (the driver state goes to stderr)"
+    );
+    eprintln!(
+        "       xtrace-svc unlock [SIGNATURE]                       lift the driver protection for 30 minutes and restore the default permissions"
+    );
+    eprintln!(
+        "       xtrace-svc keygen                                   [host] create the unlock key (%USERPROFILE%\\.xtrace\\unlock.key), print the public key"
+    );
+    eprintln!(
+        "       xtrace-svc sign-unlock NONCE                        [host] print the signature for unlock"
     );
     eprintln!("options: --db PATH                 process DB");
     eprintln!("         --file-db PATH            file operation DB");

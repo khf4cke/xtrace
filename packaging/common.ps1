@@ -30,7 +30,8 @@ function Wait-Stopped([string]$name) {
     $s = Get-Service $name -ErrorAction SilentlyContinue
     if (-not $s -or $s.Status -eq 'Stopped') { return }
     sc.exe stop $name | Out-Null
-    for ($i = 0; $i -lt 40 -and (Get-Service $name).Status -ne 'Stopped'; $i++) { Start-Sleep -Milliseconds 500 }
+    # 起動直後はハッシュの全体スキャンが止まるまで 2 分ほどかかることがあるので、3 分まで待つ
+    for ($i = 0; $i -lt 360 -and (Get-Service $name).Status -ne 'Stopped'; $i++) { Start-Sleep -Milliseconds 500 }
     if ((Get-Service $name).Status -ne 'Stopped') { throw "$name did not stop" }
 }
 
@@ -44,23 +45,22 @@ function Test-XTraceLocked {
     $false
 }
 
-# 守りを外す: 管理者には外せないので、一時的なタスクで SYSTEM として xtrace-svc unlock を実行する
+# 守りを外す。ドライバが守っている間は外せないので、先にホストで scripts\unlock-vm.ps1 を実行して
+# 署名付きの解除をしておく (30 分有効)。その後なら管理者として xtrace-svc unlock で SCM・レジストリの権限を戻せる
 function Unlock-XTrace {
-    if (-not (Test-XTraceLocked)) { return }
-    if (-not (Test-Path $SvcExe)) { throw "$SvcExe がないため守りを外せません" }
-    $task = 'XTraceUnlock'
-    $action = New-ScheduledTaskAction -Execute $SvcExe -Argument 'unlock'
-    $principal = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\SYSTEM' -LogonType ServiceAccount -RunLevel Highest
-    Register-ScheduledTask -TaskName $task -Action $action -Principal $principal -Force | Out-Null
-    try {
-        Start-ScheduledTask -TaskName $task
-        Start-Sleep -Milliseconds 500
-        for ($i = 0; $i -lt 60 -and (Get-ScheduledTask -TaskName $task).State -eq 'Running'; $i++) { Start-Sleep -Milliseconds 500 }
-        $rc = (Get-ScheduledTaskInfo -TaskName $task).LastTaskResult
-    } finally {
-        Unregister-ScheduledTask -TaskName $task -Confirm:$false
+    if (-not (Get-Service $SvcName, $DriverName -ErrorAction SilentlyContinue)) { return }
+    if (-not (Test-Path $SvcExe)) {
+        if (Test-XTraceLocked) { throw "$SvcExe がないため守りを外せません" }
+        return
     }
-    if ($rc -ne 0 -or (Test-XTraceLocked)) { throw "xtrace-svc unlock failed ($rc)" }
+    $ErrorActionPreference = 'Continue'
+    $out = & $SvcExe unlock 2>&1
+    $code = $LASTEXITCODE
+    $ErrorActionPreference = 'Stop'
+    $out | ForEach-Object { Write-Host "  $_" }
+    if ($code -ne 0) {
+        throw "xtrace-svc unlock failed ($code)。ドライバが守っている時は、先にホストで scripts\unlock-vm.ps1 を実行する"
+    }
     Write-Host "Unlocked $SvcName / $DriverName"
 }
 

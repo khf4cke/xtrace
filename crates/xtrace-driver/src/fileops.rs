@@ -26,7 +26,11 @@ use xtrace_common::{
     ReadEventsHeader,
 };
 
-use crate::{POOL_TAG, copy_unicode, flt, now_filetime};
+use xtrace_common::protect::{
+    is_protected_ancestor, is_protected_path, may_be_protected_raw, volume_relative,
+};
+
+use crate::{POOL_TAG, copy_unicode, flt, now_filetime, protect};
 
 /// ファイル用リングの件数。1 件 ~2KB なので ~35MB (ページプール)。
 /// OS 起動時はサービスがつながるまで (約 25 秒) の分をここに溜める。実測で約 9,200 件
@@ -372,16 +376,246 @@ unsafe fn volume_prefixed(volume: flt::PFLT_VOLUME, name: &UNICODE_STRING) -> Op
     }
 }
 
+// ---- 自己防衛 (守るファイルの書き換え・削除・名前変更を拒否する) -----------------
+
+/// 書き換え・削除・権限の変更につながるアクセス:
+/// FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_DELETE_CHILD | DELETE | WRITE_DAC |
+/// WRITE_OWNER | ACCESS_SYSTEM_SECURITY | MAXIMUM_ALLOWED | GENERIC_ALL | GENERIC_WRITE
+const WRITE_LIKE_ACCESS: u32 = 0x0002
+    | 0x0004
+    | 0x0010
+    | 0x0040
+    | 0x0001_0000
+    | 0x0004_0000
+    | 0x0008_0000
+    | 0x0100_0000
+    | 0x0200_0000
+    | 0x1000_0000
+    | 0x4000_0000;
+const FILE_OPEN: u32 = 1;
+const FILE_OPEN_BY_FILE_ID: u32 = 0x0000_2000;
+const FILE_SHORT_NAME_INFORMATION: u32 = 40;
+/// post-create で名前を確かめる印 (ファイル ID で開いたもの)
+const CHECK_IN_POST: PVOID = 1 as PVOID;
+const NORMALIZED: u32 = flt::FLT_FILE_NAME_NORMALIZED | flt::FLT_FILE_NAME_QUERY_DEFAULT;
+
+/// 正規化した名前 (`\Device\HarddiskVolumeN\...`)。取れなければ開いた時の名前
+unsafe fn protected_name(data: flt::PFLT_CALLBACK_DATA) -> Option<Name> {
+    unsafe {
+        let mut info = ptr::null_mut();
+        if flt::FltGetFileNameInformation(data, NORMALIZED, &mut info) == STATUS_SUCCESS
+            && !info.is_null()
+        {
+            return Some(Name(info));
+        }
+        Name::query(data)
+    }
+}
+
+fn slice_of(s: &UNICODE_STRING) -> &[u16] {
+    if s.Buffer.is_null() {
+        &[]
+    } else {
+        unsafe { core::slice::from_raw_parts(s.Buffer, (s.Length / 2) as usize) }
+    }
+}
+
+/// 守るファイル・フォルダか (`ancestors` なら、その親フォルダも)
+fn is_protected(name: &UNICODE_STRING, ancestors: bool) -> bool {
+    volume_relative(slice_of(name))
+        .is_some_and(|rel| is_protected_path(rel) || (ancestors && is_protected_ancestor(rel)))
+}
+
+/// 拒否して完了させ、記録する
+unsafe fn refuse(data: flt::PFLT_CALLBACK_DATA, mut rec: Record) -> PreStatus {
+    unsafe {
+        rec.status = STATUS_ACCESS_DENIED;
+        push(&rec);
+        (*data).IoStatus.__bindgen_anon_1.Status = STATUS_ACCESS_DENIED;
+        (*data).IoStatus.Information = 0;
+    }
+    flt::_FLT_PREOP_CALLBACK_STATUS::FLT_PREOP_COMPLETE
+}
+
+/// pre-create: 守っている間、ユーザーモードから守るファイルを書き込み・削除できるように開く (作る) のを拒否する。
+/// 名前の照会は重いので、開く時の名前に "xtrace" か "~" を含む・相対で開く時だけ行う。
+/// ファイル ID で開くものは名前が分からないので post-create で確かめる
+unsafe extern "C" fn pre_create(
+    data: flt::PFLT_CALLBACK_DATA,
+    objs: flt::PCFLT_RELATED_OBJECTS,
+    completion: *mut PVOID,
+) -> PreStatus {
+    unsafe {
+        if !protect::enforcing() || (*data).RequestorMode != protect::USER_MODE {
+            return PRE_WITH_CALLBACK;
+        }
+        let fo = (*objs).FileObject;
+        if fo.is_null() {
+            return PRE_WITH_CALLBACK;
+        }
+        let create = (*(*data).Iopb).Parameters.Create.as_ref();
+        let access = if create.SecurityContext.is_null() {
+            0
+        } else {
+            (*create.SecurityContext).DesiredAccess
+        };
+        let disposition = create.Options >> 24;
+        let writes = access & WRITE_LIKE_ACCESS != 0
+            || disposition != FILE_OPEN
+            || create.Options & FILE_DELETE_ON_CLOSE != 0;
+        if !writes {
+            return PRE_WITH_CALLBACK;
+        }
+        if create.Options & FILE_OPEN_BY_FILE_ID != 0 {
+            *completion = CHECK_IN_POST;
+            return PRE_WITH_CALLBACK;
+        }
+        if (*fo).RelatedFileObject.is_null() && !may_be_protected_raw(slice_of(&(*fo).FileName)) {
+            return PRE_WITH_CALLBACK;
+        }
+        let Some(name) = protected_name(data) else {
+            return PRE_WITH_CALLBACK;
+        };
+        if !is_protected(name.get(), false) {
+            return PRE_WITH_CALLBACK;
+        }
+        let mut rec = Record::new(FileOp::Create, flt::FltGetRequestorProcessId(data));
+        rec.create_options = create.Options;
+        rec.desired_access = access;
+        rec.path = Some(name.get());
+        refuse(data, rec)
+    }
+}
+
+/// post-create の前半: ファイル ID で書き込み用に開いたものが守るファイルなら、開いたのを取り消す。取り消したら true
+unsafe fn cancel_protected_open(
+    data: flt::PFLT_CALLBACK_DATA,
+    objs: flt::PCFLT_RELATED_OBJECTS,
+) -> bool {
+    unsafe {
+        if (*data).IoStatus.__bindgen_anon_1.Status != STATUS_SUCCESS {
+            return false;
+        }
+        let Some(name) = protected_name(data) else {
+            return false;
+        };
+        if !is_protected(name.get(), false) {
+            return false;
+        }
+        flt::FltCancelFileOpen((*objs).Instance, (*objs).FileObject);
+        let create = (*(*data).Iopb).Parameters.Create.as_ref();
+        let mut rec = Record::new(FileOp::Create, flt::FltGetRequestorProcessId(data));
+        rec.status = STATUS_ACCESS_DENIED;
+        rec.create_options = create.Options;
+        rec.path = Some(name.get());
+        push(&rec);
+        (*data).IoStatus.__bindgen_anon_1.Status = STATUS_ACCESS_DENIED;
+        (*data).IoStatus.Information = 0;
+        true
+    }
+}
+
+/// pre-set-info の前半: 守るファイルの削除・名前変更・ハードリンク作成、守るフォルダの親の削除・名前変更、
+/// 守る場所への名前変更・ハードリンク作成を拒否する。拒否したら Some
+unsafe fn refuse_set_info(
+    data: flt::PFLT_CALLBACK_DATA,
+    objs: flt::PCFLT_RELATED_OBJECTS,
+) -> Option<PreStatus> {
+    unsafe {
+        if !protect::enforcing() || (*data).RequestorMode != protect::USER_MODE {
+            return None;
+        }
+        let p = (*(*data).Iopb).Parameters.SetFileInformation.as_ref();
+        if p.InfoBuffer.is_null() {
+            return None;
+        }
+        let class = p.FileInformationClass;
+        let (op, dest_info, ancestors) = match class {
+            _FILE_INFORMATION_CLASS::FileDispositionInformation => {
+                if (*p.InfoBuffer.cast::<FILE_DISPOSITION_INFORMATION>()).DeleteFile == 0 {
+                    return None;
+                }
+                (FileOp::Delete, ptr::null_mut(), true)
+            }
+            _FILE_INFORMATION_CLASS::FileDispositionInformationEx => {
+                if (*p.InfoBuffer.cast::<FILE_DISPOSITION_INFORMATION_EX>()).Flags
+                    & FILE_DISPOSITION_DELETE
+                    == 0
+                {
+                    return None;
+                }
+                (FileOp::Delete, ptr::null_mut(), true)
+            }
+            _FILE_INFORMATION_CLASS::FileRenameInformation
+            | _FILE_INFORMATION_CLASS::FileRenameInformationEx => (
+                FileOp::Rename,
+                p.InfoBuffer.cast::<flt::FILE_RENAME_INFORMATION>(),
+                true,
+            ),
+            _FILE_INFORMATION_CLASS::FileLinkInformation
+            | _FILE_INFORMATION_CLASS::FileLinkInformationEx => (
+                FileOp::HardLink,
+                p.InfoBuffer.cast::<flt::FILE_RENAME_INFORMATION>(),
+                false,
+            ),
+            c if c as u32 == FILE_SHORT_NAME_INFORMATION => {
+                (FileOp::Rename, ptr::null_mut(), false)
+            }
+            _ => return None,
+        };
+        let pid = flt::FltGetRequestorProcessId(data);
+        let name = protected_name(data);
+        if let Some(n) = &name
+            && is_protected(n.get(), ancestors)
+        {
+            let mut rec = Record::new(op, pid);
+            rec.path = Some(n.get());
+            return Some(refuse(data, rec));
+        }
+        if dest_info.is_null() {
+            return None;
+        }
+        let mut dest: flt::PFLT_FILE_NAME_INFORMATION = ptr::null_mut();
+        if flt::FltGetDestinationFileNameInformation(
+            (*objs).Instance,
+            (*objs).FileObject,
+            (*dest_info).RootDirectory,
+            (&raw mut (*dest_info).FileName).cast(),
+            (*dest_info).FileNameLength,
+            NORMALIZED,
+            &mut dest,
+        ) != STATUS_SUCCESS
+            || dest.is_null()
+        {
+            return None;
+        }
+        let dest = Name(dest);
+        if !is_protected(dest.get(), false) {
+            return None;
+        }
+        let mut rec = Record::new(op, pid);
+        rec.path = name.as_ref().map(|n| n.get());
+        rec.new_path = Some(dest.get());
+        Some(refuse(data, rec))
+    }
+}
+
 // ---- 作成/オープン ------------------------------------------------------------
 
 /// post-create (PASSIVE_LEVEL が保証される)。成功したオープンと、アクセス拒否された作成/オープンを記録する。
 unsafe extern "C" fn post_create(
     data: flt::PFLT_CALLBACK_DATA,
     objs: flt::PCFLT_RELATED_OBJECTS,
-    _ctx: PVOID,
+    ctx: PVOID,
     flags: flt::FLT_POST_OPERATION_FLAGS,
 ) -> PostStatus {
     unsafe {
+        if ctx == CHECK_IN_POST
+            && flags & flt::FLTFL_POST_OPERATION_DRAINING == 0
+            && cancel_protected_open(data, objs)
+        {
+            return POST_FINISHED;
+        }
         let status = (*data).IoStatus.__bindgen_anon_1.Status;
         if flags & flt::FLTFL_POST_OPERATION_DRAINING != 0 || status == STATUS_REPARSE {
             return POST_FINISHED;
@@ -693,6 +927,9 @@ unsafe extern "C" fn pre_set_info(
     completion: *mut PVOID,
 ) -> PreStatus {
     unsafe {
+        if let Some(s) = refuse_set_info(data, objs) {
+            return s;
+        }
         let Some(pid) = requestor_pid(data) else {
             return PRE_NO_CALLBACK;
         };
@@ -847,7 +1084,7 @@ const fn op_reg(
 
 /// Filter Manager に渡す操作の一覧 (登録中は参照され続けるので static)
 pub(crate) static mut OPERATIONS: [flt::FLT_OPERATION_REGISTRATION; 7] = [
-    op_reg(IRP_MJ_CREATE, 0, None, Some(post_create)),
+    op_reg(IRP_MJ_CREATE, 0, Some(pre_create), Some(post_create)),
     op_reg(
         IRP_MJ_WRITE,
         flt::FLTFL_OPERATION_REGISTRATION_SKIP_PAGING_IO,

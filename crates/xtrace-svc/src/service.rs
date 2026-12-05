@@ -58,6 +58,12 @@ fn run_service() -> windows_service::Result<()> {
     let handle: Arc<OnceLock<ServiceStatusHandle>> = Arc::new(OnceLock::new());
     let handle_for_handler = handle.clone();
     let status = service_control_handler::register(SERVICE_NAME, move |control| match control {
+        // ドライバが守っている間は、SYSTEM からの停止も断る (止まるとプロセスの保護も外れるため)。
+        // OS のシャットダウンは止めない
+        ServiceControl::Stop if crate::unlock::driver_enforcing() => {
+            log!("warning: refused a stop request (the driver is protecting the service)");
+            ServiceControlHandlerResult::Other(5) // ERROR_ACCESS_DENIED
+        }
         ServiceControl::Stop | ServiceControl::Shutdown | ServiceControl::Preshutdown => {
             stop_for_handler.store(true, Ordering::Relaxed);
             if let Some(h) = handle_for_handler.get() {

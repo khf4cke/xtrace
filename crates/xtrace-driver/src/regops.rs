@@ -16,7 +16,8 @@ use wdk_sys::{
     MdlMappingNoExecute, NTSTATUS, OBJ_KERNEL_HANDLE, PCUNICODE_STRING, PMDL, POOL_FLAG_PAGED,
     PUNICODE_STRING, PVOID, REG_CREATE_KEY_INFORMATION, REG_CREATED_NEW_KEY,
     REG_DELETE_KEY_INFORMATION, REG_DELETE_VALUE_KEY_INFORMATION, REG_POST_OPERATION_INFORMATION,
-    REG_RENAME_KEY_INFORMATION, REG_SET_VALUE_KEY_INFORMATION, STATUS_BUFFER_TOO_SMALL,
+    REG_RENAME_KEY_INFORMATION, REG_REPLACE_KEY_INFORMATION, REG_RESTORE_KEY_INFORMATION,
+    REG_SET_KEY_SECURITY_INFORMATION, REG_SET_VALUE_KEY_INFORMATION, STATUS_BUFFER_TOO_SMALL,
     STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_DEVICE_REQUEST, STATUS_SUCCESS, UNICODE_STRING,
     ntddk::{
         CmCallbackGetKeyObjectIDEx, CmCallbackReleaseKeyObjectIDEx, CmRegisterCallbackEx,
@@ -31,6 +32,7 @@ use xtrace_common::{
     REG_FLAG_NAME_TRUNCATED, REG_FLAG_NO_KEY_NAME, REG_FLAG_OLD_TRUNCATED,
     REG_FLAG_SNAPSHOT_INCOMPLETE, REG_FLAG_UNREADABLE, REG_FLAG_WITH_KEY, REG_MAX_DATA,
     REG_MAX_KEY, REG_MAX_VALUE_NAME, ReadEventsHeader, RegEventHeader, RegOp,
+    protect::{is_protected_key, is_protected_key_ancestor},
 };
 
 use crate::{POOL_TAG, now_filetime};
@@ -806,15 +808,45 @@ unsafe fn snapshot_values(object: PVOID, key: Option<&WStr>) -> (Option<Record>,
     (head, more || skipped)
 }
 
+/// 守るキー (サービスとドライバのキー。`ancestors` なら親の SYSTEM・制御セット・Services も) への
+/// ユーザーモードからの変更で、いま守っているか
+fn denied(key: Option<&WStr>, ancestors: bool) -> bool {
+    if !crate::protect::deny_user() {
+        return false;
+    }
+    key.is_some_and(|k| {
+        let s = k.as_slice();
+        is_protected_key(s) || (ancestors && is_protected_key_ancestor(s))
+    })
+}
+
+/// 拒否した操作: レコードがあれば「アクセス拒否」として積み、CallContext を空にして拒否の状態を返す
+unsafe fn refuse(rec: Option<Record>, call_context: &mut PVOID) -> NTSTATUS {
+    if let Some(r) = rec {
+        r.commit(STATUS_ACCESS_DENIED, false);
+    }
+    *call_context = ptr::null_mut();
+    STATUS_ACCESS_DENIED
+}
+
+/// キーを指すだけの操作 (権限の変更・復元・差し替え) を守るキーに対して拒否するか
+unsafe fn denied_object(object: PVOID) -> bool {
+    if !crate::protect::deny_user() {
+        return false;
+    }
+    let key = unsafe { WStr::key_name(object) };
+    denied(key.as_ref(), true)
+}
+
 /// 値の書き込み・削除の pre: 名前を写し、今の値を読んでからレコードを作る
 unsafe fn build_value_op(
     op: RegOp,
+    key: Option<WStr>,
     object: PVOID,
     value_name: PUNICODE_STRING,
     value_type: u32,
     data: Option<(PVOID, u32)>,
 ) -> Option<Record> {
-    let key = unsafe { WStr::key_name(object) };
     let name = unsafe { WStr::from_caller(value_name, REG_MAX_VALUE_NAME) };
     let mut flags = 0;
     let old = match &name {
@@ -858,24 +890,63 @@ unsafe extern "C" fn on_registry(_context: PVOID, arg1: PVOID, arg2: PVOID) -> N
         match class {
             _REG_NOTIFY_CLASS::RegNtPreSetValueKey => {
                 let info = &mut *arg2.cast::<REG_SET_VALUE_KEY_INFORMATION>();
-                info.CallContext = build_value_op(
+                let key = WStr::key_name(info.Object);
+                let deny = denied(key.as_ref(), false);
+                let rec = build_value_op(
                     RegOp::SetValue,
+                    key,
                     info.Object,
                     info.ValueName,
                     info.Type,
                     Some((info.Data, info.DataSize)),
-                )
-                .map_or(ptr::null_mut(), Record::into_raw);
+                );
+                if deny {
+                    return refuse(rec, &mut info.CallContext);
+                }
+                info.CallContext = rec.map_or(ptr::null_mut(), Record::into_raw);
             }
             _REG_NOTIFY_CLASS::RegNtPreDeleteValueKey => {
                 let info = &mut *arg2.cast::<REG_DELETE_VALUE_KEY_INFORMATION>();
-                info.CallContext =
-                    build_value_op(RegOp::DeleteValue, info.Object, info.ValueName, 0, None)
-                        .map_or(ptr::null_mut(), Record::into_raw);
+                let key = WStr::key_name(info.Object);
+                let deny = denied(key.as_ref(), false);
+                let rec = build_value_op(
+                    RegOp::DeleteValue,
+                    key,
+                    info.Object,
+                    info.ValueName,
+                    0,
+                    None,
+                );
+                if deny {
+                    return refuse(rec, &mut info.CallContext);
+                }
+                info.CallContext = rec.map_or(ptr::null_mut(), Record::into_raw);
+            }
+            _REG_NOTIFY_CLASS::RegNtPreSetKeySecurity => {
+                let info = &mut *arg2.cast::<REG_SET_KEY_SECURITY_INFORMATION>();
+                if denied_object(info.Object) {
+                    return refuse(None, &mut info.CallContext);
+                }
+            }
+            _REG_NOTIFY_CLASS::RegNtPreRestoreKey => {
+                let info = &mut *arg2.cast::<REG_RESTORE_KEY_INFORMATION>();
+                if denied_object(info.Object) {
+                    return refuse(None, &mut info.CallContext);
+                }
+            }
+            _REG_NOTIFY_CLASS::RegNtPreReplaceKey => {
+                let info = &mut *arg2.cast::<REG_REPLACE_KEY_INFORMATION>();
+                if denied_object(info.Object) {
+                    return refuse(None, &mut info.CallContext);
+                }
             }
             _REG_NOTIFY_CLASS::RegNtPreDeleteKey => {
                 let info = &mut *arg2.cast::<REG_DELETE_KEY_INFORMATION>();
                 let key = WStr::key_name(info.Object);
+                if denied(key.as_ref(), true) {
+                    let rec = build(RegOp::DeleteKey, key.as_ref(), None, 0, None, None, 0);
+                    return refuse(rec, &mut info.CallContext);
+                }
                 let (values, incomplete) = snapshot_values(info.Object, key.as_ref());
                 let flags = if incomplete {
                     REG_FLAG_SNAPSHOT_INCOMPLETE
@@ -900,7 +971,7 @@ unsafe extern "C" fn on_registry(_context: PVOID, arg1: PVOID, arg2: PVOID) -> N
                 } else {
                     0
                 };
-                info.CallContext = build(
+                let rec = build(
                     RegOp::RenameKey,
                     key.as_ref(),
                     new_name.as_ref(),
@@ -908,8 +979,11 @@ unsafe extern "C" fn on_registry(_context: PVOID, arg1: PVOID, arg2: PVOID) -> N
                     None,
                     None,
                     flags,
-                )
-                .map_or(ptr::null_mut(), Record::into_raw);
+                );
+                if denied(key.as_ref(), true) {
+                    return refuse(rec, &mut info.CallContext);
+                }
+                info.CallContext = rec.map_or(ptr::null_mut(), Record::into_raw);
             }
             _REG_NOTIFY_CLASS::RegNtPostSetValueKey
             | _REG_NOTIFY_CLASS::RegNtPostDeleteValueKey

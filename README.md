@@ -101,6 +101,8 @@ xtrace-0.1.0\
 ### インストーラー
 
 `xtrace-setup-<ver>.exe` を実行する (管理者権限を要求する)。更新も同じ exe を実行するだけ。
+ただし入れてあるドライバが守っている (下の「サービス」) 間は、更新・アンインストールの前にホストで署名付きの解除をする
+(`.\scripts\unlock-vm.ps1`、30 分有効)。`-Deploy` を付けると続けて VM の `C:\work\deploy.ps1` も実行する。
 
 - テスト署名モードが無効なら、有効にするか確認される → 有効にしたら再起動してもう一度実行
 - 配置先は `C:\Program Files\xtrace` 固定。ドライバ・サービス・証明書の登録は `setup\setup-actions.ps1` が行う
@@ -264,24 +266,48 @@ DB は読み取り専用で開くので、サービスが動いたままでよ�
 - インストール直後に開始し、OS 起動時も自動開始 (遅延なし) で起動直後から記録する。
   ドライバ `XTrace` は OS 起動の早い段階で読み込まれ (システム開始)、サービスがつながるまでの分をリングに溜める。
   リングがあふれた分は古い方から捨てて `dropped_total` に数える
-- 異常終了時は 5s / 10s / 30s 後に再起動 (0 以外の終了コードでも再起動)。強制終了 (`taskkill /F`) されても同じく戻る
-- 止められないように守る (`guard.rs`、install の最後に `xtrace-svc lock` を行う):
-  - サービス `XTraceSvc` とドライバ `XTrace` の SCM の権限を、止める・設定を変える・削除する・権限を変えるは SYSTEM だけにする
-    (Administrators は状態を見る・開始するだけ)。所有者も SYSTEM にする
-  - レジストリのサービスのキー `\REGISTRY\MACHINE\SYSTEM\CurrentControlSet\Services\XTraceSvc` と `...\XTrace` (下のキーも) は
-    継承を切って SYSTEM だけが書ける (Start を書き換えて無効にされないように)
-  - VM で管理者から試した結果: `sc stop` / `Stop-Service` / `sc config start= disabled` / `sc delete` / `sc sdset` / ドライバの `sc stop` /
-    レジストリの Start・Instances の書き換えはすべて「アクセスが拒否されました」。`taskkill /F` は 5 秒後に新しいプロセスで戻った
-  - 入れ替え・アンインストールでは、インストーラが一時的なタスクで SYSTEM として `xtrace-svc unlock` を実行して既定の権限に戻してから
-    止める (`common.ps1` の `Unlock-XTrace`)
-  - `xtrace-svc unlock` を管理者として実行すると、所有権を取ってから既定の権限に戻す (タスク スケジューラが動かないセーフモードでの復旧用)。
-    戻すときは `xtrace-svc lock`
-  - 誤操作やいたずらを防ぐためのもので、管理者は所有権を取れば戻せる。`fltmc unload xtrace` (SeLoadDriverPrivilege) は SCM の権限に
-    関係なく外せる。カーネルで守るのは別の作業 (案 2)
+- 異常終了時は 5s / 10s / 30s 後に再起動 (0 以外の終了コードでも再起動)
+- 止められないように守る。2 段になっている:
+  - 権限 (`guard.rs`、install の最後に行う): サービス `XTraceSvc` とドライバ `XTrace` の SCM の権限を、止める・設定を変える・削除する・
+    権限を変えるは SYSTEM だけにし (Administrators は状態を見る・開始するだけ)、所有者も SYSTEM にする。レジストリのサービスのキー
+    `\REGISTRY\MACHINE\SYSTEM\CurrentControlSet\Services\XTraceSvc` と `...\XTrace` (下のキーも) は継承を切って SYSTEM だけが書ける
+  - ドライバ (`xtrace-driver/src/protect.rs`): 管理者・SYSTEM のユーザーモードからの次の操作を拒否する
+    - ドライバのアンロード・切り離し (`fltmc unload` / `fltmc detach` / `sc stop XTrace`): `filter_unload` が STATUS_FLT_DO_NOT_DETACH を返す
+    - サービスとドライバのレジストリのキー (どの制御セットでも) の値の書き込み・削除、キーの削除・名前変更・権限の変更。
+      親 (`SYSTEM`・制御セット・`Services`) の名前変更・復元 (RestoreKey)・差し替え (ReplaceKey) も
+    - サービスのプロセスへのハンドルから、終了・スレッド作成・メモリの書き込み・ハンドルの複製・一時停止などの権限を外す
+      (ObRegisterCallbacks。スレッドも同様)。`taskkill /F` は「アクセスが拒否されました」になる
+    - `C:\Program Files\xtrace` の下と Driver Store の `xtrace_driver.inf_*` の下を、書き込み・削除・権限の変更ができるように開く・作ることと、
+      削除・名前変更・ハードリンクの作成。そこへの名前変更・ハードリンク (exe の置き換え・DLL の植え込み)、`\Program Files` など親フォルダの
+      名前変更・削除も拒否する。名前は正規化して比べるので短い名前 (`PROGRA~1\XTRACE~1.EXE`) でも同じ。ファイル ID で開いたものは開いた後に確かめて取り消す
+    - サービス以外からのデバイスの読み出し (イベントの横取り) と、ほかのプロセスからの通知先の登録 (通知先を登録できるのは
+      `\Program Files\xtrace\xtrace-svc.exe` だけで、すでにつながっている時は断る)
+    - サービスは守られている間の停止の要求 (SYSTEM の `sc stop` も) を断る (OS のシャットダウンでは止まる)
+  - ドライバの守りは、読み込み時にサービスが登録済みなら最初から有効 (OS の起動時)。インストール中に読み込まれた時はサービスが初めてつないだ時に有効になる
+  - 外すには署名が要る: VM で `xtrace-svc challenge` がドライバに使い捨ての nonce を作らせ、ホストで `xtrace-svc sign-unlock <nonce>` が
+    秘密鍵 (`%USERPROFILE%\.xtrace\unlock.key`、Ed25519) で署名し、VM で `xtrace-svc unlock <署名>` を渡すと、ドライバは埋め込んだ公開鍵
+    (`crates\xtrace-common\unlock.pub`) で確かめて 30 分だけ守りを外し、続けて SCM・レジストリの権限も既定に戻す。
+    ホストの `.\scripts\unlock-vm.ps1` がこの 3 つを ssh で行う。すぐ戻すときは `xtrace-svc lock` (`unlock-vm.ps1 -Lock`)。
+    鍵は `xtrace-svc keygen` で作る (あれば作り直さず公開鍵を表示)。鍵を作り直したら unlock.pub を書き換えてドライバを作り直す。
+    秘密鍵はリポジトリに入れない。失くすと、守っているマシンはセーフモードからしか戻せない
+  - インストーラは更新・アンインストールの前に管理者として `xtrace-svc unlock` (署名なし) を実行し、ドライバが守っていれば
+    「先に unlock-vm.ps1 を」と止まる (`common.ps1` の `Unlock-XTrace`)
+  - ブート構成 (BCD) の書き換えは拒まず、サービスがログに `warning: boot configuration (BCD) changed: pid ...` と残す
+    (セーフモードでの起動やテスト署名の無効化に使えるため。起動のたびに書く smss.exe は除く)。守るキーへの拒否した変更も警告する
+  - 守れないもの: セーフモード (ドライバを読み込まない。下の復旧の逃げ道) と BCD、カーネルのドライバを入れられる者、
+    サービスが異常終了した後の再起動までの数秒、ディスクを外して別の OS から書き換えること
+  - VM で試した結果 (管理者と SYSTEM の両方): `fltmc unload` / `fltmc detach` は 0x801f0010、`sc stop` (SYSTEM でも止まらず RUNNING のまま)、
+    `reg add` の Start / 値の追加、Instances の削除、キーの所有者の変更、`taskkill /F` / `Stop-Process`、2 つ目の xtrace-svc の接続、
+    署名なし・誤った署名の unlock、`version.dll` の作成、exe の書き込み・名前変更・削除・置き換え (`move /y`)・ハードリンク・`takeown`・`icacls`、
+    短い名前での書き込み、ファイル ID での削除用のオープン、フォルダと Driver Store のフォルダの名前変更、`.sys` の書き込みはすべて拒否された。
+    exe の読み取り (ハッシュ) はできる。再起動後も最初から守っていた。署名付きの解除からの入れ替え (`unlock-vm.ps1 -Deploy`) も動く
 - ログ: `C:\ProgramData\xtrace\xtrace-svc.log` (10MB を超えたら起動時に `.log.old` へ退避)
-- `C:\ProgramData\xtrace` (DB・ログ) は install 時に SYSTEM と Administrators だけに絞る (全ユーザーのコマンドラインを含むため)
-- 万一ブートのたびに BSOD する場合は、セーフモード (ドライバは読み込まれない) で起動して、管理者のコマンドプロンプトで
+- `C:\ProgramData\xtrace` (DB・ログ) は install 時に SYSTEM と Administrators だけに絞る (全ユーザーのコマンドラインを含むため)。
+  DB はドライバでは守っていない (管理者は消せる。消されても改ざん検出のチェーンで分かるのは残った分だけ)
+- 起動直後は、ハッシュの全体スキャンが止まるまで停止に 2 分ほどかかることがある。インストーラは 3 分まで待つ
+- 万一ブートのたびに BSOD する場合や、解除の鍵を失くした場合は、セーフモード (ドライバは読み込まれない) で起動して、管理者のコマンドプロンプトで
   `"C:\Program Files\xtrace\xtrace-svc.exe" unlock` → `sc config XTrace start= demand` と `sc config XTraceSvc start= demand`
+  (ドライバが無いので署名は要らない。所有権を取ってから既定の権限に戻す)
 
 ### DB スキーマ
 
@@ -554,7 +580,16 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 - ミニフィルタとしても登録する (`FltRegisterFilter`)。アンロードは Filter Manager 経由 (`filter_unload`) で、`sc stop XTrace` か `fltmc unload XTrace`
 - インスタンス設定 (Altitude 385217, 全ボリューム) は INF でサービスキーの `Instances` と `Parameters\Instances` の両方に書く
   (Windows 11 24H2 より前は前者しか読まない)。そのため `infverif /w` は ERROR 1323 になるが、`/v` は通る
-- `fltmc unload` はサービスが接続中でも外せる。その場合サービスは読み取りエラーで異常終了し、回復動作で再起動を試みる
+- 守っている間 (`protect::enforcing`) は `filter_unload` が FLTFL_FILTER_UNLOAD_MANDATORY でない限り STATUS_FLT_DO_NOT_DETACH を返す。
+  InstanceQueryTeardown を登録していないので `fltmc detach` も断られる。解除中なら `fltmc unload` はサービスが接続中でも外せ、
+  サービスは読み取りエラーで異常終了する
+- 守りの IOCTL (v10): GET_CHALLENGE (状態と新しい nonce)、UNLOCK (nonce への Ed25519 署名、nonce は成否によらず 1 回で捨てる)、
+  LOCK、GET_LOCK_STATE (状態だけ)。時刻は KeQueryUnbiasedInterruptTime (時計を戻されても延びない)。
+  署名の確認は `xtrace-common` の `protect.rs` (ed25519-compact、no_std) で、ホストのテストと同じコードがカーネルで動く
+- 守っている間、ほかの IOCTL は通知先を登録したハンドル (FILE_OBJECT) からだけ受け付ける
+- ファイルの守り: pre-create で、書き込み系のアクセス・FILE_OPEN 以外の作成方法・削除時クローズのときだけ、呼び出し元の名前に
+  "xtrace" か "~" を含む・相対で開く場合に正規化した名前を照会する (普段のオープンでは照会しない)。ファイル ID で開くものは
+  post-create で名前を見て FltCancelFileOpen する。削除・名前変更・リンク・短い名前の変更は pre-set-info で元と行き先を照会する
 - ファイルイベントは別リング 16384 件 (1 件 2136 バイト, ページプール ~35MB)。OS 起動からサービスがつながるまでの
   約 25 秒で約 9,200 件あり、4096 件ではあふれたため 4 倍にした。通知 Event はプロセス側と共用
 - 作成/オープン: 成功したものだけ。ディレクトリは新規作成のみ、属性参照だけのオープン (READ_ATTRIBUTES 等) は除外

@@ -954,6 +954,7 @@ fn drain_reg_events(
             if let Some(n) = stats.by_op.get_mut(rec.header.op as usize) {
                 *n += 1;
             }
+            warn_guarded_key(&rec);
             let Some(filter) = &filter else { continue };
             let key = String::from_utf16_lossy(rec.key);
             let name = String::from_utf16_lossy(rec.value_name);
@@ -968,6 +969,58 @@ fn drain_reg_events(
     }
     out.flush()?;
     Ok(true)
+}
+
+/// ブート構成 (BCD) の変更と、守っているサービスのキーへの拒否された変更をログに警告する。
+/// BCD はセーフモードでの起動 (ドライバを読み込まない) やテスト署名の無効化に使えるので、拒まずに記録だけする
+fn warn_guarded_key(rec: &device::RegRecord) {
+    use xtrace_common::protect::{is_bcd_key, is_protected_key};
+    const ACCESS_DENIED: i32 = 0xC000_0022_u32 as i32;
+    let h = &rec.header;
+    let what = if is_bcd_key(rec.key) {
+        // セッションマネージャ (smss.exe) は起動のたびに BCD を書くので除く
+        if h.status == ACCESS_DENIED || is_session_manager(h.pid) {
+            return;
+        }
+        "boot configuration (BCD) changed"
+    } else if h.status == ACCESS_DENIED && is_protected_key(rec.key) {
+        "refused a change to the protected service key"
+    } else {
+        return;
+    };
+    let name = String::from_utf16_lossy(rec.value_name);
+    log!(
+        "warning: {what}: pid {} op {} {}{}{}",
+        h.pid,
+        h.op,
+        String::from_utf16_lossy(rec.key),
+        if name.is_empty() { "" } else { " " },
+        name
+    );
+}
+
+/// `pid` が `\Windows\System32\smss.exe` か (もう終わっていれば false)
+fn is_session_manager(pid: u32) -> bool {
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{
+            OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+            QueryFullProcessImageNameW,
+        },
+    };
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if h.is_null() {
+        return false;
+    }
+    let mut buf = [0u16; 512];
+    let mut len = buf.len() as u32;
+    let ok =
+        unsafe { QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len) };
+    unsafe { CloseHandle(h) };
+    ok != 0
+        && String::from_utf16_lossy(&buf[..len as usize])
+            .to_ascii_lowercase()
+            .ends_with(r"\windows\system32\smss.exe")
 }
 
 fn print_reg_event(

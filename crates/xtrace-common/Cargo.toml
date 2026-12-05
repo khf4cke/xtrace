@@ -6,3 +6,4 @@ publish.workspace = true
 description = "Shared definitions (event layout, IOCTL codes) between xtrace driver and service"
 
 [dependencies]
+ed25519-compact = { version = "2.6.1", default-features = false }

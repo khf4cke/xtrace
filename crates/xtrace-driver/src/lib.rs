@@ -7,6 +7,7 @@ mod fileops;
 mod flt;
 mod imageops;
 mod netops;
+mod protect;
 mod regops;
 mod wfp_sys;
 
@@ -42,13 +43,17 @@ use wdk_sys::{
     },
 };
 use xtrace_common::{
-    EventKind, IOCTL_XTRACE_READ_EVENTS, IOCTL_XTRACE_READ_FILE_EVENTS,
-    IOCTL_XTRACE_READ_IMAGE_EVENTS, IOCTL_XTRACE_READ_NET_DATA, IOCTL_XTRACE_READ_NET_EVENTS,
-    IOCTL_XTRACE_READ_NET_PACKETS, IOCTL_XTRACE_READ_REG_EVENTS, IOCTL_XTRACE_REGISTER_EVENT,
-    IOCTL_XTRACE_SET_NET_CONFIG, MAX_COMMAND_LINE, MAX_IMAGE_PATH, MAX_SID, PROTOCOL_VERSION,
-    ProcessEvent, ReadEventsHeader, TOKEN_ELEVATED, TOKEN_INFO_VALID,
+    EventKind, IOCTL_XTRACE_GET_CHALLENGE, IOCTL_XTRACE_GET_LOCK_STATE, IOCTL_XTRACE_LOCK,
+    IOCTL_XTRACE_READ_EVENTS, IOCTL_XTRACE_READ_FILE_EVENTS, IOCTL_XTRACE_READ_IMAGE_EVENTS,
+    IOCTL_XTRACE_READ_NET_DATA, IOCTL_XTRACE_READ_NET_EVENTS, IOCTL_XTRACE_READ_NET_PACKETS,
+    IOCTL_XTRACE_READ_REG_EVENTS, IOCTL_XTRACE_REGISTER_EVENT, IOCTL_XTRACE_SET_NET_CONFIG,
+    IOCTL_XTRACE_UNLOCK, MAX_COMMAND_LINE, MAX_IMAGE_PATH, MAX_SID, PROTOCOL_VERSION, ProcessEvent,
+    ReadEventsHeader, TOKEN_ELEVATED, TOKEN_INFO_VALID,
 };
 
+const STATUS_ACCESS_DENIED: NTSTATUS = 0xC000_0022_u32 as NTSTATUS;
+/// アンロードを断る (fltKernel.h の STATUS_FLT_DO_NOT_DETACH)
+const STATUS_FLT_DO_NOT_DETACH: NTSTATUS = 0xC01C_0010_u32 as NTSTATUS;
 const TRUE: BOOLEAN = 1;
 const FALSE: BOOLEAN = 0;
 
@@ -428,6 +433,7 @@ unsafe extern "C" fn dispatch_cleanup(_dev: *mut DEVICE_OBJECT, irp: *mut IRP) -
             st.event = ptr::null_mut();
             st.event_owner = ptr::null_mut();
             fileops::set_excluded_pid(0);
+            protect::service_disconnected();
         }
     }
     unsafe { complete(irp, STATUS_SUCCESS, 0) }
@@ -450,7 +456,32 @@ unsafe extern "C" fn dispatch_device_control(_dev: *mut DEVICE_OBJECT, irp: *mut
     // METHOD_BUFFERED: 入出力とも SystemBuffer (max(in, out) バイト)
     let buf = unsafe { (*irp).AssociatedIrp.SystemBuffer };
 
-    let (status, info) = match params.IoControlCode {
+    let code = params.IoControlCode;
+    // 守りの IOCTL はデバイスを開ける者 (SYSTEM / 管理者) なら誰でも
+    let guard_ioctl = matches!(
+        code,
+        IOCTL_XTRACE_GET_CHALLENGE
+            | IOCTL_XTRACE_GET_LOCK_STATE
+            | IOCTL_XTRACE_UNLOCK
+            | IOCTL_XTRACE_LOCK
+    );
+    // 守っている間、ほかは通知先を登録したハンドル (= サービス) からだけ受け付ける。
+    // ほかのハンドルから読まれるとイベントを横取りされる
+    if !guard_ioctl && code != IOCTL_XTRACE_REGISTER_EVENT && protect::enforcing() {
+        let owner = {
+            let mut guard = unsafe { Locked::acquire() };
+            guard.get().event_owner
+        };
+        if owner.is_null() || owner != stack.FileObject {
+            return unsafe { complete(irp, STATUS_ACCESS_DENIED, 0) };
+        }
+    }
+
+    let (status, info) = match code {
+        IOCTL_XTRACE_GET_CHALLENGE => unsafe { protect::ioctl_challenge(buf, out_len) },
+        IOCTL_XTRACE_GET_LOCK_STATE => unsafe { protect::ioctl_state(buf, out_len) },
+        IOCTL_XTRACE_UNLOCK => unsafe { protect::ioctl_unlock(buf, in_len) },
+        IOCTL_XTRACE_LOCK => protect::ioctl_lock(),
         IOCTL_XTRACE_REGISTER_EVENT => unsafe { ioctl_register_event(irp, stack, buf, in_len) },
         IOCTL_XTRACE_READ_EVENTS => unsafe { ioctl_read_events(buf, out_len) },
         IOCTL_XTRACE_READ_FILE_EVENTS => unsafe { fileops::ioctl_read(buf, out_len) },
@@ -481,6 +512,20 @@ unsafe fn ioctl_register_event(
     }
     let handle = unsafe { buf.cast::<u64>().read_unaligned() } as usize as HANDLE;
 
+    // 守っている間は、サービスの exe だけが、ほかに登録が無い時だけ登録できる
+    // (ほかのプロセスに通知先と除外 PID を奪われないように)
+    let is_service = unsafe { protect::caller_is_service() };
+    if protect::enforcing() {
+        let taken = {
+            let mut guard = unsafe { Locked::acquire() };
+            let st = guard.get();
+            !st.event.is_null() && st.event_owner != stack.FileObject
+        };
+        if !is_service || taken {
+            return (STATUS_ACCESS_DENIED, 0);
+        }
+    }
+
     let mut object: PVOID = ptr::null_mut();
     let status = unsafe {
         ObReferenceObjectByHandle(
@@ -503,7 +548,10 @@ unsafe fn ioctl_register_event(
         st.event = object.cast();
         st.event_owner = stack.FileObject;
         // 読み手 (xtrace-svc) 自身のファイル操作は記録しない (DB 書き込みの無限ループ防止)
-        fileops::set_excluded_pid(handle_to_u32(unsafe { PsGetCurrentProcessId() }));
+        let pid = handle_to_u32(unsafe { PsGetCurrentProcessId() });
+        fileops::set_excluded_pid(pid);
+        // このプロセスを守る。サービスの exe なら守りを有効にする
+        protect::service_connected(pid, is_service);
         // 既に溜まっていればすぐ知らせる (ファイル側は次の 1 秒タイムアウトで読まれる)
         if st.len > 0 {
             unsafe { KeSetEvent(st.event, 0, FALSE) };
@@ -557,6 +605,10 @@ unsafe fn ioctl_read_events(buf: PVOID, out_len: usize) -> (NTSTATUS, usize) {
 unsafe fn teardown() {
     let st = state();
     unsafe {
+        // サービスのプロセスの保護 (Ob コールバック) の解除
+        protect::free();
+    }
+    unsafe {
         // WFP のフィルタ・コールアウトの解除とリング解放 (コールアウトはデバイスを使うので先に)
         netops::free();
         // イメージ読み込み通知の解除とリング解放
@@ -598,7 +650,12 @@ unsafe fn teardown() {
 }
 
 /// ミニフィルタのアンロード (`sc stop` / `fltmc unload`)。DriverUnload の代わりに呼ばれる。
-unsafe extern "C" fn filter_unload(_flags: flt::FLT_FILTER_UNLOAD_FLAGS) -> NTSTATUS {
+unsafe extern "C" fn filter_unload(flags: flt::FLT_FILTER_UNLOAD_FLAGS) -> NTSTATUS {
+    // 守っている間は断る (Filter Manager が強制する時 = MANDATORY は断れない)
+    if flags & flt::FLTFL_FILTER_UNLOAD_MANDATORY == 0 && protect::enforcing() {
+        unsafe { DbgPrint(c"[xtrace] unload refused (protected)\n".as_ptr()) };
+        return STATUS_FLT_DO_NOT_DETACH;
+    }
     let dropped = unsafe { (*state()).dropped };
     unsafe {
         teardown();
@@ -705,6 +762,9 @@ unsafe fn init(driver: &mut DRIVER_OBJECT) -> NTSTATUS {
             return status;
         }
         (*st).callback_registered = true;
+
+        // 自己防衛 (守りの状態とサービスのプロセスの保護)。ファイル・レジストリのコールバックより先に
+        protect::init();
 
         // 最後にミニフィルタとして登録・開始する (INF の Instances/Altitude が必要)
         let status = fileops::init();
