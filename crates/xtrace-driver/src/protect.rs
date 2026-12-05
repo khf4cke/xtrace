@@ -35,7 +35,7 @@ use wdk_sys::{
 };
 use xtrace_common::protect::{
     LOCK_ARMED, LOCK_ENFORCING, NONCE_LEN, SIGNATURE_LEN, UNLOCK_PUBLIC_KEY, UNLOCK_SECONDS,
-    UnlockState, is_service_image, verify_unlock,
+    UnlockState, is_lsass_image, is_service_image, verify_unlock,
 };
 
 use crate::{handle_to_u32, now_filetime};
@@ -48,6 +48,8 @@ const STATUS_ACCESS_DENIED: NTSTATUS = 0xC000_0022_u32 as NTSTATUS;
 
 /// 守るサービスのプロセス (通知先を登録したプロセス。0 ならいない)
 static SERVICE_PID: AtomicU32 = AtomicU32::new(0);
+/// lsass.exe の pid (0 はまだ分からない)
+static LSASS_PID: AtomicU32 = AtomicU32::new(0);
 /// nonce を作った回数 (nonce に混ぜて同じ値が出ないようにする)
 static NONCE_COUNT: AtomicU64 = AtomicU64::new(0);
 
@@ -67,6 +69,9 @@ const PROCESS_STRIP: u32 =
 /// TERMINATE | SUSPEND_RESUME | SET_CONTEXT | SET_INFORMATION | SET_THREAD_TOKEN | IMPERSONATE |
 /// DIRECT_IMPERSONATION | SET_LIMITED_INFORMATION
 const THREAD_STRIP: u32 = 0x0001 | 0x0002 | 0x0010 | 0x0020 | 0x0080 | 0x0100 | 0x0200 | 0x0400;
+/// lsass からのハンドルには残す権限: VM_OPERATION | VM_WRITE | DUP_HANDLE。
+/// TLS (Schannel) などは LSA がクライアントのメモリに結果を書くので、外すと「セキュリティ パッケージがありません」で失敗する
+const LSASS_KEEP: u32 = 0x0008 | 0x0020 | 0x0040;
 
 /// `ExGetPreviousMode` / `RequestorMode` の UserMode
 pub(crate) const USER_MODE: i8 = _MODE::UserMode as i8;
@@ -147,6 +152,26 @@ pub(crate) unsafe fn requestor_is_service(pid: u32, process: PEPROCESS) -> bool 
 
 /// プロセスの exe が `\Program Files\xtrace\xtrace-svc.exe` か (PASSIVE_LEVEL)
 unsafe fn process_is_service(process: PEPROCESS) -> bool {
+    unsafe { process_image_is(process, is_service_image) }
+}
+
+/// いまのプロセスが lsass.exe か (PASSIVE_LEVEL)。一度見つけたら pid を覚える
+unsafe fn current_is_lsass() -> bool {
+    let pid = handle_to_u32(unsafe { PsGetCurrentProcessId() });
+    match LSASS_PID.load(Ordering::Relaxed) {
+        0 => {
+            let yes = unsafe { process_image_is(IoGetCurrentProcess(), is_lsass_image) };
+            if yes {
+                LSASS_PID.store(pid, Ordering::Relaxed);
+            }
+            yes
+        }
+        known => known == pid,
+    }
+}
+
+/// プロセスの exe のパス (デバイス形式) を `test` で調べる (PASSIVE_LEVEL)
+unsafe fn process_image_is(process: PEPROCESS, test: fn(&[u16]) -> bool) -> bool {
     unsafe {
         let mut name: PUNICODE_STRING = ptr::null_mut();
         if SeLocateProcessImageName(process, &mut name) != STATUS_SUCCESS || name.is_null() {
@@ -154,7 +179,7 @@ unsafe fn process_is_service(process: PEPROCESS) -> bool {
         }
         let s = &*name;
         let ok = !s.Buffer.is_null()
-            && is_service_image(core::slice::from_raw_parts(
+            && test(core::slice::from_raw_parts(
                 s.Buffer,
                 (s.Length / 2) as usize,
             ));
@@ -208,7 +233,11 @@ unsafe extern "C" fn pre_handle(
             return OK;
         }
         let strip = if is_process {
-            PROCESS_STRIP
+            if current_is_lsass() {
+                PROCESS_STRIP & !LSASS_KEEP
+            } else {
+                PROCESS_STRIP
+            }
         } else {
             THREAD_STRIP
         };

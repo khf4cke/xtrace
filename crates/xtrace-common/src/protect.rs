@@ -103,6 +103,8 @@ const PROTECTED_PREFIXED: &[(&str, &str)] = &[(
 )];
 /// サービスの exe (ドライバにつないでよいのはこれだけ)
 const SERVICE_IMAGE: &str = r"\Program Files\xtrace\xtrace-svc.exe";
+/// LSA (TLS などのセキュリティパッケージ)。クライアントのメモリに結果を書くので、サービスのプロセスへの書き込みの権限が要る
+const LSASS_IMAGE: &str = r"\Windows\System32\lsass.exe";
 
 /// 守るサービスのキー (`\REGISTRY\MACHINE\SYSTEM\<制御セット>\Services\` の下の名前)
 const PROTECTED_SERVICES: &[&str] = &["XTraceSvc", "XTrace"];
@@ -206,6 +208,11 @@ pub fn is_protected_ancestor(rel: &[u16]) -> bool {
 /// サービスの exe か (`SeLocateProcessImageName` のデバイス形式のパス)
 pub fn is_service_image(name: &[u16]) -> bool {
     volume_relative(name).is_some_and(|rel| eq_ascii(rel, SERVICE_IMAGE))
+}
+
+/// lsass.exe か (`SeLocateProcessImageName` のデバイス形式のパス)
+pub fn is_lsass_image(name: &[u16]) -> bool {
+    volume_relative(name).is_some_and(|rel| eq_ascii(rel, LSASS_IMAGE))
 }
 
 /// 開く時の名前 (呼び出し元が渡したまま) が守るファイルかもしれないか。
@@ -370,6 +377,12 @@ mod tests {
         )));
         assert!(!is_service_image(&w(
             r"\Device\HarddiskVolume2\Temp\xtrace-svc.exe"
+        )));
+        assert!(is_lsass_image(&w(
+            r"\Device\HarddiskVolume2\Windows\System32\LSASS.EXE"
+        )));
+        assert!(!is_lsass_image(&w(
+            r"\Device\HarddiskVolume2\Temp\lsass.exe"
         )));
     }
 
