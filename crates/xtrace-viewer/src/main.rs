@@ -75,6 +75,74 @@ impl Range {
     }
 }
 
+/// 左の一覧の並べ替え
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SortKey {
+    /// 記録の順 (起動の順。操作の多い順の一覧は操作数の多い順)
+    Default,
+    Name,
+    Pid,
+    Start,
+    End,
+    /// ファイル + レジストリの操作数
+    Ops,
+    /// 通信の数
+    Nets,
+}
+
+impl SortKey {
+    const ALL: [SortKey; 7] = [
+        SortKey::Default,
+        SortKey::Name,
+        SortKey::Pid,
+        SortKey::Start,
+        SortKey::End,
+        SortKey::Ops,
+        SortKey::Nets,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            SortKey::Default => "既定",
+            SortKey::Name => "名前",
+            SortKey::Pid => "PID",
+            SortKey::Start => "開始",
+            SortKey::End => "終了",
+            SortKey::Ops => "操作数",
+            SortKey::Nets => "通信数",
+        }
+    }
+}
+
+/// `idx` (snap.procs の添字) を `key` で並べ替える。同じ値なら起動の順。
+/// 終了は記録の無いもの (実行中など) を一番後ろにする (降順なら一番前)
+fn sort_procs(procs: &[data::Proc], idx: &mut [usize], key: SortKey, desc: bool, subtree: bool) {
+    if key == SortKey::Default {
+        return;
+    }
+    let ops = |p: &data::Proc| {
+        if subtree {
+            p.subtree_files + p.subtree_regs
+        } else {
+            p.files + p.regs
+        }
+    };
+    idx.sort_by(|&a, &b| {
+        let (pa, pb) = (&procs[a], &procs[b]);
+        let o = match key {
+            SortKey::Default => std::cmp::Ordering::Equal,
+            SortKey::Name => pa.name.to_lowercase().cmp(&pb.name.to_lowercase()),
+            SortKey::Pid => pa.pid.cmp(&pb.pid),
+            SortKey::Start => pa.start.cmp(&pb.start),
+            SortKey::End => pa.end.unwrap_or(i64::MAX).cmp(&pb.end.unwrap_or(i64::MAX)),
+            SortKey::Ops => ops(pa).cmp(&ops(pb)),
+            SortKey::Nets => pa.nets.cmp(&pb.nets),
+        };
+        let o = if desc { o.reverse() } else { o };
+        o.then(pa.start.cmp(&pb.start))
+    });
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Side {
     /// 親子ツリー
@@ -141,6 +209,9 @@ struct App {
     subtree_counts: bool,
     /// 左の一覧の種類
     side: Side,
+    /// 左の一覧の並べ替え (ツリーは同じ親の子どうしを並べ替える)
+    sort_key: SortKey,
+    sort_desc: bool,
     /// 右側の表示
     view: View,
     /// 読み込むたびに増やす (全体図・時間軸の作り直しの判定)
@@ -206,6 +277,8 @@ impl App {
             list_mode: ListMode::Grouped,
             subtree_counts: false,
             side: Side::Tree,
+            sort_key: SortKey::Default,
+            sort_desc: false,
             view: View::Detail,
             generation: 0,
             graph: None,
@@ -410,6 +483,8 @@ impl App {
         self.rows.clear();
         self.rows_dirty = false;
         let Some(snap) = &self.snap else { return };
+        let (key, desc, subtree) = (self.sort_key, self.sort_desc, self.subtree_counts);
+        let sort = |v: &mut Vec<usize>| sort_procs(&snap.procs, v, key, desc, subtree);
         let q = self.search.trim().to_lowercase();
         let matches = |p: &data::Proc| {
             q.is_empty()
@@ -423,17 +498,21 @@ impl App {
         if self.side == Side::Running {
             // 実行中のものだけ。親は一番近い実行中の先祖。検索中は一致したものを平らに
             if !q.is_empty() {
-                self.rows = (0..snap.procs.len())
+                let mut v: Vec<usize> = (0..snap.procs.len())
                     .filter(|&i| snap.procs[i].alive && matches(&snap.procs[i]))
-                    .map(|i| (i, 0))
                     .collect();
+                sort(&mut v);
+                self.rows = v.into_iter().map(|i| (i, 0)).collect();
                 return;
             }
-            let (roots, children) = graph::forest(snap, true);
+            let (mut roots, children) = graph::forest(snap, true);
+            sort(&mut roots);
             let mut stack: Vec<(usize, usize)> = roots.iter().rev().map(|&r| (r, 0)).collect();
             while let Some((i, d)) = stack.pop() {
                 self.rows.push((i, d));
-                for &c in children[i].iter().rev() {
+                let mut kids = children[i].clone();
+                sort(&mut kids);
+                for &c in kids.iter().rev() {
                     stack.push((c, d + 1));
                 }
             }
@@ -452,22 +531,28 @@ impl App {
                 .filter(|&i| count(&snap.procs[i]) > 0 && matches(&snap.procs[i]))
                 .collect();
             v.sort_by_key(|&i| std::cmp::Reverse(count(&snap.procs[i])));
+            sort(&mut v);
             self.rows = v.into_iter().map(|i| (i, 0)).collect();
             return;
         }
         if !q.is_empty() {
             // 検索中は一致したものを平らに並べる
-            self.rows = (0..snap.procs.len())
+            let mut v: Vec<usize> = (0..snap.procs.len())
                 .filter(|&i| matches(&snap.procs[i]))
-                .map(|i| (i, 0))
                 .collect();
+            sort(&mut v);
+            self.rows = v.into_iter().map(|i| (i, 0)).collect();
             return;
         }
-        let mut stack: Vec<(usize, usize)> = snap.roots.iter().rev().map(|&r| (r, 0)).collect();
+        let mut roots = snap.roots.clone();
+        sort(&mut roots);
+        let mut stack: Vec<(usize, usize)> = roots.iter().rev().map(|&r| (r, 0)).collect();
         while let Some((i, d)) = stack.pop() {
             self.rows.push((i, d));
             if self.expanded.contains(&i) {
-                for &c in snap.procs[i].children.iter().rev() {
+                let mut kids = snap.procs[i].children.clone();
+                sort(&mut kids);
+                for &c in kids.iter().rev() {
                     stack.push((c, d + 1));
                 }
             }
@@ -564,6 +649,33 @@ impl App {
                     self.expanded.clear();
                     self.rows_dirty = true;
                 }
+            }
+            let before = (self.sort_key, self.sort_desc);
+            egui::ComboBox::from_id_salt("proc_sort")
+                .selected_text(format!("並び: {}", self.sort_key.label()))
+                .width(110.0)
+                .show_ui(ui, |ui| {
+                    for k in SortKey::ALL {
+                        ui.selectable_value(&mut self.sort_key, k, k.label());
+                    }
+                });
+            if self.sort_key != SortKey::Default {
+                let arrow = if self.sort_desc {
+                    "↓ 降順"
+                } else {
+                    "↑ 昇順"
+                };
+                if ui
+                    .small_button(arrow)
+                    .on_hover_text("昇順と降順を切り替える")
+                    .clicked()
+                {
+                    self.sort_desc = !self.sort_desc;
+                }
+            }
+            if (self.sort_key, self.sort_desc) != before {
+                self.rows_dirty = true;
+                self.scroll_to_selected = true;
             }
             ui.label(RichText::new(format!("{} 行", self.rows.len())).weak());
         });
@@ -2024,4 +2136,47 @@ fn local_time_ms(ms: u64) -> String {
         "{:02}-{:02} {:02}:{:02}",
         st.wMonth, st.wDay, st.wHour, st.wMinute
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sorts_process_list() {
+        let p = |pid, start, image: &str, end, files, nets| {
+            let mut p = data::Proc::new(pid, start, Some(image.into()), data::Origin::Logged);
+            p.end = end;
+            p.files = files;
+            p.nets = nets;
+            p
+        };
+        let procs = [
+            p(30, 1, r"\Device\x\b.exe", Some(9), 5, 0),
+            p(10, 2, r"\Device\x\A.exe", None, 1, 7),
+            p(20, 3, r"\Device\x\c.exe", Some(5), 5, 2),
+        ];
+        let order = |key, desc| {
+            let mut v = vec![0, 1, 2];
+            sort_procs(&procs, &mut v, key, desc, false);
+            v
+        };
+        assert_eq!(order(SortKey::Default, true), [0, 1, 2]);
+        assert_eq!(
+            order(SortKey::Name, false),
+            [1, 0, 2],
+            "大文字小文字を区別しない"
+        );
+        assert_eq!(order(SortKey::Pid, false), [1, 2, 0]);
+        assert_eq!(order(SortKey::Pid, true), [0, 2, 1]);
+        assert_eq!(order(SortKey::Start, true), [2, 1, 0]);
+        assert_eq!(
+            order(SortKey::End, false),
+            [2, 0, 1],
+            "終了の無いものは後ろ"
+        );
+        // 同じ数なら起動の順
+        assert_eq!(order(SortKey::Ops, true), [0, 2, 1]);
+        assert_eq!(order(SortKey::Nets, true), [1, 2, 0]);
+    }
 }

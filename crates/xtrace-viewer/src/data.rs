@@ -103,7 +103,7 @@ pub struct Proc {
 }
 
 impl Proc {
-    fn new(pid: u32, start: i64, image: Option<String>, origin: Origin) -> Self {
+    pub(crate) fn new(pid: u32, start: i64, image: Option<String>, origin: Origin) -> Self {
         let image = image.unwrap_or_default();
         Self {
             pid,
