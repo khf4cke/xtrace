@@ -6,7 +6,7 @@ use std::{
     path::Path,
     process::Command,
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -53,19 +53,27 @@ fn service_main(_args: Vec<OsString>) {
 fn run_service() -> windows_service::Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_for_handler = stop.clone();
+    // 状態の報告をまとめる (中身は「停止中にした」か)。守りの見張りが停止中を Running で上書きしないため
+    let reporting = Arc::new(Mutex::new(false));
+    let reporting_for_handler = reporting.clone();
     // 停止の要求を受けたらすぐ「停止中」を返す (DB の書き終わりまで数秒かかる。
     // Running のままだと Stop-Service が「停止できない」として失敗する)
     let handle: Arc<OnceLock<ServiceStatusHandle>> = Arc::new(OnceLock::new());
     let handle_for_handler = handle.clone();
     let status = service_control_handler::register(SERVICE_NAME, move |control| match control {
-        // ドライバが守っている間は、SYSTEM からの停止も断る (止まるとプロセスの保護も外れるため)。
-        // OS のシャットダウンは止めない
+        // ドライバが守っている間は STOP を受け付けると報告しない (下の見張り) ので、SCM が断る。
+        // 守りが戻った直後の 1 秒ほどの間に届いた停止はここで断る (止まるとプロセスの保護も外れるため)。
+        // ここで断ると SCM は以後の停止を 1061 で断り続けるので、こちらは最後の砦。OS のシャットダウンは止めない
         ServiceControl::Stop if crate::unlock::driver_enforcing() => {
             log!("warning: refused a stop request (the driver is protecting the service)");
             ServiceControlHandlerResult::Other(5) // ERROR_ACCESS_DENIED
         }
         ServiceControl::Stop | ServiceControl::Shutdown | ServiceControl::Preshutdown => {
             stop_for_handler.store(true, Ordering::Relaxed);
+            let mut stopping = reporting_for_handler
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *stopping = true;
             if let Some(h) = handle_for_handler.get() {
                 let _ = h.set_service_status(stop_pending());
             }
@@ -76,31 +84,40 @@ fn run_service() -> windows_service::Result<()> {
     })?;
     let _ = handle.set(status);
 
-    let set = |state: ServiceState, exit_code: ServiceExitCode, wait_hint: Duration| {
-        status.set_service_status(ServiceStatus {
-            service_type: ServiceType::OWN_PROCESS,
-            current_state: state,
-            controls_accepted: if state == ServiceState::Running {
-                ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN
-            } else {
-                ServiceControlAccept::empty()
-            },
-            exit_code,
-            checkpoint: 0,
-            wait_hint,
-            process_id: None,
-        })
-    };
-
-    set(
-        ServiceState::Running,
-        ServiceExitCode::Win32(0),
-        Duration::ZERO,
-    )?;
+    let mut accept_stop = !crate::unlock::driver_enforcing();
+    status.set_service_status(running(accept_stop))?;
     log!("service started");
+
+    // 守りの見張り: ドライバの守りが変わったら、STOP を受け付けるかを報告し直す
+    let watcher = {
+        let stop = stop.clone();
+        let reporting = reporting.clone();
+        std::thread::Builder::new()
+            .name("stop-guard".into())
+            .spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_secs(1));
+                    let accept = !crate::unlock::driver_enforcing();
+                    if accept == accept_stop {
+                        continue;
+                    }
+                    let stopping = reporting.lock().unwrap_or_else(|e| e.into_inner());
+                    if *stopping {
+                        break;
+                    }
+                    if status.set_service_status(running(accept)).is_ok() {
+                        accept_stop = accept;
+                    }
+                }
+            })
+    };
 
     let opts = OPTIONS.get().expect("options set in run_dispatcher");
     let result = recorder::run(opts, &stop);
+    stop.store(true, Ordering::Relaxed);
+    if let Ok(w) = watcher {
+        let _ = w.join();
+    }
 
     let exit_code = match &result {
         Ok(()) => ServiceExitCode::Win32(0),
@@ -111,8 +128,30 @@ fn run_service() -> windows_service::Result<()> {
         "service stopping ({})",
         if result.is_ok() { "ok" } else { "error" }
     );
-    set(ServiceState::Stopped, exit_code, Duration::ZERO)?;
+    status.set_service_status(ServiceStatus {
+        current_state: ServiceState::Stopped,
+        controls_accepted: ServiceControlAccept::empty(),
+        exit_code,
+        ..running(false)
+    })?;
     Ok(())
+}
+
+/// 動作中。STOP はドライバが守っていない時だけ受け付ける (シャットダウンはいつも)
+fn running(accept_stop: bool) -> ServiceStatus {
+    ServiceStatus {
+        service_type: ServiceType::OWN_PROCESS,
+        current_state: ServiceState::Running,
+        controls_accepted: if accept_stop {
+            ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN
+        } else {
+            ServiceControlAccept::SHUTDOWN
+        },
+        exit_code: ServiceExitCode::Win32(0),
+        checkpoint: 0,
+        wait_hint: Duration::ZERO,
+        process_id: None,
+    }
 }
 
 /// 停止中 (書き終わるまでの目安を 30 秒とする)
@@ -246,4 +285,27 @@ pub fn uninstall() -> windows_service::Result<()> {
     service.delete()?;
     log!("uninstalled service '{SERVICE_NAME}'");
     Ok(())
+}
+
+/// 動いているサービスが STOP を受け付けるようになるまで待つ (守りを外した後。サービスは 1 秒ごとに見直す)。
+/// 止まっている・見つからない時はすぐ戻る
+pub fn wait_until_stoppable(timeout: Duration) -> windows_service::Result<bool> {
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+    let service = match manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS) {
+        Ok(s) => s,
+        Err(_) => return Ok(true),
+    };
+    let start = std::time::Instant::now();
+    loop {
+        let st = service.query_status()?;
+        if st.current_state != ServiceState::Running
+            || st.controls_accepted.contains(ServiceControlAccept::STOP)
+        {
+            return Ok(true);
+        }
+        if start.elapsed() >= timeout {
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }

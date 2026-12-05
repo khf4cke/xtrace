@@ -170,7 +170,19 @@ pub fn unlock(signature: Option<&str>) -> io::Result<()> {
     } else if signature.is_some() {
         return Err(io::Error::other("driver is not loaded"));
     }
-    guard::unlock()
+    guard::unlock()?;
+    // 守っている間、サービスは STOP を受け付けると報告しない。続けて止められるよう、報告し直すのを待つ
+    match crate::service::wait_until_stoppable(std::time::Duration::from_secs(10)) {
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            eprintln!("warning: XTraceSvc does not accept a stop request yet");
+            Ok(())
+        }
+        Err(e) => {
+            eprintln!("warning: could not query XTraceSvc: {e}");
+            Ok(())
+        }
+    }
 }
 
 /// `lock`: SCM・レジストリの権限を戻してから、ドライバの守りをすぐに戻す

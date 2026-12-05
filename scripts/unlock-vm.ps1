@@ -26,6 +26,8 @@ $signer = 'release', 'debug' |
 if (-not $signer) { throw 'xtrace-svc.exe がありません (cargo build -p xtrace-svc)' }
 
 function Invoke-Vm([string]$command) {
+    # 呼び出し側が 2>&1 で受けると、PowerShell 5.1 は ssh の標準エラーを例外にするので、ここでは止めない
+    $ErrorActionPreference = 'Continue'
     $out = & $ssh $VmHost $command
     if ($LASTEXITCODE -ne 0) { throw "ssh $VmHost $command failed ($LASTEXITCODE)" }
     $out

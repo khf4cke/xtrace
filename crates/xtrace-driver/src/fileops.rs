@@ -27,7 +27,8 @@ use xtrace_common::{
 };
 
 use xtrace_common::protect::{
-    is_protected_ancestor, is_protected_path, may_be_protected_raw, volume_relative,
+    is_data_path, is_protected_ancestor, is_protected_path, is_wal_index, may_be_protected_raw,
+    volume_relative,
 };
 
 use crate::{POOL_TAG, copy_unicode, flt, now_filetime, protect};
@@ -393,6 +394,11 @@ const WRITE_LIKE_ACCESS: u32 = 0x0002
     | 0x1000_0000
     | 0x4000_0000;
 const FILE_OPEN: u32 = 1;
+/// FILE_OPEN (1)・FILE_CREATE (2)・FILE_OPEN_IF (3) までは中身を消さない
+const FILE_OPEN_IF: u32 = 3;
+/// -shm でも許さないアクセス: DELETE | WRITE_DAC | WRITE_OWNER | ACCESS_SYSTEM_SECURITY | MAXIMUM_ALLOWED | GENERIC_ALL
+const SHM_DENIED_ACCESS: u32 =
+    0x0001_0000 | 0x0004_0000 | 0x0008_0000 | 0x0100_0000 | 0x0200_0000 | 0x1000_0000;
 const FILE_OPEN_BY_FILE_ID: u32 = 0x0000_2000;
 const FILE_SHORT_NAME_INFORMATION: u32 = 40;
 /// post-create で名前を確かめる印 (ファイル ID で開いたもの)
@@ -420,10 +426,29 @@ fn slice_of(s: &UNICODE_STRING) -> &[u16] {
     }
 }
 
-/// 守るファイル・フォルダか (`ancestors` なら、その親フォルダも)
-fn is_protected(name: &UNICODE_STRING, ancestors: bool) -> bool {
-    volume_relative(slice_of(name))
-        .is_some_and(|rel| is_protected_path(rel) || (ancestors && is_protected_ancestor(rel)))
+/// 守るファイル・フォルダか (`ancestors` なら、その親フォルダも)。DB とログのフォルダ (`\ProgramData\xtrace`) は
+/// サービス自身の操作なら許す
+unsafe fn is_protected(
+    data: flt::PFLT_CALLBACK_DATA,
+    name: &UNICODE_STRING,
+    ancestors: bool,
+) -> bool {
+    let Some(rel) = volume_relative(slice_of(name)) else {
+        return false;
+    };
+    if ancestors && is_protected_ancestor(rel) {
+        return true;
+    }
+    if !is_protected_path(rel) {
+        return false;
+    }
+    !(is_data_path(rel)
+        && unsafe {
+            protect::requestor_is_service(
+                flt::FltGetRequestorProcessId(data),
+                flt::FltGetRequestorProcess(data),
+            )
+        })
 }
 
 /// 拒否して完了させ、記録する
@@ -476,7 +501,15 @@ unsafe extern "C" fn pre_create(
         let Some(name) = protected_name(data) else {
             return PRE_WITH_CALLBACK;
         };
-        if !is_protected(name.get(), false) {
+        if !is_protected(data, name.get(), false) {
+            return PRE_WITH_CALLBACK;
+        }
+        // SQLite の WAL の索引 (-shm) は読むだけの接続も書き込みで開くので、削除・権限の変更・切り詰めでなければ許す
+        if volume_relative(slice_of(name.get())).is_some_and(is_wal_index)
+            && access & SHM_DENIED_ACCESS == 0
+            && disposition <= FILE_OPEN_IF
+            && create.Options & FILE_DELETE_ON_CLOSE == 0
+        {
             return PRE_WITH_CALLBACK;
         }
         let mut rec = Record::new(FileOp::Create, flt::FltGetRequestorProcessId(data));
@@ -499,7 +532,7 @@ unsafe fn cancel_protected_open(
         let Some(name) = protected_name(data) else {
             return false;
         };
-        if !is_protected(name.get(), false) {
+        if !is_protected(data, name.get(), false) {
             return false;
         }
         flt::FltCancelFileOpen((*objs).Instance, (*objs).FileObject);
@@ -566,7 +599,7 @@ unsafe fn refuse_set_info(
         let pid = flt::FltGetRequestorProcessId(data);
         let name = protected_name(data);
         if let Some(n) = &name
-            && is_protected(n.get(), ancestors)
+            && is_protected(data, n.get(), ancestors)
         {
             let mut rec = Record::new(op, pid);
             rec.path = Some(n.get());
@@ -590,7 +623,7 @@ unsafe fn refuse_set_info(
             return None;
         }
         let dest = Name(dest);
-        if !is_protected(dest.get(), false) {
+        if !is_protected(data, dest.get(), false) {
             return None;
         }
         let mut rec = Record::new(op, pid);

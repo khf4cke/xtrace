@@ -22,9 +22,9 @@ use wdk_sys::{
     _MODE, _OB_PREOP_CALLBACK_STATUS, HANDLE, KEY_QUERY_VALUE, KGUARDED_MUTEX, NTSTATUS,
     OB_CALLBACK_REGISTRATION, OB_FLT_REGISTRATION_VERSION, OB_OPERATION_HANDLE_CREATE,
     OB_OPERATION_HANDLE_DUPLICATE, OB_OPERATION_REGISTRATION, OB_PREOP_CALLBACK_STATUS,
-    OBJ_CASE_INSENSITIVE, OBJ_KERNEL_HANDLE, OBJECT_ATTRIBUTES, POB_PRE_OPERATION_INFORMATION,
-    PUNICODE_STRING, PVOID, PsProcessType, PsThreadType, STATUS_BUFFER_TOO_SMALL,
-    STATUS_INVALID_PARAMETER, STATUS_SUCCESS, UNICODE_STRING,
+    OBJ_CASE_INSENSITIVE, OBJ_KERNEL_HANDLE, OBJECT_ATTRIBUTES, PEPROCESS,
+    POB_PRE_OPERATION_INFORMATION, PUNICODE_STRING, PVOID, PsProcessType, PsThreadType,
+    STATUS_BUFFER_TOO_SMALL, STATUS_INVALID_PARAMETER, STATUS_SUCCESS, UNICODE_STRING,
     ntddk::{
         DbgPrint, ExFreePool, ExGetPreviousMode, IoGetCurrentProcess, KeAcquireGuardedMutex,
         KeInitializeGuardedMutex, KeQueryPerformanceCounter, KeQueryUnbiasedInterruptTime,
@@ -133,11 +133,23 @@ pub(crate) fn service_disconnected() {
 
 /// 呼び出し元のプロセスがサービスの exe (`\Program Files\xtrace\xtrace-svc.exe`) か (PASSIVE_LEVEL)
 pub(crate) unsafe fn caller_is_service() -> bool {
+    unsafe { process_is_service(IoGetCurrentProcess()) }
+}
+
+/// ファイル操作をしたプロセスがサービスか。つながっている間はそのプロセスだけ。
+/// つながる前 (起動直後のログ) と切れた後 (終了時の DB の後片付け) はサービスの exe なら
+pub(crate) unsafe fn requestor_is_service(pid: u32, process: PEPROCESS) -> bool {
+    match service_pid() {
+        0 => !process.is_null() && unsafe { process_is_service(process) },
+        p => p == pid,
+    }
+}
+
+/// プロセスの exe が `\Program Files\xtrace\xtrace-svc.exe` か (PASSIVE_LEVEL)
+unsafe fn process_is_service(process: PEPROCESS) -> bool {
     unsafe {
         let mut name: PUNICODE_STRING = ptr::null_mut();
-        if SeLocateProcessImageName(IoGetCurrentProcess(), &mut name) != STATUS_SUCCESS
-            || name.is_null()
-        {
+        if SeLocateProcessImageName(process, &mut name) != STATUS_SUCCESS || name.is_null() {
             return false;
         }
         let s = &*name;

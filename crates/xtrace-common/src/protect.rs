@@ -93,7 +93,9 @@ pub struct UnlockState {
 // ---- 名前の判定 ---------------------------------------------------------------
 
 /// 守るファイル・フォルダ (ボリュームの中のパス)。この下もすべて
-const PROTECTED_DIRS: &[&str] = &[r"\Program Files\xtrace"];
+const PROTECTED_DIRS: &[&str] = &[r"\Program Files\xtrace", DATA_DIR];
+/// DB とログのフォルダ。ここはサービスのプロセスだけは書いてよい (`is_data_path`)
+const DATA_DIR: &str = r"\ProgramData\xtrace";
 /// 守るフォルダの名前の頭 (この親フォルダの直下で、名前がこれで始まるもの)。Driver Store のドライバ
 const PROTECTED_PREFIXED: &[(&str, &str)] = &[(
     r"\Windows\System32\DriverStore\FileRepository",
@@ -170,6 +172,19 @@ pub fn is_protected_path(rel: &[u16]) -> bool {
             && rel.len() > parent.len()
             && starts_ascii(&rel[parent.len() + 1..], prefix)
     })
+}
+
+/// DB とログのフォルダ (`\ProgramData\xtrace`) かその下か。サービス自身の書き込みは許す
+pub fn is_data_path(rel: &[u16]) -> bool {
+    at_or_under(trim_end(rel), DATA_DIR)
+}
+
+/// DB とログのフォルダにある SQLite の WAL の索引 (`*-shm`) か。読むだけの接続 (ビューア・sql.exe) も
+/// 書き込みで開くので、削除・名前変更・権限の変更でなければ開くのを許す (DB 本体と `-wal` は守ったまま)
+pub fn is_wal_index(rel: &[u16]) -> bool {
+    const SHM: &str = "-shm";
+    let rel = trim_end(rel);
+    is_data_path(rel) && rel.len() > SHM.len() && eq_ascii(&rel[rel.len() - SHM.len()..], SHM)
 }
 
 /// 守るフォルダの親 (名前変更・削除させない)。例: `\Program Files`
@@ -322,6 +337,18 @@ mod tests {
             r"\Windows\System32\DriverStore\FileRepository"
         )));
 
+        assert!(is_protected_path(&rel(
+            r"\ProgramData\xtrace\process.db-wal"
+        )));
+        assert!(is_data_path(&rel(r"\programdata\XTRACE\xtrace-svc.log")));
+        assert!(is_data_path(&rel(r"\ProgramData\xtrace")));
+        assert!(!is_data_path(&rel(r"\Program Files\xtrace\xtrace-svc.exe")));
+        assert!(is_wal_index(&rel(r"\ProgramData\xtrace\process.db-SHM")));
+        assert!(!is_wal_index(&rel(r"\ProgramData\xtrace\process.db-wal")));
+        assert!(!is_wal_index(&rel(r"\ProgramData\xtrace\process.db")));
+        assert!(!is_wal_index(&rel(r"\Program Files\xtrace\a.db-shm")));
+        assert!(!is_protected_path(&rel(r"\ProgramData\xtrace2\a")));
+        assert!(is_protected_ancestor(&rel(r"\ProgramData")));
         assert!(is_protected_ancestor(&rel(r"\Program Files")));
         assert!(is_protected_ancestor(&rel(r"\Program Files\")));
         assert!(is_protected_ancestor(&rel(r"\Windows\System32")));

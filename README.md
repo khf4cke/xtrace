@@ -280,9 +280,15 @@ DB は読み取り専用で開くので、サービスが動いたままでよ�
     - `C:\Program Files\xtrace` の下と Driver Store の `xtrace_driver.inf_*` の下を、書き込み・削除・権限の変更ができるように開く・作ることと、
       削除・名前変更・ハードリンクの作成。そこへの名前変更・ハードリンク (exe の置き換え・DLL の植え込み)、`\Program Files` など親フォルダの
       名前変更・削除も拒否する。名前は正規化して比べるので短い名前 (`PROGRA~1\XTRACE~1.EXE`) でも同じ。ファイル ID で開いたものは開いた後に確かめて取り消す
+    - `C:\ProgramData\xtrace` (DB・ログ) の下も、書き換え・削除・名前変更・権限の変更と、フォルダの名前変更を拒否する。
+      サービスのプロセスだけは書ける。読み取り (ビューア・`--show`・`--verify`・`VACUUM INTO` でのコピー) はできる。
+      SQLite は読むだけでも WAL の索引 (`-shm`) を書き込みで開くので、`-shm` は削除・権限の変更なしなら書き込みで開いてよい
     - サービス以外からのデバイスの読み出し (イベントの横取り) と、ほかのプロセスからの通知先の登録 (通知先を登録できるのは
       `\Program Files\xtrace\xtrace-svc.exe` だけで、すでにつながっている時は断る)
-    - サービスは守られている間の停止の要求 (SYSTEM の `sc stop` も) を断る (OS のシャットダウンでは止まる)
+    - サービスは守られている間の停止の要求 (SYSTEM の `sc stop` も) を断る (OS のシャットダウンでは止まる)。
+      守っている間は SCM に STOP を受け付けると報告しない (1 秒ごとにドライバの状態を見て報告し直す) ので、SCM が 1052 で断る。
+      サービスのハンドラで断ると、SCM は停止の処理中とみなし続けて解除した後の停止も 1061 で断るため、ハンドラで断るのは
+      守りが戻った直後の 1 秒ほどだけ。`xtrace-svc unlock` は STOP を受け付けるようになるまで待ち、インストーラは 1061 ならプロセスを終わらせる
   - ドライバの守りは、読み込み時にサービスが登録済みなら最初から有効 (OS の起動時)。インストール中に読み込まれた時はサービスが初めてつないだ時に有効になる
   - 外すには署名が要る: VM で `xtrace-svc challenge` がドライバに使い捨ての nonce を作らせ、ホストで `xtrace-svc sign-unlock <nonce>` が
     秘密鍵 (`%USERPROFILE%\.xtrace\unlock.key`、Ed25519) で署名し、VM で `xtrace-svc unlock <署名>` を渡すと、ドライバは埋め込んだ公開鍵
@@ -300,10 +306,13 @@ DB は読み取り専用で開くので、サービスが動いたままでよ�
     `reg add` の Start / 値の追加、Instances の削除、キーの所有者の変更、`taskkill /F` / `Stop-Process`、2 つ目の xtrace-svc の接続、
     署名なし・誤った署名の unlock、`version.dll` の作成、exe の書き込み・名前変更・削除・置き換え (`move /y`)・ハードリンク・`takeown`・`icacls`、
     短い名前での書き込み、ファイル ID での削除用のオープン、フォルダと Driver Store のフォルダの名前変更、`.sys` の書き込みはすべて拒否された。
-    exe の読み取り (ハッシュ) はできる。再起動後も最初から守っていた。署名付きの解除からの入れ替え (`unlock-vm.ps1 -Deploy`) も動く
+    exe の読み取り (ハッシュ) はできる。再起動後も最初から守っていた。署名付きの解除からの入れ替え (`unlock-vm.ps1 -Deploy`) も動く。
+    `C:\ProgramData\xtrace` の試し用のファイルの削除 (`Remove-Item` / `del /f`)・書き込み・名前変更・上書きの移動・`icacls`・新しいファイルの作成・
+    フォルダの名前変更も管理者と SYSTEM の両方で拒否され、読み取り・`sql.exe` での読み出し・`VACUUM INTO` のコピーはでき、サービスは DB とログを書き続けた。
+    SYSTEM の `sc stop` は 1052 で断られ、解除した後はすぐ止められた。再起動後も、つなぐ前のサービスが DB を開いて書き続けた
 - ログ: `C:\ProgramData\xtrace\xtrace-svc.log` (10MB を超えたら起動時に `.log.old` へ退避)
 - `C:\ProgramData\xtrace` (DB・ログ) は install 時に SYSTEM と Administrators だけに絞る (全ユーザーのコマンドラインを含むため)。
-  DB はドライバでは守っていない (管理者は消せる。消されても改ざん検出のチェーンで分かるのは残った分だけ)
+  さらにドライバが守っている間は、管理者・SYSTEM でも DB とログを消したり書き換えたりできない (上の「ドライバの守り」)
 - 起動直後は、ハッシュの全体スキャンが止まるまで停止に 2 分ほどかかることがある。インストーラは 3 分まで待つ
 - 万一ブートのたびに BSOD する場合や、解除の鍵を失くした場合は、セーフモード (ドライバは読み込まれない) で起動して、管理者のコマンドプロンプトで
   `"C:\Program Files\xtrace\xtrace-svc.exe" unlock` → `sc config XTrace start= demand` と `sc config XTraceSvc start= demand`
@@ -589,7 +598,9 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 - 守っている間、ほかの IOCTL は通知先を登録したハンドル (FILE_OBJECT) からだけ受け付ける
 - ファイルの守り: pre-create で、書き込み系のアクセス・FILE_OPEN 以外の作成方法・削除時クローズのときだけ、呼び出し元の名前に
   "xtrace" か "~" を含む・相対で開く場合に正規化した名前を照会する (普段のオープンでは照会しない)。ファイル ID で開くものは
-  post-create で名前を見て FltCancelFileOpen する。削除・名前変更・リンク・短い名前の変更は pre-set-info で元と行き先を照会する
+  post-create で名前を見て FltCancelFileOpen する。削除・名前変更・リンク・短い名前の変更は pre-set-info で元と行き先を照会する。
+  `\ProgramData\xtrace` の下は、要求元 (`FltGetRequestorProcessId`) がサービスなら通す (サービスがまだつないでいない起動直後は
+  `SeLocateProcessImageName` で exe のパスを見る)
 - ファイルイベントは別リング 16384 件 (1 件 2136 バイト, ページプール ~35MB)。OS 起動からサービスがつながるまでの
   約 25 秒で約 9,200 件あり、4096 件ではあふれたため 4 倍にした。通知 Event はプロセス側と共用
 - 作成/オープン: 成功したものだけ。ディレクトリは新規作成のみ、属性参照だけのオープン (READ_ATTRIBUTES 等) は除外

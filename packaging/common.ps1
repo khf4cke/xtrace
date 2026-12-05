@@ -30,6 +30,12 @@ function Wait-Stopped([string]$name) {
     $s = Get-Service $name -ErrorAction SilentlyContinue
     if (-not $s -or $s.Status -eq 'Stopped') { return }
     sc.exe stop $name | Out-Null
+    if ($LASTEXITCODE -eq 1061 -and $name -eq $SvcName) {
+        # 守っている間に断った停止があると、SCM は以後の停止を 1061 で断り続ける。
+        # 守りは外してあるので、プロセスを終わらせる (呼び出し側がすぐサービスを消すので再起動はされない)
+        $svcPid = (Get-CimInstance Win32_Service -Filter "Name='$name'").ProcessId
+        if ($svcPid) { Stop-Process -Id $svcPid -Force }
+    }
     # 起動直後はハッシュの全体スキャンが止まるまで 2 分ほどかかることがあるので、3 分まで待つ
     for ($i = 0; $i -lt 360 -and (Get-Service $name).Status -ne 'Stopped'; $i++) { Start-Sleep -Milliseconds 500 }
     if ((Get-Service $name).Status -ne 'Stopped') { throw "$name did not stop" }
