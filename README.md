@@ -592,7 +592,9 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 - 導入前からある行 (移行した DB の既存行) は検証の対象外 (`after id N` の N より前)
 - DB を書き換えられる管理者がハッシュを計算し直せば通ってしまう (鍵を使わない)。ログも同じマシンにある。
   そこで各チェーンの先頭を VM の外に控える: ホストの `.\scripts\chain-anchor.ps1` が VM で `xtrace-svc --chain-heads`
-  (`HEAD <表> <id> <ハッシュ>`) を実行し、`%USERPROFILE%\.xtrace\anchors\<VM>.txt` に足していく (定期的に実行する)。
+  (`HEAD <表> <id> <ハッシュ>`) を実行し、`%USERPROFILE%\.xtrace\anchors\<VM>.txt` に足していく。
+  `-Register [-IntervalMinutes 60]` でホストのタスクスケジューラに定期実行を登録する (ログオン中だけ・今のユーザーで動く。
+  失敗は `<VM>.err.txt` に残す)。`-Unregister` で消す。
   `.\scripts\chain-anchor.ps1 -Check` はそれを VM に送って `xtrace-svc --verify --anchors <ファイル>` を実行し、
   控えた id の行が今も同じハッシュかを確かめる。チェーンは前の行をすべて含むので、一致すればその行までは控えた時のまま。
   行が無ければ「末尾を消したか古い DB に戻した」、ハッシュが違えば「書き換えてチェーンを計算し直した」として BROKEN (終了コード 1)。
