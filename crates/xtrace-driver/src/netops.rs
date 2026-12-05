@@ -28,13 +28,14 @@ use wdk_sys::{
     STATUS_INVALID_DEVICE_REQUEST, STATUS_INVALID_PARAMETER, STATUS_SUCCESS,
     ntddk::{
         DbgPrint, ExAllocatePool2, ExFreePoolWithTag, KeAcquireSpinLockRaiseToDpc,
-        KeDelayExecutionThread, KeInitializeSpinLock, KeReleaseSpinLock,
+        KeDelayExecutionThread, KeGetCurrentIrql, KeInitializeSpinLock, KeIsExecutingDpc,
+        KeReleaseSpinLock, PsGetCurrentProcessId,
     },
 };
 use xtrace_common::{
     NET_DATA_DATAGRAM, NET_DATA_NO_IP_HEADER, NET_DATA_PACKET, NET_DATA_TRUNCATED, NET_DIR_INBOUND,
-    NET_DIR_OUTBOUND, NET_FLAG_LOOPBACK, NET_FLAG_NO_PID, NET_KIND_END, NET_KIND_FLOW, NetConfig,
-    NetDataHeader, NetEvent, PROTOCOL_VERSION, ReadEventsHeader,
+    NET_DIR_OUTBOUND, NET_FLAG_LOOPBACK, NET_FLAG_NO_PID, NET_FLAG_PID_FROM_THREAD, NET_KIND_END,
+    NET_KIND_FLOW, NetConfig, NetDataHeader, NetEvent, PROTOCOL_VERSION, ReadEventsHeader,
 };
 
 use crate::{POOL_TAG, now_filetime, regops::mdl_address, wfp_sys as w};
@@ -790,6 +791,21 @@ unsafe extern "C" fn classify_flow(
         };
         if value_u32(values, F_FLAGS) & w::FWP_CONDITION_FLAG_IS_LOOPBACK != 0 {
             ev.flags |= NET_FLAG_LOOPBACK;
+        }
+        // ping (IcmpSendEcho) の ICMP は WFP では System になるが、送信はアプリのスレッドのまま TCP/IP に入る
+        // (ETW の TCPIP の ICMP Sendmessage がアプリの PID で出る)。IRQL は上がっていることがあるが、
+        // DPC の中でなければ今のスレッドはそのアプリのもの。DPC の中 (受信など) の今のプロセスは無関係なので見ない
+        if matches!(ev.protocol, 1 | 58)
+            && ev.direction == NET_DIR_OUTBOUND
+            && (ev.pid <= 4 || ev.flags & NET_FLAG_NO_PID != 0)
+            && KeGetCurrentIrql() <= 2
+            && KeIsExecutingDpc() == 0
+        {
+            let cur = PsGetCurrentProcessId() as usize as u32;
+            if cur > 4 {
+                ev.pid = cur;
+                ev.flags = (ev.flags & !NET_FLAG_NO_PID) | NET_FLAG_PID_FROM_THREAD;
+            }
         }
         push_event(&ev);
         if has_flow {

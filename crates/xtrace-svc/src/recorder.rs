@@ -1094,7 +1094,7 @@ fn format_net_event(ev: &NetEvent) -> String {
         "->"
     };
     format!(
-        "{} pid={:<6} {} {:<6} {l} {arrow} {r} flow=0x{:X}{}{}",
+        "{} pid={:<6} {} {:<6} {l} {arrow} {r} flow=0x{:X}{}{}{}",
         device::format_filetime(ev.timestamp),
         ev.pid,
         if ev.kind == xtrace_common::NET_KIND_END {
@@ -1111,6 +1111,11 @@ fn format_net_event(ev: &NetEvent) -> String {
         },
         if ev.flags & NET_FLAG_NO_PID != 0 {
             " no-pid"
+        } else {
+            ""
+        },
+        if ev.flags & xtrace_common::NET_FLAG_PID_FROM_THREAD != 0 {
+            " pid-from-thread"
         } else {
             ""
         },

@@ -375,6 +375,8 @@ pub const NET_DIR_INBOUND: u8 = 1;
 pub const NET_FLAG_LOOPBACK: u32 = 1 << 0;
 /// PID が取れなかった
 pub const NET_FLAG_NO_PID: u32 = 1 << 1;
+/// WFP の PID は System だったが、通信の始まりを処理していたスレッドのプロセスに直した (ping などの外向きの ICMP)
+pub const NET_FLAG_PID_FROM_THREAD: u32 = 1 << 2;
 
 /// 1 ネットワークイベント (固定長)。アドレスはネットワークバイトオーダー (IPv4 は先頭 4 バイト)。
 #[repr(C)]

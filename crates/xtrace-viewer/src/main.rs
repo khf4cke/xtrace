@@ -1613,7 +1613,8 @@ fn flows_table(
                     if !xtrace_pcap::has_ports(f.protocol_no) {
                         r.on_hover_text(format!(
                             "{} にはポートが無いので、アドレスだけで記録する\n\
-                             (Windows の制約で、ping などの ICMP は System の通信になる)",
+                             (ping などの ICMP は WFP では System になるので、送信を処理していたスレッドのアプリにしている。\n\
+                             相手から来た echo request に Windows が返事をする分などは System のまま)",
                             f.protocol
                         ));
                     }
