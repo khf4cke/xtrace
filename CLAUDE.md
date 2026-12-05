@@ -56,6 +56,7 @@ cargo fmt --all
   `regdb.rs` (registry.db) / `imagedb.rs` (image.db) / `netdb.rs` (network.db) / `hashdb.rs` (hash.db) がそれぞれ別スレッドでまとめて INSERT する (WAL)。他の DB の行は `processes` (pid + 開始時刻) に紐付ける。
   `chain.rs` は改ざん検出のハッシュチェーン (各行に `chain_hash`。`--verify` で検証)。
   `hashdb.rs` は固定ドライブの全ファイルの SHA-256 (起動 60 秒後にスキャン、その後はファイル操作をきっかけに計算し直す)。
+  止まっていた間の変更は起動直後に NTFS の変更ジャーナル (`usn.rs`) から拾い、読んだ位置を `journals` 表に保存する。
   計算スレッドは結果を書き込みスレッドへ送るだけで、行は pid ときっかけの操作の時刻だけ持つ (processes 表は無い)。
   `netdb.rs` の `PacketMatcher` は PID の無い IP パケットを 5 タプル (ICMP は echo の id / seq や中の元パケット) で通信に紐付ける。
   `service.rs` はサービスの install / 実行、それ以外の `--show*` などはコンソールのコマンド (`main.rs`)

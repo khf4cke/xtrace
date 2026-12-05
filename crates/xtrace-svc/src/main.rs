@@ -22,6 +22,7 @@ mod sign;
 mod slow;
 mod sniff;
 mod tlscert;
+mod usn;
 
 use std::{
     ffi::OsString,

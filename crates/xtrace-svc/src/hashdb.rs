@@ -11,7 +11,7 @@
 //! 結果を書き込みスレッドへ送るだけで、DB に書くのは書き込みスレッドだけ。
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fs::{File, OpenOptions},
     io::{ErrorKind, Read},
     os::windows::{
@@ -47,6 +47,7 @@ use xtrace_common::{FILE_FLAG_DELETE_CLEARED, FILE_FLAG_DIRECTORY, FileEvent};
 use crate::{
     device::{filetime_now, format_filetime},
     filedb::{Checkpointer, FILETIME_DAY, checkpoint_loop, open_configured},
+    usn,
 };
 
 /// 起動してからスキャンを始めるまで (起動直後の負荷を避ける)
@@ -79,7 +80,8 @@ const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
 const DRIVE_FIXED: u32 = 3;
 
 /// 1: 初版 / 2: current_files にファイル ID とリンクの数 (ハードリンクを 1 回だけ読み、書き込みを他の名前にも反映する)
-pub const SCHEMA_VERSION: i64 = 2;
+/// / 3: journals (変更ジャーナルをどこまで読んだか)
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// v1 → v2 で current_files に足す列
 const V2_COLUMNS: &[&str] = &[
@@ -168,6 +170,14 @@ CREATE TABLE IF NOT EXISTS scans (
     failed      INTEGER NOT NULL DEFAULT 0,   -- 読めなかったファイル
     missing     INTEGER NOT NULL DEFAULT 0,   -- 記録にあって無くなっていたファイル
     completed   INTEGER NOT NULL DEFAULT 0
+);
+
+-- v3: ボリュームごとの変更ジャーナル (USN ジャーナル) をどこまで反映したか。次の起動ではここから読む
+CREATE TABLE IF NOT EXISTS journals (
+    device      TEXT PRIMARY KEY,
+    journal_id  INTEGER NOT NULL,   -- ジャーナルを作り直すと変わる (変わっていたら読めない)
+    next_usn    INTEGER NOT NULL,   -- ここより前の変更は DB に反映済み
+    updated_at  INTEGER NOT NULL
 );
 "#;
 
@@ -279,13 +289,19 @@ enum Msg {
         new: String,
         link: bool,
         observed: i64,
-        pid: u32,
-        event_time: i64,
+        pid: Option<u32>,
+        event_time: Option<i64>,
     },
     /// 中身は変わっていないが、実体 (v1 で記録した行には無い) が分かった
     Identity {
         path: String,
         file: FileId,
+    },
+    /// 変更ジャーナルのこの位置より前は DB に反映した
+    Journal {
+        device: String,
+        id: u64,
+        next_usn: i64,
     },
     ScanStart {
         device: String,
@@ -335,6 +351,7 @@ pub struct HashDbWriter {
     counters: Arc<Counters>,
     realtime: Option<JoinHandle<()>>,
     scanner: Option<JoinHandle<()>>,
+    journal: Option<JoinHandle<()>>,
     writer: Option<JoinHandle<rusqlite::Result<HashDbStats>>>,
     checkpointer: Option<Checkpointer>,
     dropped: u64,
@@ -389,6 +406,19 @@ impl HashDbWriter {
                 .spawn(move || realtime_loop(&db, trx, wtx, &stop, &counters, &exclude))
                 .expect("spawn hashdb-realtime")
         };
+        let journal = {
+            let (db, wtx, stop, counters, exclude) = (
+                path.to_path_buf(),
+                wtx.clone(),
+                stop.clone(),
+                counters.clone(),
+                exclude.clone(),
+            );
+            std::thread::Builder::new()
+                .name("hashdb-journal".into())
+                .spawn(move || journal_loop(&db, wtx, &stop, &counters, &exclude))
+                .expect("spawn hashdb-journal")
+        };
         let scanner = {
             let (db, stop, counters) = (path.to_path_buf(), stop.clone(), counters.clone());
             std::thread::Builder::new()
@@ -410,6 +440,7 @@ impl HashDbWriter {
             counters,
             realtime: Some(realtime),
             scanner: Some(scanner),
+            journal: Some(journal),
             writer: Some(writer),
             checkpointer: Some((stop_tx, ckpt)),
             dropped: 0,
@@ -438,9 +469,13 @@ impl HashDbWriter {
     fn shutdown(&mut self) -> Option<rusqlite::Result<HashDbStats>> {
         self.stop.store(true, Ordering::Relaxed);
         self.triggers.take();
-        for t in [self.realtime.take(), self.scanner.take()]
-            .into_iter()
-            .flatten()
+        for t in [
+            self.realtime.take(),
+            self.scanner.take(),
+            self.journal.take(),
+        ]
+        .into_iter()
+        .flatten()
         {
             let _ = t.join();
         }
@@ -516,8 +551,10 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
         )));
     }
     // v1: 列を足す (SCHEMA の新しいインデックスより先に)
+    if (1..SCHEMA_VERSION).contains(&version) {
+        crate::log!("hash: schema v{version} is upgraded to v{SCHEMA_VERSION}");
+    }
     let add_columns: String = if version == 1 {
-        crate::log!("hash: schema v1 is upgraded to v{SCHEMA_VERSION}");
         V2_COLUMNS
             .iter()
             .map(|c| format!("ALTER TABLE current_files ADD COLUMN {c};"))
@@ -948,8 +985,8 @@ fn accept(t: Trigger, pending: &mut PendingMap, scope: &mut Scope, tx: &SyncSend
                         new: new.clone(),
                         link,
                         observed: filetime_now(),
-                        pid,
-                        event_time: time,
+                        pid: Some(pid),
+                        event_time: Some(time),
                     });
                     // 写した記録が今の中身と合っているか確かめる (記録が無ければここで計算する)
                     if !dir {
@@ -1087,7 +1124,6 @@ fn scan_all(
     }
 }
 
-/// 小文字のパス → (記録のパス, サイズ, 最終書き込み時刻, ハードリンクの数)
 /// 小文字のパス → (パス, サイズ, 時刻, ハードリンクの数。実体がまだ分からない (v1 の行・読めなかった行) なら None)
 type Snapshot = HashMap<String, (String, i64, i64, Option<i64>)>;
 
@@ -1243,6 +1279,388 @@ fn scan_volume(
         stats,
     })?;
     Ok(stats)
+}
+
+// ---- 変更ジャーナル -------------------------------------------------------------------
+
+/// 動いている間に読んだ位置を進める間隔。保存するのは 2 回前に聞いた位置
+/// (リアルタイムの計算が待っている分 (最大 60 秒) を飛ばさないため)
+const JOURNAL_SAVE: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Default)]
+struct CatchUp {
+    records: u64,
+    files: u64,
+    hashed: u64,
+    renamed: u64,
+    missing: u64,
+    completed: bool,
+}
+
+/// 起動時に、止まっていた間の変更をジャーナルから拾う。その後は読んだ位置を進め続ける
+fn journal_loop(
+    db: &Path,
+    tx: SyncSender<Msg>,
+    stop: &AtomicBool,
+    counters: &Counters,
+    exclude: &[String],
+) {
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
+    let conn = match open_read(db) {
+        Ok(c) => c,
+        Err(e) => {
+            crate::log!("hash: change journal disabled: {e}");
+            return;
+        }
+    };
+    let mut volumes: Vec<(String, usn::Volume)> = Vec::new();
+    for (device, dos) in fixed_volumes() {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let (vol, j) = match usn::Volume::open(&dos).and_then(|v| v.query().map(|j| (v, j))) {
+            Ok(x) => x,
+            Err(e) => {
+                crate::log!(
+                    "hash: no change journal on {dos} ({e}); changes made while stopped are found by the full scan only"
+                );
+                continue;
+            }
+        };
+        let saved: Option<(i64, i64)> = conn
+            .query_row(
+                "SELECT journal_id, next_usn FROM journals WHERE device = ?1",
+                [&device],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .unwrap_or(None);
+        let gap = |why: &str| {
+            crate::log!(
+                "hash: change journal of {dos} {why}; changes made while stopped are found by the full scan"
+            )
+        };
+        match saved {
+            None => crate::log!(
+                "hash: change journal of {dos} is followed from usn {}",
+                j.next
+            ),
+            Some((id, _)) if id as u64 != j.id => gap("was recreated"),
+            Some((_, usn)) if usn < j.first => gap(&format!(
+                "no longer has the changes since usn {usn} (oldest {})",
+                j.first
+            )),
+            Some((_, usn)) => {
+                let t = Instant::now();
+                match catch_up(&conn, &vol, &device, j, usn, &tx, stop, counters, exclude) {
+                    Ok(s) if !s.completed => return, // 止められた: 位置は進めない
+                    Ok(s) => crate::log!(
+                        "hash: change journal of {dos} read from usn {usn} to {} in {}ms: records={} files={} hashed={} renamed={} missing={}",
+                        j.next,
+                        t.elapsed().as_millis(),
+                        s.records,
+                        s.files,
+                        s.hashed,
+                        s.renamed,
+                        s.missing
+                    ),
+                    Err(e) => gap(&format!("could not be read ({e})")),
+                }
+            }
+        }
+        if tx
+            .send(Msg::Journal {
+                device: device.clone(),
+                id: j.id,
+                next_usn: j.next,
+            })
+            .is_err()
+        {
+            return;
+        }
+        volumes.push((device, vol));
+    }
+    if volumes.is_empty() {
+        return;
+    }
+    // 動いている間の変更はリアルタイムで反映するので、読んだ位置を少し遅れて進めておく
+    let mut seen: VecDeque<Vec<(String, u64, i64)>> = VecDeque::new();
+    let save = |at: Vec<(String, u64, i64)>| {
+        for (device, id, next_usn) in at {
+            let _ = tx.send(Msg::Journal {
+                device,
+                id,
+                next_usn,
+            });
+        }
+    };
+    let mut next = Instant::now() + JOURNAL_SAVE;
+    loop {
+        while Instant::now() < next {
+            if stop.load(Ordering::Relaxed) {
+                if let Some(at) = seen.pop_front() {
+                    save(at);
+                }
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        next += JOURNAL_SAVE;
+        seen.push_back(
+            volumes
+                .iter()
+                .filter_map(|(d, v)| v.query().ok().map(|j| (d.clone(), j.id, j.next)))
+                .collect(),
+        );
+        if seen.len() > 2
+            && let Some(at) = seen.pop_front()
+        {
+            save(at);
+        }
+    }
+}
+
+/// 今のパスを、`subs` (後から起きたフォルダの名前の変更: 今のパス → 当時のパス) を新しい順に戻して当時のパスにする
+fn undo_renames(path: &str, subs: &[(String, String)]) -> String {
+    let mut p = path.to_owned();
+    for (now, then) in subs {
+        if is_under(&p.to_lowercase(), &now.to_lowercase()) {
+            p = format!("{then}{}", &p[now.len()..]);
+        }
+    }
+    p
+}
+
+/// 記録のパスに、フォルダの名前の変更 (元のパス → 新しいパス、古い順) を当てる
+fn redo_renames(path: &str, moves: &[(String, String)]) -> String {
+    let mut p = path.to_owned();
+    for (old, new) in moves {
+        if is_under(&p.to_lowercase(), &old.to_lowercase()) {
+            p = format!("{new}{}", &p[old.len()..]);
+        }
+    }
+    p
+}
+
+/// フォルダの名前の変更 (古い名前の記録:フォルダ, 元の親, 元の名前, 時刻) を、古い順の (元のパス, 新しいパス, 時刻) にする。
+/// ファイル番号からは今のパスしか分からないので、新しい変更から順に当時のパスへ戻して求める
+fn dir_moves(
+    dirs: Vec<(u64, u64, String, i64)>,
+    path_of: &mut impl FnMut(u64) -> Option<String>,
+) -> Vec<(String, String, i64)> {
+    let mut subs: Vec<(String, String)> = Vec::new();
+    let mut moves = Vec::new();
+    for (frn, parent, name, time) in dirs.into_iter().rev() {
+        let (Some(now), Some(parent_now)) = (path_of(frn), path_of(parent)) else {
+            continue; // その後で消えた: 全件スキャンに任せる
+        };
+        let new = undo_renames(&now, &subs);
+        let old = format!(
+            "{}\\{name}",
+            undo_renames(&parent_now, &subs).trim_end_matches('\\')
+        );
+        if !old.eq_ignore_ascii_case(&new) {
+            subs.push((new.clone(), old.clone()));
+            moves.push((old, new, time));
+        }
+    }
+    moves.reverse();
+    moves
+}
+
+/// ジャーナルの `from` から今までの変更を DB に反映する
+#[allow(clippy::too_many_arguments)]
+fn catch_up(
+    conn: &Connection,
+    vol: &usn::Volume,
+    device: &str,
+    j: usn::Journal,
+    from: i64,
+    tx: &SyncSender<Msg>,
+    stop: &AtomicBool,
+    counters: &Counters,
+    exclude: &[String],
+) -> Result<CatchUp, String> {
+    let mut s = CatchUp::default();
+    // ファイル番号 → 最後に変わった時刻
+    let mut files: HashMap<u64, i64> = HashMap::new();
+    // フォルダの名前の変更 (古い名前の記録): (フォルダ, 元の親, 元の名前, 時刻)
+    let mut dirs: Vec<(u64, u64, String, i64)> = Vec::new();
+    let completed = vol
+        .read(
+            j.id,
+            from,
+            j.next,
+            |c| {
+                s.records += 1;
+                if !c.dir {
+                    let t = files.entry(c.frn).or_insert(c.time);
+                    *t = (*t).max(c.time);
+                } else if c.reason & usn::RENAME_OLD_NAME != 0 {
+                    dirs.push((c.frn, c.parent, c.name, c.time));
+                }
+            },
+            || stop.load(Ordering::Relaxed),
+        )
+        .map_err(|e| e.to_string())?;
+    if !completed {
+        return Ok(s);
+    }
+    let send = |m: Msg| tx.send(m).map_err(|_| "writer stopped".to_owned());
+    let device_lower = device.to_lowercase();
+    let in_scope = |p: &str| {
+        let l = p.to_lowercase();
+        is_under(&l, &device_lower) && !exclude.iter().any(|e| is_under(&l, e))
+    };
+    let mut paths: HashMap<u64, Option<String>> = HashMap::new();
+    let mut path_of = |frn: u64| {
+        paths
+            .entry(frn)
+            .or_insert_with(|| vol.open_by_id(frn).map(|(p, _)| p))
+            .clone()
+    };
+
+    // 書き込みスレッドへ送ったフォルダの名前の変更は、こちらで読む DB にはまだ入っていないので、DB のパスに当てて使う
+    let mut applied: Vec<(String, String)> = Vec::new();
+    for (old, new, time) in dir_moves(dirs, &mut path_of) {
+        if !in_scope(&old) {
+            continue;
+        }
+        s.renamed += 1;
+        applied.push((old.clone(), new.clone()));
+        if in_scope(&new) {
+            send(Msg::Moved {
+                old,
+                new,
+                link: false,
+                observed: filetime_now(),
+                pid: None,
+                event_time: Some(time),
+            })?;
+        } else {
+            send(Msg::Gone {
+                path: old,
+                kind: Kind::Missing,
+                observed: filetime_now(),
+                pid: None,
+                event_time: Some(time),
+            })?;
+        }
+    }
+
+    // ファイル: 今の名前と DB にある名前 (ハードリンクならすべて) を確かめる
+    let serial = usn::Volume::serial(&device_dos(device).unwrap_or_default());
+    let mut names_of = conn
+        .prepare(
+            "SELECT p.path FROM current_files c JOIN paths p ON p.id = c.path_id
+              WHERE c.volume_serial = ?1 AND c.file_index = ?2",
+        )
+        .map_err(|e| e.to_string())?;
+    let mut links = LinkCache::default();
+    let mut hash = |path: &str, time: i64, s: &mut CatchUp| -> Result<bool, String> {
+        let Ok(meta) = std::fs::metadata(win32_path(path)) else {
+            return Ok(true);
+        };
+        if meta.is_dir() {
+            return Ok(true);
+        }
+        let Some(mut h) = compute(
+            path,
+            &meta,
+            Kind::Offline,
+            None,
+            filetime_now(),
+            None,
+            stop,
+            counters,
+            &mut links,
+        ) else {
+            return Ok(false);
+        };
+        h.event_time = Some(time);
+        s.hashed += 1;
+        send(Msg::Hashed(h))?;
+        Ok(true)
+    };
+    for (frn, time) in files {
+        if stop.load(Ordering::Relaxed) {
+            s.completed = false;
+            return Ok(s);
+        }
+        s.files += 1;
+        let names: Vec<String> = match serial {
+            Some(serial) => names_of
+                .query_map(params![serial, frn as i64], |r| r.get::<_, String>(0))
+                .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|n| redo_renames(&n, &applied))
+                .collect(),
+            None => Vec::new(),
+        };
+        let now = vol.open_by_id(frn).map(|(p, _)| p).filter(|p| in_scope(p));
+        // 記録にある名前で見つかったか
+        let known = now.as_ref().is_some_and(|p| {
+            names.iter().any(|n| n.eq_ignore_ascii_case(p)) || current(conn, p).is_some()
+        });
+        let (mut vanished, mut others) = (Vec::new(), Vec::new());
+        for n in names {
+            if now.as_ref().is_some_and(|p| p.eq_ignore_ascii_case(&n)) || !in_scope(&n) {
+                continue;
+            }
+            match std::fs::symlink_metadata(win32_path(&n)) {
+                Err(e) if e.kind() == ErrorKind::NotFound || e.raw_os_error() == Some(3) => {
+                    vanished.push(n)
+                }
+                _ => others.push(n),
+            }
+        }
+        if let Some(p) = &now {
+            // 記録に無い名前で見つかり、記録の名前が消えていれば名前の変更
+            if !known && !vanished.is_empty() {
+                s.renamed += 1;
+                send(Msg::Moved {
+                    old: vanished.remove(0),
+                    new: p.clone(),
+                    link: false,
+                    observed: filetime_now(),
+                    pid: None,
+                    event_time: Some(time),
+                })?;
+            }
+            if !hash(p, time, &mut s)? {
+                s.completed = false;
+                return Ok(s);
+            }
+        }
+        // ハードリンクの他の名前 (消えた後に同じ名前で作り直されたものも)
+        for n in others {
+            if !hash(&n, time, &mut s)? {
+                s.completed = false;
+                return Ok(s);
+            }
+        }
+        for n in vanished {
+            s.missing += 1;
+            send(Msg::Gone {
+                path: n,
+                kind: Kind::Missing,
+                observed: filetime_now(),
+                pid: None,
+                event_time: Some(time),
+            })?;
+        }
+    }
+    s.completed = true;
+    Ok(s)
+}
+
+/// `\Device\HarddiskVolume2` → `C:`
+fn device_dos(device: &str) -> Option<String> {
+    crate::filedb::current_volumes()
+        .into_iter()
+        .find(|(d, _)| d.eq_ignore_ascii_case(device))
+        .map(|(_, dos)| dos)
 }
 
 // ---- 書き込みスレッド ----------------------------------------------------------------
@@ -1628,8 +2046,8 @@ impl Tx<'_> {
         new: &str,
         link: bool,
         observed: i64,
-        pid: u32,
-        event_time: i64,
+        pid: Option<u32>,
+        event_time: Option<i64>,
     ) -> rusqlite::Result<()> {
         let kind = if link { Kind::Link } else { Kind::Rename };
         for c in self.currents(old)? {
@@ -1646,8 +2064,8 @@ impl Tx<'_> {
                 mtime: Some(c.mtime),
                 sha256: c.sha256.as_deref(),
                 error: c.error,
-                pid: Some(pid),
-                event_time: Some(event_time),
+                pid,
+                event_time,
             })?;
             // ハードリンクを作ったら、どちらの名前もリンクが 1 つ増えている
             let file = c.file.map(|f| FileId {
@@ -1717,6 +2135,18 @@ fn flush(
                     "UPDATE current_files SET volume_serial = ?2, file_index = ?3, links = ?4
                       WHERE path_id = (SELECT id FROM paths WHERE path = ?1)",
                     params![path, file.serial, file.index as i64, file.links],
+                )?;
+            }
+            Msg::Journal {
+                device,
+                id,
+                next_usn,
+            } => {
+                t.tx.execute(
+                    "INSERT INTO journals (device, journal_id, next_usn, updated_at) VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(device) DO UPDATE SET journal_id = excluded.journal_id,
+                        next_usn = excluded.next_usn, updated_at = excluded.updated_at",
+                    params![device, *id as i64, next_usn, filetime_now()],
                 )?;
             }
             Msg::ScanStart { device, dos } => {
@@ -1937,8 +2367,8 @@ mod tests {
                 new: format!(r"{v}\moved"),
                 link: false,
                 observed: 40,
-                pid: 8,
-                event_time: 40,
+                pid: Some(8),
+                event_time: Some(40),
             },
             Msg::Gone {
                 path: format!(r"{v}\a.txt"),
@@ -2006,6 +2436,48 @@ mod tests {
         let mut keys: Vec<_> = pending.keys().cloned().collect();
         keys.sort();
         assert_eq!(keys, vec![r"\d\new\x".to_owned(), r"\d\older".to_owned()]);
+    }
+
+    #[test]
+    fn replays_folder_renames_from_the_journal() {
+        // 1: 0 (ルート) \a\x → \a\y、2: \a → \b (今は \b\y)。どちらの順でも当時のパスで写す
+        let root = r"\Device\HarddiskVolume2\".to_owned();
+        let now: HashMap<u64, String> = [
+            (0, root.clone()),
+            (1, format!(r"{root}b")),
+            (2, format!(r"{root}b\y")),
+        ]
+        .into();
+        let mut path_of = |f: u64| now.get(&f).cloned();
+        let v = r"\Device\HarddiskVolume2";
+        let dirs = vec![(2, 1, "x".to_owned(), 10), (1, 0, "a".to_owned(), 20)];
+        assert_eq!(
+            dir_moves(dirs, &mut path_of),
+            vec![
+                (format!(r"{v}\a\x"), format!(r"{v}\a\y"), 10),
+                (format!(r"{v}\a"), format!(r"{v}\b"), 20),
+            ]
+        );
+        // 逆の順: \a → \b の後で \b\x → \b\y
+        let dirs = vec![(1, 0, "a".to_owned(), 10), (2, 1, "x".to_owned(), 20)];
+        let moves = dir_moves(dirs, &mut path_of);
+        assert_eq!(
+            moves,
+            vec![
+                (format!(r"{v}\a"), format!(r"{v}\b"), 10),
+                (format!(r"{v}\b\x"), format!(r"{v}\b\y"), 20),
+            ]
+        );
+        // DB にある古いパスに当てると今のパスになる
+        let applied: Vec<_> = moves.into_iter().map(|(o, n, _)| (o, n)).collect();
+        assert_eq!(
+            redo_renames(&format!(r"{v}\A\x\f.txt"), &applied),
+            format!(r"{v}\b\y\f.txt")
+        );
+        assert_eq!(
+            redo_renames(&format!(r"{v}\ab\f.txt"), &applied),
+            format!(r"{v}\ab\f.txt")
+        );
     }
 
     #[test]
