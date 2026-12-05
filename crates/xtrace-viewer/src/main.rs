@@ -10,6 +10,7 @@ mod data;
 mod diagram;
 mod graph;
 mod search;
+mod theme;
 mod timeline;
 
 use std::{
@@ -40,7 +41,10 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "xtrace-viewer",
         options,
-        Box::new(move |_cc| Ok(Box::new(App::new(dir)))),
+        Box::new(move |cc| {
+            theme::install(&cc.egui_ctx);
+            Ok(Box::new(App::new(dir)))
+        }),
     )
 }
 
@@ -256,6 +260,21 @@ struct App {
     rdap_rx: Receiver<RdapLive3>,
     /// RDAP の回数・停止 (サービスとビューアで共有するファイルを 5 秒ごとに読む)
     rdap_status: Option<(std::time::Instant, Result<xtrace_rdap::Status, String>)>,
+    /// Ctrl+K の検索の窓
+    palette: Palette,
+    /// DB のファイルの合計の大きさ (読み込んだ時に数える)
+    db_bytes: u64,
+}
+
+/// Ctrl+K の検索の窓: プロセスは打つたびに、他の DB は Enter で横断検索する
+#[derive(Default)]
+struct Palette {
+    open: bool,
+    query: String,
+    /// 上下キーで選んでいる行
+    cursor: usize,
+    /// 開いた直後に入力欄に入力を向ける
+    focus: bool,
 }
 
 impl App {
@@ -308,6 +327,8 @@ impl App {
             rdap_live: Vec::new(),
             rdap_tx,
             rdap_rx,
+            palette: Palette::default(),
+            db_bytes: 0,
         };
         app.reload(None);
         app
@@ -403,6 +424,14 @@ impl App {
             self.detail_rx = None;
             self.layout = None;
             self.rows_dirty = true;
+            self.db_bytes = std::fs::read_dir(&self.dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| e.path().extension().is_some_and(|x| x == "db"))
+                .filter_map(|e| e.metadata().ok())
+                .map(|m| m.len())
+                .sum();
             let snap = self.snap.clone().unwrap();
             if let Some(i) =
                 keep.and_then(|k| snap.procs.iter().position(|p| (p.pid, p.start) == k))
@@ -560,61 +589,177 @@ impl App {
     }
 
     fn top_bar(&mut self, ui: &mut Ui) {
+        let p = theme::pal(ui);
         ui.horizontal(|ui| {
-            ui.label("DB のフォルダ");
-            let r = ui.add(egui::TextEdit::singleline(&mut self.dir).desired_width(260.0));
+            ui.label(theme::bold("xtrace", 16.0).color(p.text));
+            ui.add_space(6.0);
+            ui.label(RichText::new("📁").color(p.weak))
+                .on_hover_text("DB のフォルダ (Enter で読み込む)");
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut self.dir)
+                    .font(egui::TextStyle::Monospace)
+                    .margin(egui::Margin::symmetric(8, 5))
+                    .desired_width(230.0),
+            );
             let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             let mut changed = enter;
-            egui::ComboBox::from_id_salt("range")
-                .selected_text(self.range.label())
-                .show_ui(ui, |ui| {
-                    for r in Range::ALL {
-                        changed |= ui.selectable_value(&mut self.range, r, r.label()).changed();
-                    }
-                });
-            if ui.button("読み直す").clicked() {
+            let items: Vec<(Range, String)> = Range::ALL
+                .iter()
+                .map(|&r| (r, r.label().trim_start_matches("直近 ").to_owned()))
+                .collect();
+            changed |= theme::segmented(ui, &mut self.range, &items);
+            if ui
+                .button("⟳ 読み直す")
+                .on_hover_text("DB をもう一度読む")
+                .clicked()
+            {
                 changed = true;
             }
             if changed && self.loading.is_none() {
                 self.reload(Some(ui.ctx()));
             }
-            ui.separator();
-            ui.label("検索");
-            if ui
-                .add(
-                    egui::TextEdit::singleline(&mut self.search)
-                        .hint_text("名前・PID・コマンドライン")
-                        .desired_width(220.0),
-                )
-                .changed()
-            {
-                self.rows_dirty = true;
-            }
-            if ui
-                .checkbox(&mut self.subtree_counts, "子孫も含めて数える")
-                .changed()
-            {
-                self.rows_dirty = true;
-            }
-            ui.separator();
             if self.loading.is_some() {
                 ui.spinner();
-                ui.label("読み込み中…");
-            } else if let Some(s) = &self.snap {
-                let logged = s.procs.iter().filter(|p| !p.context).count();
-                ui.label(format!(
-                    "プロセス {logged} 個 ({:.1} 秒)",
-                    s.elapsed.as_secs_f32()
-                ));
+                ui.label(RichText::new("読み込み中…").color(p.weak));
             }
+            // 右端: 横断検索の窓を開く
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let w = ui.available_width().clamp(200.0, 460.0);
+                let (rect, resp) =
+                    ui.allocate_exact_size(egui::vec2(w, 30.0), egui::Sense::click());
+                let hovered = resp.hovered();
+                ui.painter().rect(
+                    rect,
+                    egui::CornerRadius::same(8),
+                    p.field,
+                    egui::Stroke::new(1.0, if hovered { p.accent } else { p.field }),
+                    egui::StrokeKind::Inside,
+                );
+                ui.painter().text(
+                    rect.left_center() + egui::vec2(10.0, 0.0),
+                    egui::Align2::LEFT_CENTER,
+                    "🔍  プロセス・ファイル・レジストリ・DLL・通信を検索",
+                    egui::FontId::proportional(13.0),
+                    p.weak,
+                );
+                ui.painter().text(
+                    rect.right_center() - egui::vec2(10.0, 0.0),
+                    egui::Align2::RIGHT_CENTER,
+                    "Ctrl K",
+                    egui::FontId::proportional(11.0),
+                    p.weak,
+                );
+                if resp.on_hover_cursor(egui::CursorIcon::Text).clicked() {
+                    self.palette.open = true;
+                    self.palette.focus = true;
+                    self.palette.cursor = 0;
+                }
+            });
         });
         if let Some(s) = &self.snap
             && !s.warnings.is_empty()
         {
+            ui.add_space(2.0);
             for w in &s.warnings {
                 ui.colored_label(ui.visuals().warn_fg_color, format!("読めませんでした: {w}"));
             }
         }
+    }
+
+    /// 左端のアイコンの列: 右側の表示の切り替えとテーマ
+    fn rail(&mut self, ui: &mut Ui) {
+        ui.vertical_centered(|ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            for (view, icon, tip) in [
+                (View::Detail, "📋", "プロセスの詳細"),
+                (View::Graph, "🔗", "親子関係の全体図"),
+                (View::Timeline, "📊", "時間軸"),
+                (View::Search, "🔍", "横断検索 (Ctrl+K でも開ける)"),
+            ] {
+                if theme::icon_button(ui, icon, self.view == view, 38.0)
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    self.view = view;
+                }
+            }
+            ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                let pref = ui.ctx().options(|o| o.theme_preference);
+                let (icon, next, tip) = match pref {
+                    egui::ThemePreference::System => (
+                        "🖥",
+                        egui::ThemePreference::Light,
+                        "テーマ: Windows に合わせる",
+                    ),
+                    egui::ThemePreference::Light => {
+                        ("☀", egui::ThemePreference::Dark, "テーマ: ライト")
+                    }
+                    egui::ThemePreference::Dark => {
+                        ("🌙", egui::ThemePreference::System, "テーマ: ダーク")
+                    }
+                };
+                if theme::icon_button(ui, icon, false, 38.0)
+                    .on_hover_text(format!("{tip} (クリックで切り替え)"))
+                    .clicked()
+                {
+                    ui.ctx().set_theme(next);
+                }
+            });
+        });
+    }
+
+    /// 下の状態バー: 読み込み・件数・RDAP の回数・DB の大きさ
+    fn status_bar(&mut self, ui: &mut Ui) {
+        let p = theme::pal(ui);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 18.0;
+            let small = |t: String| RichText::new(t).size(11.5).color(p.weak);
+            let (dot, state) = if self.loading.is_some() {
+                (p.warn_fg, "読み込み中".to_owned())
+            } else if self.snap.as_ref().is_some_and(|s| !s.warnings.is_empty()) {
+                (p.danger_fg, "一部の DB を読めませんでした".to_owned())
+            } else {
+                (p.ok, "読み込み済み".to_owned())
+            };
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let (r, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                ui.painter().circle_filled(r.center(), 3.5, dot);
+                ui.label(small(state));
+            });
+            if let Some(s) = &self.snap {
+                let logged = s.procs.iter().filter(|p| !p.context).count();
+                let running = s.procs.iter().filter(|p| p.alive).count();
+                ui.label(small(format!("プロセス {logged} (実行中 {running})")));
+                ui.label(small(format!("読み込み {:.1} 秒", s.elapsed.as_secs_f32())));
+                ui.label(small(self.range.label().to_owned()));
+            }
+            match &self.rdap_status {
+                Some((_, Ok(s))) => {
+                    let t = format!(
+                        "RDAP 24 時間 {} / {} (ビューア {} / {})",
+                        s.used,
+                        xtrace_rdap::DAILY_MAX,
+                        s.viewer_used,
+                        xtrace_rdap::VIEWER_DAILY_MAX
+                    );
+                    ui.label(small(t)).on_hover_text(
+                        "通信相手の持ち主の問い合わせ回数 (サービスとビューアで共有)",
+                    );
+                }
+                Some((_, Err(e))) => {
+                    ui.label(small("RDAP の回数を読めません".into()))
+                        .on_hover_text(e.as_str());
+                }
+                None => {}
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if self.db_bytes > 0 {
+                    ui.label(small(format!("DB {}", data::bytes(self.db_bytes as i64))))
+                        .on_hover_text(self.dir.as_str());
+                }
+            });
+        });
     }
 
     fn tree(&mut self, ui: &mut Ui) {
@@ -624,70 +769,98 @@ impl App {
         let Some(snap) = self.snap.clone() else {
             return;
         };
+        let pal = theme::pal(ui);
         let running = snap.procs.iter().filter(|p| p.alive).count();
+        let items = [
+            (Side::Tree, "ツリー".to_owned()),
+            (Side::Running, format!("実行中 {running}")),
+            (Side::Ranking, "操作の多い順".to_owned()),
+        ];
+        if theme::segmented(ui, &mut self.side, &items) {
+            self.rows_dirty = true;
+        }
+        ui.add_space(4.0);
+        if ui
+            .add(
+                egui::TextEdit::singleline(&mut self.search)
+                    .hint_text("🔍 名前・PID・コマンドラインで絞り込み")
+                    .margin(egui::Margin::symmetric(8, 5))
+                    .desired_width(f32::INFINITY),
+            )
+            .changed()
+        {
+            self.rows_dirty = true;
+        }
         ui.horizontal(|ui| {
-            for (side, label) in [
-                (Side::Tree, "ツリー".to_owned()),
-                (Side::Running, format!("実行中 ({running})")),
-                (Side::Ranking, "操作の多い順".to_owned()),
-            ] {
-                if ui.selectable_label(self.side == side, label).clicked() && self.side != side {
-                    self.side = side;
-                    self.rows_dirty = true;
-                }
-            }
-        });
-        ui.horizontal(|ui| {
-            if self.side == Side::Tree {
-                if ui.small_button("すべて開く").clicked() {
-                    self.expanded = (0..snap.procs.len())
-                        .filter(|&i| !snap.procs[i].children.is_empty())
-                        .collect();
-                    self.rows_dirty = true;
-                }
-                if ui.small_button("すべて閉じる").clicked() {
-                    self.expanded.clear();
-                    self.rows_dirty = true;
-                }
-            }
-            let before = (self.sort_key, self.sort_desc);
-            egui::ComboBox::from_id_salt("proc_sort")
-                .selected_text(format!("並び: {}", self.sort_key.label()))
-                .width(110.0)
-                .show_ui(ui, |ui| {
-                    for k in SortKey::ALL {
-                        ui.selectable_value(&mut self.sort_key, k, k.label());
+            ui.label(
+                RichText::new(format!("{} 行", self.rows.len()))
+                    .size(12.0)
+                    .color(pal.weak),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if self.side == Side::Tree {
+                    if theme::icon_button(ui, "−", false, 26.0)
+                        .on_hover_text("すべて閉じる")
+                        .clicked()
+                    {
+                        self.expanded.clear();
+                        self.rows_dirty = true;
                     }
-                });
-            if self.sort_key != SortKey::Default {
-                let arrow = if self.sort_desc {
-                    "↓ 降順"
-                } else {
-                    "↑ 昇順"
-                };
-                if ui
-                    .small_button(arrow)
-                    .on_hover_text("昇順と降順を切り替える")
-                    .clicked()
+                    if theme::icon_button(ui, "+", false, 26.0)
+                        .on_hover_text("すべて開く")
+                        .clicked()
+                    {
+                        self.expanded = (0..snap.procs.len())
+                            .filter(|&i| !snap.procs[i].children.is_empty())
+                            .collect();
+                        self.rows_dirty = true;
+                    }
+                }
+                let before = (self.sort_key, self.sort_desc);
+                if self.sort_key != SortKey::Default
+                    && theme::icon_button(ui, if self.sort_desc { "↓" } else { "↑" }, true, 26.0)
+                        .on_hover_text(if self.sort_desc {
+                            "降順 (クリックで昇順)"
+                        } else {
+                            "昇順 (クリックで降順)"
+                        })
+                        .clicked()
                 {
                     self.sort_desc = !self.sort_desc;
                 }
-            }
-            if (self.sort_key, self.sort_desc) != before {
-                self.rows_dirty = true;
-                self.scroll_to_selected = true;
-            }
-            ui.label(RichText::new(format!("{} 行", self.rows.len())).weak());
+                egui::ComboBox::from_id_salt("proc_sort")
+                    .selected_text(format!("並び: {}", self.sort_key.label()))
+                    .width(112.0)
+                    .show_ui(ui, |ui| {
+                        for k in SortKey::ALL {
+                            ui.selectable_value(&mut self.sort_key, k, k.label());
+                        }
+                    });
+                if (self.sort_key, self.sort_desc) != before {
+                    self.rows_dirty = true;
+                    self.scroll_to_selected = true;
+                }
+            });
         });
+        if ui
+            .checkbox(
+                &mut self.subtree_counts,
+                RichText::new("子孫も含めて数える").size(12.5),
+            )
+            .changed()
+        {
+            self.rows_dirty = true;
+        }
         if self.side == Side::Running {
             ui.label(
                 RichText::new(format!("実行中 = {}", snap.alive_basis))
-                    .small()
-                    .weak(),
+                    .size(11.5)
+                    .color(pal.weak),
             );
         }
-        ui.separator();
-        let row_h = ui.spacing().interact_size.y;
+        ui.add_space(2.0);
+        let row_h = 30.0;
         let mut area = egui::ScrollArea::vertical().auto_shrink(false);
         if self.scroll_to_selected {
             if self.rows_dirty {
@@ -697,8 +870,7 @@ impl App {
                 .selected
                 .and_then(|s| self.rows.iter().position(|&(i, _)| i == s))
             {
-                let spacing = ui.spacing().item_spacing.y;
-                let y = pos as f32 * (row_h + spacing);
+                let y = pos as f32 * row_h;
                 area = area.vertical_scroll_offset((y - 200.0).max(0.0));
             }
             self.scroll_to_selected = false;
@@ -708,62 +880,32 @@ impl App {
         let rows = &self.rows;
         // 検索中・操作の多い順は平らな一覧、実行中は全部開いた木なので開閉しない
         let flat = self.side != Side::Tree || !self.search.trim().is_empty();
-        let weak = ui.visuals().weak_text_color();
+        let subtree = self.subtree_counts;
+        let selected = self.selected;
+        let expanded = &self.expanded;
+        // 行の間は空けない (show_rows は行の高さ + 間で見える行を数える)
+        ui.spacing_mut().item_spacing.y = 0.0;
         area.show_rows(ui, row_h, rows.len(), |ui, range| {
             for &(i, depth) in &rows[range] {
                 let p = &snap.procs[i];
-                ui.horizontal(|ui| {
-                    ui.add_space(depth as f32 * 14.0);
-                    if flat || p.children.is_empty() {
-                        ui.add_space(18.0);
-                    } else {
-                        let open = self.expanded.contains(&i);
-                        if ui
-                            .add(
-                                egui::Button::new(if open { "▼" } else { "▶" })
-                                    .frame(false)
-                                    .small(),
-                            )
-                            .clicked()
-                        {
-                            toggle = Some(i);
-                        }
-                    }
-                    let (f, r) = if self.subtree_counts {
-                        (p.subtree_files, p.subtree_regs)
-                    } else {
-                        (p.files, p.regs)
-                    };
-                    let mut text = RichText::new(p.label());
-                    if !p.alive {
-                        text = text.color(weak);
-                    }
-                    if p.elevated {
-                        text = text.strong();
-                    }
-                    let resp = ui.selectable_label(self.selected == Some(i), text);
-                    if resp.clicked() {
-                        pick = Some(i);
-                    }
-                    resp.on_hover_text(format!(
-                        "{}\n開始 {}{}",
-                        p.image,
-                        p.start_text,
-                        match &p.end_text {
-                            Some(e) => format!("\n終了 {e}"),
-                            None if p.alive => "\n実行中".to_owned(),
-                            None => "\n終了の記録なし".to_owned(),
-                        }
-                    ));
-                    if f + r > 0 {
-                        ui.label(RichText::new(format!("F{f} R{r}")).small().weak());
-                    }
-                    // 通信 (このプロセスだけの数)
-                    if p.nets > 0 {
-                        ui.label(RichText::new(format!("N{}", p.nets)).small().weak())
-                            .on_hover_text(format!("通信 {} 件", p.nets));
-                    }
-                });
+                let (f, r) = if subtree {
+                    (p.subtree_files, p.subtree_regs)
+                } else {
+                    (p.files, p.regs)
+                };
+                match proc_row(
+                    ui,
+                    p,
+                    depth,
+                    flat,
+                    expanded.contains(&i),
+                    selected == Some(i),
+                    (f, r),
+                ) {
+                    RowClick::Toggle => toggle = Some(i),
+                    RowClick::Pick => pick = Some(i),
+                    RowClick::None => {}
+                }
             }
         });
         if let Some(i) = toggle {
@@ -780,13 +922,16 @@ impl App {
 
     /// 右側: 表示の切り替えと中身
     fn central(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.view, View::Detail, "プロセスの詳細");
-            ui.selectable_value(&mut self.view, View::Graph, "親子関係の全体図");
-            ui.selectable_value(&mut self.view, View::Timeline, "時間軸");
-            ui.selectable_value(&mut self.view, View::Search, "横断検索");
-        });
-        ui.separator();
+        let title = match self.view {
+            View::Detail => None,
+            View::Graph => Some("親子関係の全体図"),
+            View::Timeline => Some("時間軸"),
+            View::Search => Some("横断検索"),
+        };
+        if let Some(t) = title {
+            ui.heading(t);
+            ui.add_space(6.0);
+        }
         match self.view {
             View::Detail => self.details(ui),
             View::Graph => self.graph_view(ui),
@@ -1056,107 +1201,195 @@ impl App {
             return;
         };
         let p = &snap.procs[sel];
-        // 見出し
-        ui.horizontal_wrapped(|ui| {
-            ui.heading(p.label());
-            if p.elevated {
-                ui.colored_label(ui.visuals().warn_fg_color, "管理者");
-            }
-            if let Some(il) = p.integrity {
-                ui.label(RichText::new(il).weak());
-            }
-            if let Some(u) = &p.user {
-                ui.label(RichText::new(u).weak());
-            }
-        });
-        ui.label(RichText::new(&p.image).monospace());
-        if let Some(c) = &p.cmdline {
-            ui.label(RichText::new(diagram::clip(c, 400)).monospace().weak());
-        }
-        let mut times = format!("開始 {}", p.start_text);
-        if let Some(e) = &p.end_text {
-            times.push_str(&format!("  終了 {e}"));
-            if let Some(s) = p.exit_status {
-                times.push_str(&format!("  (終了コード 0x{:X})", s as i32 as u32));
-            }
-        }
-        match p.origin {
-            data::Origin::Earlier => times.push_str("  (サービスより前から動いていた)"),
-            data::Origin::Unknown => times.push_str("  (開始時刻不明)"),
-            data::Origin::Logged => {}
-        }
-        if p.context {
-            times.push_str("  (表示期間より前に起動)");
-        }
-        ui.label(times);
-        if let Some(pp) = p.parent
-            && ui.link(format!("親: {}", snap.procs[pp].label())).clicked()
-        {
-            self.select(pp, ui.ctx());
-        }
-        ui.separator();
-
+        let pal = theme::pal(ui);
         let detail = self
             .detail
             .as_ref()
             .filter(|(i, _)| *i == sel)
             .map(|(_, d)| d.clone());
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.tab, Tab::Diagram, "関係図");
-            ui.selectable_value(&mut self.tab, Tab::Targets, "操作の対象");
-            ui.selectable_value(
-                &mut self.tab,
-                Tab::Files,
-                format!(
-                    "ファイル ({})",
-                    detail.as_ref().map_or(0, |d| d.files.len())
-                ),
-            );
-            ui.selectable_value(
-                &mut self.tab,
-                Tab::Registry,
-                format!(
-                    "レジストリ ({})",
-                    detail.as_ref().map_or(0, |d| d.regs.len())
-                ),
-            );
-            ui.selectable_value(
-                &mut self.tab,
-                Tab::Modules,
-                format!("DLL ({})", detail.as_ref().map_or(0, |d| d.modules.len())),
-            );
-            ui.selectable_value(
-                &mut self.tab,
-                Tab::Network,
-                format!("通信 ({})", detail.as_ref().map_or(0, |d| d.flows.len())),
-            );
-            if matches!(self.tab, Tab::Files | Tab::Registry | Tab::Network) {
-                ui.separator();
-                ui.selectable_value(&mut self.list_mode, ListMode::Grouped, "対象ごと");
-                ui.selectable_value(&mut self.list_mode, ListMode::Timeline, "時系列");
+        // 先祖のパンくず (近い 4 代まで)
+        let mut chain = Vec::new();
+        let mut cur = p.parent;
+        while let Some(c) = cur {
+            if chain.len() >= 4 || chain.contains(&c) {
+                break;
             }
-            if matches!(
-                self.tab,
-                Tab::Files | Tab::Registry | Tab::Modules | Tab::Network
-            ) {
-                ui.separator();
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.filter)
-                        .hint_text(if self.tab == Tab::Network {
-                            "名前・IP で絞り込み"
-                        } else {
-                            "パス・キーで絞り込み"
-                        })
-                        .desired_width(240.0),
-                );
-                if !self.filter.is_empty() && ui.small_button("×").clicked() {
-                    self.filter.clear();
+            chain.push(c);
+            cur = snap.procs[c].parent;
+        }
+        if !chain.is_empty() {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if cur.is_some() {
+                    ui.label(RichText::new("…  ›").size(12.0).color(pal.weak));
                 }
+                for &a in chain.iter().rev() {
+                    let r = ui.add(
+                        egui::Label::new(
+                            RichText::new(&snap.procs[a].name)
+                                .size(12.0)
+                                .color(pal.weak),
+                        )
+                        .sense(egui::Sense::click()),
+                    );
+                    let r = r.on_hover_text(snap.procs[a].label());
+                    if r.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if r.clicked() {
+                        self.select(a, ui.ctx());
+                    }
+                    ui.label(RichText::new("›").size(12.0).color(pal.weak));
+                }
+                ui.label(theme::bold(&p.name, 12.0).color(pal.text));
+            });
+        }
+        // 見出し: 名前と札
+        ui.horizontal_wrapped(|ui| {
+            ui.heading(&p.name);
+            theme::badge(ui, format!("PID {}", p.pid), theme::Tone::Plain);
+            if p.elevated {
+                theme::badge(ui, "管理者", theme::Tone::Danger);
             }
+            if let Some(il) = p.integrity {
+                theme::badge(ui, il, theme::Tone::Plain);
+            }
+            if let Some(u) = &p.user {
+                theme::badge(ui, u.as_str(), theme::Tone::Plain);
+            }
+            if p.alive {
+                theme::badge(ui, "実行中", theme::Tone::Net);
+            } else if p.end.is_some() {
+                theme::badge(ui, "終了", theme::Tone::Plain);
+            }
+        });
+        ui.label(RichText::new(&p.image).monospace().color(pal.weak));
+        if let Some(c) = &p.cmdline {
+            ui.label(
+                RichText::new(diagram::clip(c, 400))
+                    .monospace()
+                    .color(pal.weak),
+            );
+        }
+        let mut times = format!("開始 {}", p.start_text);
+        if let Some(e) = &p.end_text {
+            times.push_str(&format!("   終了 {e}"));
+            if let Some(s) = p.exit_status {
+                times.push_str(&format!("   終了コード 0x{:X}", s as i32 as u32));
+            }
+        }
+        match p.origin {
+            data::Origin::Earlier => times.push_str("   (サービスより前から動いていた)"),
+            data::Origin::Unknown => times.push_str("   (開始時刻不明)"),
+            data::Origin::Logged => {}
+        }
+        if p.context {
+            times.push_str("   (表示期間より前に起動)");
+        }
+        ui.label(RichText::new(times).size(12.5).color(pal.weak));
+        ui.add_space(8.0);
+
+        // 数字のカード
+        let icmp_err = detail.as_ref().map_or(0, |d| {
+            d.flows.iter().filter(|f| !f.icmp_errors.is_empty()).count()
+        });
+        let run = match p.end {
+            Some(e) if p.origin == data::Origin::Logged => {
+                let secs = (e - p.start) as f64 / data::FILETIME_SEC as f64;
+                duration_text(secs)
+            }
+            _ if p.alive => ("実行中".to_owned(), String::new()),
+            _ => ("—".to_owned(), String::new()),
+        };
+        let cards = [
+            ("実行時間", run.0, run.1, None),
+            (
+                "ファイル / レジストリ",
+                theme::short_count(p.files),
+                format!("/ {}", theme::short_count(p.regs)),
+                None,
+            ),
+            ("DLL", theme::short_count(p.images), String::new(), None),
+            (
+                "通信",
+                theme::short_count(p.nets),
+                if icmp_err > 0 {
+                    format!("ICMP のエラー {icmp_err}")
+                } else {
+                    String::new()
+                },
+                (icmp_err > 0).then_some(theme::Tone::Warn),
+            ),
+        ];
+        let gap = 10.0;
+        let cw = ((ui.available_width() - gap * 3.0) / 4.0).max(120.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for (t, v, n, tone) in &cards {
+                theme::card(ui, cw, t, v, n, *tone);
+            }
+        });
+        ui.add_space(10.0);
+
+        theme::panel_frame(ui).show(ui, |ui| {
+            ui.set_min_size(ui.available_size());
+            self.detail_tabs(ui, &snap, sel, detail.as_ref());
+        });
+    }
+
+    /// 詳細の下半分: タブと中身 (見出し付きの枠の中)
+    fn detail_tabs(
+        &mut self,
+        ui: &mut Ui,
+        snap: &Arc<Snapshot>,
+        sel: usize,
+        detail: Option<&Arc<Detail>>,
+    ) {
+        let p = &snap.procs[sel];
+        let detail = detail.cloned();
+        let n = |f: fn(&Detail) -> usize| detail.as_deref().map_or(0, f);
+        ui.horizontal(|ui| {
+            let items = [
+                (Tab::Diagram, "関係図".to_owned()),
+                (Tab::Targets, "操作の対象".to_owned()),
+                (Tab::Files, format!("ファイル {}", n(|d| d.files.len()))),
+                (Tab::Registry, format!("レジストリ {}", n(|d| d.regs.len()))),
+                (Tab::Modules, format!("DLL {}", n(|d| d.modules.len()))),
+                (Tab::Network, format!("通信 {}", n(|d| d.flows.len()))),
+            ];
+            theme::segmented(ui, &mut self.tab, &items);
             if self.detail_rx.is_some() {
                 ui.spinner();
             }
         });
+        if matches!(
+            self.tab,
+            Tab::Files | Tab::Registry | Tab::Modules | Tab::Network
+        ) {
+            ui.horizontal(|ui| {
+                if matches!(self.tab, Tab::Files | Tab::Registry | Tab::Network) {
+                    let items = [
+                        (ListMode::Grouped, "対象ごと".to_owned()),
+                        (ListMode::Timeline, "時系列".to_owned()),
+                    ];
+                    theme::segmented(ui, &mut self.list_mode, &items);
+                }
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.filter)
+                        .hint_text(if self.tab == Tab::Network {
+                            "🔍 名前・IP で絞り込み"
+                        } else {
+                            "🔍 パス・キーで絞り込み"
+                        })
+                        .margin(egui::Margin::symmetric(8, 5))
+                        .desired_width(280.0),
+                );
+                if !self.filter.is_empty() && ui.small_button("×").clicked() {
+                    self.filter.clear();
+                }
+            });
+        }
+        ui.add_space(2.0);
         if let Some(d) = &detail {
             for w in &d.warnings {
                 ui.colored_label(ui.visuals().warn_fg_color, w);
@@ -1178,7 +1411,7 @@ impl App {
                     .id_salt("tree_diagram")
                     .auto_shrink(false)
                     .show(ui, |ui| match &self.layout {
-                        Some((i, l)) if *i == sel => diagram::show(ui, &snap, l, scroll),
+                        Some((i, l)) if *i == sel => diagram::show(ui, snap, l, scroll),
                         _ => None,
                     })
                     .inner;
@@ -1580,7 +1813,7 @@ fn hosts_table(
         .column(Column::initial(70.0))
         .column(Column::initial(70.0))
         .column(Column::remainder().at_least(170.0))
-        .header(20.0, |mut h| {
+        .header(theme::HEAD_H, |mut h| {
             for t in [
                 "相手 (名前)",
                 "IP",
@@ -1592,12 +1825,12 @@ fn hosts_table(
                 "最初",
             ] {
                 h.col(|ui| {
-                    ui.strong(t);
+                    ui.label(theme::bold(t, 12.0).color(theme::pal(ui).weak));
                 });
             }
         })
         .body(|body| {
-            body.rows(18.0, rows.len(), |mut row| {
+            body.rows(theme::ROW_H, rows.len(), |mut row| {
                 let h = &rows[row.index()];
                 row.set_selected(selected == Some(h.name.as_str()));
                 row.col(|ui| {
@@ -1637,6 +1870,426 @@ fn hosts_table(
     picked
 }
 
+/// Ctrl+K の窓の 1 行
+enum PaletteItem {
+    /// すべての DB を横断検索する
+    SearchAll,
+    /// プロセスを選ぶ
+    Proc(usize),
+    /// 横断検索の結果を開く
+    Hit(search::Hit),
+    /// 横断検索の画面で全部見る
+    ShowAll,
+}
+
+impl App {
+    /// Ctrl+K の検索の窓: 打つたびにプロセスを絞り、Enter ですべての DB を横断検索する
+    fn command_palette(&mut self, ctx: &egui::Context) {
+        let Some(snap) = self.snap.clone() else {
+            self.palette.open = false;
+            return;
+        };
+        let p = theme::pal_ctx(ctx);
+        let q = self.palette.query.trim().to_owned();
+        let ql = q.to_lowercase();
+        // 横断検索の結果 (今の語と同じもの)
+        let found = self
+            .found
+            .as_ref()
+            .filter(|(g, r)| *g == self.generation && r.query.trim() == q)
+            .map(|(_, r)| r.clone());
+        let mut items = Vec::new();
+        if !q.is_empty() && found.is_none() {
+            items.push(PaletteItem::SearchAll);
+        }
+        if !q.is_empty() {
+            let mut procs: Vec<usize> = (0..snap.procs.len())
+                .filter(|&i| {
+                    let pr = &snap.procs[i];
+                    pr.name.to_lowercase().contains(&ql)
+                        || pr.pid.to_string() == ql
+                        || pr
+                            .cmdline
+                            .as_deref()
+                            .is_some_and(|c| c.to_lowercase().contains(&ql))
+                })
+                .collect();
+            // 実行中を先に、新しい順
+            procs.sort_by_key(|&i| (!snap.procs[i].alive, std::cmp::Reverse(snap.procs[i].start)));
+            items.extend(procs.into_iter().take(6).map(PaletteItem::Proc));
+        }
+        if let Some(r) = &found {
+            for k in [
+                search::HitKind::File,
+                search::HitKind::Registry,
+                search::HitKind::Image,
+                search::HitKind::Network,
+            ] {
+                items.extend(
+                    r.hits
+                        .iter()
+                        .filter(|h| h.kind == k)
+                        .take(3)
+                        .cloned()
+                        .map(PaletteItem::Hit),
+                );
+            }
+            if !r.hits.is_empty() {
+                items.push(PaletteItem::ShowAll);
+            }
+        }
+        let n = items.len();
+        let (up, down, enter, esc) = ctx.input_mut(|i| {
+            (
+                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
+            )
+        });
+        if n > 0 {
+            if down {
+                self.palette.cursor = (self.palette.cursor + 1) % n;
+            }
+            if up {
+                self.palette.cursor = (self.palette.cursor + n - 1) % n;
+            }
+        }
+        self.palette.cursor = self.palette.cursor.min(n.saturating_sub(1));
+        let mut chosen = enter.then_some(self.palette.cursor).filter(|&c| c < n);
+
+        let modal = egui::Modal::new(egui::Id::unique("palette"))
+            .backdrop_color(egui::Color32::from_black_alpha(70))
+            .frame(
+                egui::Frame::new()
+                    .fill(p.surface)
+                    .stroke(egui::Stroke::new(1.0, p.border))
+                    .corner_radius(egui::CornerRadius::same(12))
+                    .inner_margin(egui::Margin::same(0))
+                    .shadow(egui::Shadow {
+                        offset: [0, 12],
+                        blur: 40,
+                        spread: 0,
+                        color: egui::Color32::from_black_alpha(60),
+                    }),
+            )
+            .area(
+                egui::Area::new(egui::Id::unique("palette_area"))
+                    .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 90.0))
+                    .order(egui::Order::Foreground),
+            );
+        let resp = modal.show(ctx, |ui| {
+            ui.set_width(600.0);
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("🔍").size(16.0).color(p.weak));
+                        let r = ui.add(
+                            egui::TextEdit::singleline(&mut self.palette.query)
+                                .hint_text("プロセス名・パス・キー・IP・ハッシュ…")
+                                .frame(egui::Frame::NONE)
+                                .font(egui::FontId::proportional(16.0))
+                                .desired_width(ui.available_width() - 50.0),
+                        );
+                        if std::mem::take(&mut self.palette.focus) {
+                            r.request_focus();
+                        }
+                        if r.changed() {
+                            self.palette.cursor = 0;
+                        }
+                        theme::kbd(ui, "Esc");
+                    });
+                });
+            ui.add(egui::Separator::default().spacing(0.0));
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(6, 6))
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    if q.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(
+                                "  打つとプロセスを絞り込み、Enter でファイル・レジストリ・DLL・通信の記録も探します",
+                            )
+                            .size(12.5)
+                            .color(p.weak),
+                        );
+                        ui.add_space(8.0);
+                        return;
+                    }
+                    let mut group = "";
+                    for (idx, it) in items.iter().enumerate() {
+                        let g = match it {
+                            PaletteItem::SearchAll | PaletteItem::ShowAll => "",
+                            PaletteItem::Proc(_) => "プロセス",
+                            PaletteItem::Hit(h) => h.kind.label(),
+                        };
+                        if !g.is_empty() && g != group {
+                            group = g;
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(format!("  {g}")).size(11.0).color(p.weak));
+                            ui.add_space(2.0);
+                        }
+                        let (main, sub, right) = match it {
+                            PaletteItem::SearchAll => (
+                                format!("「{q}」をすべての DB で探す"),
+                                if self.find_rx.is_some() { "探しています…".to_owned() } else { String::new() },
+                                "Enter".to_owned(),
+                            ),
+                            PaletteItem::ShowAll => (
+                                "横断検索の画面ですべての結果を見る".to_owned(),
+                                found.as_ref().map_or(String::new(), |r| format!("{} 件", r.hits.len())),
+                                String::new(),
+                            ),
+                            PaletteItem::Proc(i) => {
+                                let pr = &snap.procs[*i];
+                                (
+                                    format!("{}  {}", pr.name, pr.pid),
+                                    pr.start_text.clone(),
+                                    if pr.alive { "実行中".to_owned() } else { String::new() },
+                                )
+                            }
+                            PaletteItem::Hit(h) => (
+                                diagram::clip(&h.target, 70),
+                                format!("{}  {}", h.process, h.what),
+                                format!("{} 回", h.count),
+                            ),
+                        };
+                        let on = idx == self.palette.cursor;
+                        let w = ui.available_width();
+                        let (rect, r) = ui.allocate_exact_size(egui::vec2(w, 34.0), egui::Sense::click());
+                        if r.hovered() && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
+                            self.palette.cursor = idx;
+                        }
+                        if on {
+                            ui.painter().rect_filled(rect, egui::CornerRadius::same(8), p.sel_bg);
+                        }
+                        let fg = if on { p.sel_fg } else { p.text };
+                        // 右端の補足を先に置き、名前と説明はその手前で切る
+                        let painter = ui.painter_at(rect);
+                        let cy = rect.center().y;
+                        let rg = painter.layout_no_wrap(right, egui::FontId::proportional(11.5), p.weak);
+                        let right_x = rect.right() - 12.0 - rg.size().x;
+                        painter.galley(egui::pos2(right_x, cy - rg.size().y / 2.0), rg, p.weak);
+                        let clip = painter.with_clip_rect(egui::Rect::from_min_max(
+                            rect.min,
+                            egui::pos2(right_x - 10.0, rect.bottom()),
+                        ));
+                        let mg = clip.layout_no_wrap(main, egui::FontId::proportional(13.5), fg);
+                        let mw = mg.size().x;
+                        clip.galley(egui::pos2(rect.left() + 12.0, cy - mg.size().y / 2.0), mg, fg);
+                        clip.text(
+                            egui::pos2(rect.left() + 22.0 + mw, cy),
+                            egui::Align2::LEFT_CENTER,
+                            sub,
+                            egui::FontId::proportional(11.5),
+                            p.weak,
+                        );
+                        if r.clicked() {
+                            chosen = Some(idx);
+                        }
+                    }
+                    if items.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("  見つかりません").size(12.5).color(p.weak));
+                        ui.add_space(6.0);
+                    }
+                });
+            ui.add(egui::Separator::default().spacing(0.0));
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(14, 6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let hint = |ui: &mut Ui, k: &str, t: &str| {
+                            theme::kbd(ui, k);
+                            ui.label(RichText::new(t).size(11.5).color(p.weak));
+                            ui.add_space(8.0);
+                        };
+                        hint(ui, "↑↓", "選ぶ");
+                        hint(ui, "Enter", "開く");
+                        hint(ui, "Esc", "閉じる");
+                        ui.label(
+                            RichText::new(format!("表示期間: {}", self.range.label()))
+                                .size(11.5)
+                                .color(p.weak),
+                        );
+                    });
+                });
+        });
+        if esc || resp.should_close() {
+            self.palette.open = false;
+            return;
+        }
+        let Some(c) = chosen else { return };
+        match &items[c] {
+            PaletteItem::SearchAll => {
+                if self.find_rx.is_none() {
+                    self.find = q;
+                    self.start_search(ctx);
+                }
+            }
+            PaletteItem::ShowAll => {
+                self.find = q;
+                self.view = View::Search;
+                self.palette.open = false;
+            }
+            PaletteItem::Proc(i) => {
+                let i = *i;
+                self.select(i, ctx);
+                self.view = View::Detail;
+                self.palette.open = false;
+            }
+            PaletteItem::Hit(h) => {
+                let h = h.clone();
+                self.open_hit(&snap, &h, ctx);
+                self.palette.open = false;
+            }
+        }
+    }
+}
+
+/// 左の一覧の 1 行をクリックした結果
+enum RowClick {
+    None,
+    /// 開閉の印
+    Toggle,
+    /// 行
+    Pick,
+}
+
+/// 左の一覧の 1 行: 開閉の印・名前・PID と、右端に F / R / N の札
+fn proc_row(
+    ui: &mut Ui,
+    p: &data::Proc,
+    depth: usize,
+    flat: bool,
+    open: bool,
+    selected: bool,
+    (files, regs): (u64, u64),
+) -> RowClick {
+    let pal = theme::pal(ui);
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 30.0), egui::Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return RowClick::None;
+    }
+    let painter = ui.painter_at(rect);
+    let bg = if selected {
+        pal.sel_bg
+    } else if resp.hovered() {
+        pal.field
+    } else {
+        Color32::TRANSPARENT
+    };
+    painter.rect_filled(
+        rect.shrink2(egui::vec2(0.0, 1.5)),
+        egui::CornerRadius::same(8),
+        bg,
+    );
+    let cy = rect.center().y;
+    // 深い木でも名前が残るよう字下げは控えめにする
+    let x0 = rect.left() + 4.0 + depth as f32 * 12.0;
+    let has_kids = !flat && !p.children.is_empty();
+    let chev = egui::Rect::from_min_size(egui::pos2(x0, rect.top()), egui::vec2(18.0, 30.0));
+    if has_kids {
+        painter.text(
+            chev.center(),
+            egui::Align2::CENTER_CENTER,
+            if open { "▾" } else { "▸" },
+            egui::FontId::proportional(18.0),
+            pal.weak,
+        );
+    }
+    // 右端の札 (右から N, R, F)
+    let mut right = rect.right() - 6.0;
+    for (n, tone, show) in [
+        (p.nets, theme::Tone::Net, p.nets > 0),
+        (regs, theme::Tone::Reg, regs > 0),
+        (files, theme::Tone::File, files > 0),
+    ] {
+        if show {
+            let letter = match tone {
+                theme::Tone::Net => "N",
+                theme::Tone::Reg => "R",
+                _ => "F",
+            };
+            let text = format!("{letter} {}", theme::short_count(n));
+            right = theme::paint_badge(&painter, pal, right, cy, text, tone) - 4.0;
+        }
+    }
+    // 名前と PID (札に重なる分は切る)
+    let name_color = if selected {
+        pal.sel_fg
+    } else if p.alive {
+        pal.text
+    } else {
+        pal.weak
+    };
+    let font = if selected {
+        egui::FontId::new(13.5, egui::FontFamily::Name("bold".into()))
+    } else {
+        egui::FontId::proportional(13.5)
+    };
+    // 管理者 (昇格済み) は名前の左に赤い点
+    if p.elevated {
+        painter.circle_filled(egui::pos2(x0 + 22.0, cy), 2.5, pal.danger_fg);
+    }
+    let name_rect = egui::Rect::from_min_max(
+        egui::pos2(x0 + 28.0, rect.top()),
+        egui::pos2(right - 4.0, rect.bottom()),
+    );
+    let clip = painter.with_clip_rect(name_rect);
+    let galley = clip.layout_no_wrap(p.name.clone(), font, name_color);
+    let name_w = galley.size().x;
+    clip.galley(
+        egui::pos2(name_rect.left(), cy - galley.size().y / 2.0),
+        galley,
+        name_color,
+    );
+    clip.text(
+        egui::pos2(name_rect.left() + name_w + 6.0, cy),
+        egui::Align2::LEFT_CENTER,
+        p.pid.to_string(),
+        egui::FontId::proportional(11.5),
+        pal.weak,
+    );
+    let click = if resp.clicked() {
+        if has_kids
+            && resp
+                .interact_pointer_pos()
+                .is_some_and(|pos| chev.contains(pos))
+        {
+            RowClick::Toggle
+        } else {
+            RowClick::Pick
+        }
+    } else if resp.double_clicked() && has_kids {
+        RowClick::Toggle
+    } else {
+        RowClick::None
+    };
+    resp.on_hover_text(format!(
+        "{} ({})\n{}\n開始 {}{}{}",
+        p.name,
+        p.pid,
+        p.image,
+        p.start_text,
+        match &p.end_text {
+            Some(e) => format!("\n終了 {e}"),
+            None if p.alive => "\n実行中".to_owned(),
+            None => "\n終了の記録なし".to_owned(),
+        },
+        if files + regs + p.nets > 0 {
+            format!("\nファイル {files} / レジストリ {regs} / 通信 {}", p.nets)
+        } else {
+            String::new()
+        }
+    ));
+    click
+}
+
 /// 通信を時系列で。行をクリックしたら相手の IP を返す
 fn flows_table(
     ui: &mut Ui,
@@ -1666,7 +2319,7 @@ fn flows_table(
         .column(Column::initial(70.0))
         .column(Column::initial(70.0))
         .column(Column::remainder().clip(true))
-        .header(20.0, |mut h| {
+        .header(theme::HEAD_H, |mut h| {
             for t in [
                 "開始",
                 "向き",
@@ -1679,12 +2332,12 @@ fn flows_table(
                 "自分 / 終了",
             ] {
                 h.col(|ui| {
-                    ui.strong(t);
+                    ui.label(theme::bold(t, 12.0).color(theme::pal(ui).weak));
                 });
             }
         })
         .body(|body| {
-            body.rows(18.0, rows.len(), |mut row| {
+            body.rows(theme::ROW_H, rows.len(), |mut row| {
                 let f = rows[row.index()];
                 row.set_selected(selected == Some(f.remote_addr.as_str()));
                 row.col(|ui| {
@@ -1699,7 +2352,13 @@ fn flows_table(
                         });
                 });
                 row.col(|ui| {
-                    ui.label(&f.protocol);
+                    let tone = match f.protocol_no {
+                        1 | 58 => theme::Tone::Icmp,
+                        6 => theme::Tone::File,
+                        17 => theme::Tone::Net,
+                        _ => theme::Tone::Plain,
+                    };
+                    theme::badge(ui, f.protocol.as_str(), tone);
                 });
                 row.col(|ui| {
                     let name = f.name().unwrap_or("");
@@ -1823,15 +2482,15 @@ fn targets_table(ui: &mut Ui, what: &str, rows: &[&Target]) {
         .column(Column::initial(180.0).clip(true))
         .column(Column::exact(180.0))
         .column(Column::exact(180.0))
-        .header(20.0, |mut h| {
+        .header(theme::HEAD_H, |mut h| {
             for t in [what, "回数", "操作", "最初", "最後"] {
                 h.col(|ui| {
-                    ui.strong(t);
+                    ui.label(theme::bold(t, 12.0).color(theme::pal(ui).weak));
                 });
             }
         })
         .body(|body| {
-            body.rows(18.0, rows.len(), |mut row| {
+            body.rows(theme::ROW_H, rows.len(), |mut row| {
                 let t = &rows[row.index()];
                 row.col(|ui| {
                     let mut text = RichText::new(&t.name).monospace();
@@ -1874,15 +2533,15 @@ fn ops_table(ui: &mut Ui, what: &str, rows: &[&Op]) {
         .column(Column::auto().at_least(80.0))
         .column(Column::initial(520.0).clip(true))
         .column(Column::remainder().clip(true))
-        .header(20.0, |mut h| {
+        .header(theme::HEAD_H, |mut h| {
             for t in ["時刻", "操作", what, "詳細"] {
                 h.col(|ui| {
-                    ui.strong(t);
+                    ui.label(theme::bold(t, 12.0).color(theme::pal(ui).weak));
                 });
             }
         })
         .body(|body| {
-            body.rows(18.0, rows.len(), |mut row| {
+            body.rows(theme::ROW_H, rows.len(), |mut row| {
                 let o = &rows[row.index()];
                 let color: Option<Color32> = o.failed.then_some(danger);
                 row.col(|ui| {
@@ -1924,15 +2583,15 @@ fn hits_table(ui: &mut Ui, rows: &[&search::Hit]) -> Option<search::Hit> {
         .column(Column::initial(220.0).clip(true))
         .column(Column::auto().at_least(40.0))
         .column(Column::remainder().at_least(170.0))
-        .header(20.0, |mut h| {
+        .header(theme::HEAD_H, |mut h| {
             for t in ["種類", "プロセス", "対象", "内容", "回数", "最初"] {
                 h.col(|ui| {
-                    ui.strong(t);
+                    ui.label(theme::bold(t, 12.0).color(theme::pal(ui).weak));
                 });
             }
         })
         .body(|body| {
-            body.rows(18.0, rows.len(), |mut row| {
+            body.rows(theme::ROW_H, rows.len(), |mut row| {
                 let h = rows[row.index()];
                 row.col(|ui| {
                     ui.label(h.kind.label());
@@ -1985,15 +2644,15 @@ fn modules_table(ui: &mut Ui, rows: &[&data::Module]) {
         .column(Column::initial(220.0).clip(true))
         .column(Column::auto().at_least(40.0))
         .column(Column::remainder().clip(true))
-        .header(20.0, |mut h| {
+        .header(theme::HEAD_H, |mut h| {
             for t in ["最初の読み込み", "イメージ", "署名者", "回数", "SHA-256"] {
                 h.col(|ui| {
-                    ui.strong(t);
+                    ui.label(theme::bold(t, 12.0).color(theme::pal(ui).weak));
                 });
             }
         })
         .body(|body| {
-            body.rows(18.0, rows.len(), |mut row| {
+            body.rows(theme::ROW_H, rows.len(), |mut row| {
                 let m = rows[row.index()];
                 row.col(|ui| {
                     ui.label(&m.first);
@@ -2029,28 +2688,50 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll(&ctx);
-        egui::Panel::top("top").show(ui, |ui| {
-            ui.add_space(4.0);
-            self.top_bar(ui);
-            ui.add_space(2.0);
-        });
-        if let Some(msg) = self.rdap_banner() {
-            egui::Panel::top("rdap-banner").show(ui, |ui| {
-                ui.add_space(2.0);
-                ui.horizontal_wrapped(|ui| {
-                    let c = ui.visuals().warn_fg_color;
-                    ui.label(RichText::new("⚠ RDAP").strong().color(c));
-                    ui.label(RichText::new(msg).color(c));
-                });
-                ui.add_space(2.0);
-            });
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
+            self.palette.open = !self.palette.open;
+            self.palette.focus = true;
+            self.palette.cursor = 0;
         }
+        let bar = |m| theme::bar_frame(&ctx, m);
+        egui::Panel::top("top")
+            .frame(bar(egui::Margin::symmetric(14, 8)))
+            .show(ui, |ui| self.top_bar(ui));
+        if let Some(msg) = self.rdap_banner() {
+            let p = theme::pal_ctx(&ctx);
+            egui::Panel::top("rdap-banner")
+                .frame(
+                    egui::Frame::new()
+                        .fill(p.warn_bg)
+                        .inner_margin(egui::Margin::symmetric(14, 6)),
+                )
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(theme::bold("⚠ RDAP", 13.5).color(p.warn_fg));
+                        ui.label(RichText::new(msg).color(p.warn_fg));
+                    });
+                });
+        }
+        egui::Panel::bottom("status")
+            .frame(bar(egui::Margin::symmetric(14, 4)))
+            .show(ui, |ui| self.status_bar(ui));
+        egui::Panel::left("rail")
+            .frame(bar(egui::Margin::symmetric(9, 10)))
+            .resizable(false)
+            .exact_size(56.0)
+            .show(ui, |ui| self.rail(ui));
         egui::Panel::left("tree")
+            .frame(bar(egui::Margin::symmetric(12, 10)))
             .resizable(true)
-            .default_size(380.0)
+            .default_size(400.0)
             .min_size(300.0)
             .show(ui, |ui| self.tree(ui));
-        egui::CentralPanel::default().show(ui, |ui| self.central(ui));
+        egui::CentralPanel::default()
+            .frame(theme::central_frame(&ctx))
+            .show(ui, |ui| self.central(ui));
+        if self.palette.open {
+            self.command_palette(&ctx);
+        }
     }
 }
 
@@ -2136,6 +2817,19 @@ fn local_time_ms(ms: u64) -> String {
         "{:02}-{:02} {:02}:{:02}",
         st.wMonth, st.wDay, st.wHour, st.wMinute
     )
+}
+
+/// 秒を「3.0 秒」「12 分」「2.5 時間」の (数字, 単位) に
+fn duration_text(secs: f64) -> (String, String) {
+    if secs < 60.0 {
+        (format!("{secs:.1}"), "秒".into())
+    } else if secs < 3600.0 {
+        (format!("{:.0}", secs / 60.0), "分".into())
+    } else if secs < 86_400.0 {
+        (format!("{:.1}", secs / 3600.0), "時間".into())
+    } else {
+        (format!("{:.1}", secs / 86_400.0), "日".into())
+    }
 }
 
 #[cfg(test)]
