@@ -735,6 +735,9 @@ fn drain_file_events(
             if let Some(db) = db.as_deref_mut() {
                 db.dropped(header.dropped_total);
             }
+            if let Some(h) = hash_db.as_deref() {
+                h.missed();
+            }
         }
         for ev in events {
             if let Some(db) = db.as_deref_mut() {

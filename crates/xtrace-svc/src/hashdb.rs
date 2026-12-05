@@ -348,6 +348,8 @@ struct Counters {
 pub struct HashDbWriter {
     triggers: Option<SyncSender<Trigger>>,
     stop: Arc<AtomicBool>,
+    /// ファイル操作を取りこぼした: 変更ジャーナルを読み直す
+    resync: Arc<AtomicBool>,
     counters: Arc<Counters>,
     realtime: Option<JoinHandle<()>>,
     scanner: Option<JoinHandle<()>>,
@@ -385,6 +387,7 @@ impl HashDbWriter {
             .collect();
 
         let stop = Arc::new(AtomicBool::new(false));
+        let resync = Arc::new(AtomicBool::new(false));
         let counters = Arc::new(Counters::default());
         let (wtx, wrx) = sync_channel(WRITE_QUEUE);
         let writer = std::thread::Builder::new()
@@ -407,16 +410,17 @@ impl HashDbWriter {
                 .expect("spawn hashdb-realtime")
         };
         let journal = {
-            let (db, wtx, stop, counters, exclude) = (
+            let (db, wtx, stop, resync, counters, exclude) = (
                 path.to_path_buf(),
                 wtx.clone(),
                 stop.clone(),
+                resync.clone(),
                 counters.clone(),
                 exclude.clone(),
             );
             std::thread::Builder::new()
                 .name("hashdb-journal".into())
-                .spawn(move || journal_loop(&db, wtx, &stop, &counters, &exclude))
+                .spawn(move || journal_loop(&db, wtx, &stop, &resync, &counters, &exclude))
                 .expect("spawn hashdb-journal")
         };
         let scanner = {
@@ -437,6 +441,7 @@ impl HashDbWriter {
         Ok(Self {
             triggers: Some(ttx),
             stop,
+            resync,
             counters,
             realtime: Some(realtime),
             scanner: Some(scanner),
@@ -447,6 +452,11 @@ impl HashDbWriter {
         })
     }
 
+    /// ドライバがファイル操作を落とした (リングがあふれた)。次の確認で変更ジャーナルから拾い直す
+    pub fn missed(&self) {
+        self.resync.store(true, Ordering::Relaxed);
+    }
+
     /// ドライバのファイル操作を受け取る (受信スレッドから呼ぶので、絞り込んで送るだけ)
     pub fn push_file(&mut self, ev: &FileEvent) {
         let Some(t) = trigger(ev) else { return };
@@ -454,6 +464,7 @@ impl HashDbWriter {
             && let Err(TrySendError::Full(_)) = tx.try_send(t)
         {
             self.dropped += 1;
+            self.missed();
         }
     }
 
@@ -1302,6 +1313,7 @@ fn journal_loop(
     db: &Path,
     tx: SyncSender<Msg>,
     stop: &AtomicBool,
+    resync: &AtomicBool,
     counters: &Counters,
     exclude: &[String],
 ) {
@@ -1314,6 +1326,8 @@ fn journal_loop(
         }
     };
     let mut volumes: Vec<(String, usn::Volume)> = Vec::new();
+    // 最後に保存した位置 (取りこぼした時にここから読み直す)
+    let mut positions: HashMap<String, (u64, i64)> = HashMap::new();
     for (device, dos) in fixed_volumes() {
         if stop.load(Ordering::Relaxed) {
             return;
@@ -1378,6 +1392,7 @@ fn journal_loop(
         {
             return;
         }
+        positions.insert(device.clone(), (j.id, j.next));
         volumes.push((device, vol));
     }
     if volumes.is_empty() {
@@ -1385,8 +1400,9 @@ fn journal_loop(
     }
     // 動いている間の変更はリアルタイムで反映するので、読んだ位置を少し遅れて進めておく
     let mut seen: VecDeque<Vec<(String, u64, i64)>> = VecDeque::new();
-    let save = |at: Vec<(String, u64, i64)>| {
+    let save = |at: Vec<(String, u64, i64)>, positions: &mut HashMap<String, (u64, i64)>| {
         for (device, id, next_usn) in at {
+            positions.insert(device.clone(), (id, next_usn));
             let _ = tx.send(Msg::Journal {
                 device,
                 id,
@@ -1399,13 +1415,44 @@ fn journal_loop(
         while Instant::now() < next {
             if stop.load(Ordering::Relaxed) {
                 if let Some(at) = seen.pop_front() {
-                    save(at);
+                    save(at, &mut positions);
                 }
                 return;
             }
             std::thread::sleep(Duration::from_millis(500));
         }
         next += JOURNAL_SAVE;
+        // ドライバやこちらの受け取り口があふれて操作を落とした: 保存した位置 (1〜3 分前) から読み直す
+        if resync.swap(false, Ordering::Relaxed) {
+            for (device, vol) in &volumes {
+                let (Some(&(id, from)), Ok(j)) = (positions.get(device), vol.query()) else {
+                    continue;
+                };
+                let dos = device_dos(device).unwrap_or_else(|| device.clone());
+                if id != j.id || from < j.first {
+                    crate::log!(
+                        "hash: dropped file events, but the change journal of {dos} cannot be re-read; the next full scan finds them"
+                    );
+                    continue;
+                }
+                let t = Instant::now();
+                match catch_up(&conn, vol, device, j, from, &tx, stop, counters, exclude) {
+                    Ok(s) => crate::log!(
+                        "hash: dropped file events; change journal of {dos} re-read from usn {from} to {} in {}ms: records={} files={} hashed={} renamed={} missing={}",
+                        j.next,
+                        t.elapsed().as_millis(),
+                        s.records,
+                        s.files,
+                        s.hashed,
+                        s.renamed,
+                        s.missing
+                    ),
+                    Err(e) => {
+                        crate::log!("hash: re-reading the change journal of {dos} failed: {e}")
+                    }
+                }
+            }
+        }
         seen.push_back(
             volumes
                 .iter()
@@ -1415,7 +1462,7 @@ fn journal_loop(
         if seen.len() > 2
             && let Some(at) = seen.pop_front()
         {
-            save(at);
+            save(at, &mut positions);
         }
     }
 }
