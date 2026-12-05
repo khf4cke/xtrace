@@ -69,7 +69,10 @@ enum Command {
     ShowPeer(String),
     /// 出力先と flows.id (空なら直近の通信)
     ExportPcap(PathBuf, Vec<i64>),
-    Verify,
+    /// ハッシュチェーンを検証する。ファイルがあれば、ホストに控えた各チェーンの先頭とも照合する
+    Verify(Option<PathBuf>),
+    /// 各チェーンの先頭 (最新の id とハッシュ) を表示する (ホストに控える用)
+    ChainHeads,
     Install,
     Uninstall,
     /// サービスとドライバを SYSTEM 以外が止められないようにし、ドライバの守りもすぐに戻す
@@ -282,84 +285,90 @@ fn main() {
                 }
             }
         }
-        Command::Verify => verify_all(&{
-            let net = args
-                .net_db
-                .clone()
-                .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB));
-            let mut v = vec![
-                (db.clone(), "process_events", db::VERIFY_SELECT),
-                (
-                    args.file_db
-                        .clone()
-                        .unwrap_or_else(|| PathBuf::from(DEFAULT_FILE_DB)),
-                    "file_events",
-                    filedb::VERIFY_SELECT,
-                ),
-                (
-                    args.reg_db
-                        .clone()
-                        .unwrap_or_else(|| PathBuf::from(DEFAULT_REG_DB)),
-                    "reg_events",
-                    regdb::VERIFY_SELECT,
-                ),
-                (
-                    args.image_db
-                        .clone()
-                        .unwrap_or_else(|| PathBuf::from(DEFAULT_IMAGE_DB)),
-                    "image_loads",
-                    imagedb::VERIFY_SELECT,
-                ),
-                (
-                    args.net_db
-                        .clone()
-                        .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB)),
-                    "flows",
-                    netdb::VERIFY_SELECT,
-                ),
-                (
-                    args.net_db
-                        .clone()
-                        .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB)),
-                    "dns_queries",
-                    netdb::DNS_VERIFY_SELECT,
-                ),
-                (
-                    args.net_db
-                        .clone()
-                        .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB)),
-                    "flow_data",
-                    netdb::DATA_VERIFY_SELECT,
-                ),
-                (
-                    args.net_db
-                        .clone()
-                        .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB)),
-                    "flow_ends",
-                    netdb::END_VERIFY_SELECT,
-                ),
-                (
-                    args.net_db
-                        .clone()
-                        .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB)),
-                    "packets",
-                    netdb::PACKET_VERIFY_SELECT,
-                ),
-            ];
-            v.push((
-                args.hash_db
+        Command::Verify(_) | Command::ChainHeads => {
+            let targets = {
+                let net = args
+                    .net_db
                     .clone()
-                    .unwrap_or_else(|| PathBuf::from(DEFAULT_HASH_DB)),
-                "file_hashes",
-                hashdb::VERIFY_SELECT,
-            ));
-            v.extend(
-                netdb::PEER_VERIFY
-                    .iter()
-                    .map(|(t, s)| (net.clone(), *t, *s)),
-            );
-            v
-        }),
+                    .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB));
+                let mut v = vec![
+                    (db.clone(), "process_events", db::VERIFY_SELECT),
+                    (
+                        args.file_db
+                            .clone()
+                            .unwrap_or_else(|| PathBuf::from(DEFAULT_FILE_DB)),
+                        "file_events",
+                        filedb::VERIFY_SELECT,
+                    ),
+                    (
+                        args.reg_db
+                            .clone()
+                            .unwrap_or_else(|| PathBuf::from(DEFAULT_REG_DB)),
+                        "reg_events",
+                        regdb::VERIFY_SELECT,
+                    ),
+                    (
+                        args.image_db
+                            .clone()
+                            .unwrap_or_else(|| PathBuf::from(DEFAULT_IMAGE_DB)),
+                        "image_loads",
+                        imagedb::VERIFY_SELECT,
+                    ),
+                    (
+                        args.net_db
+                            .clone()
+                            .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB)),
+                        "flows",
+                        netdb::VERIFY_SELECT,
+                    ),
+                    (
+                        args.net_db
+                            .clone()
+                            .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB)),
+                        "dns_queries",
+                        netdb::DNS_VERIFY_SELECT,
+                    ),
+                    (
+                        args.net_db
+                            .clone()
+                            .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB)),
+                        "flow_data",
+                        netdb::DATA_VERIFY_SELECT,
+                    ),
+                    (
+                        args.net_db
+                            .clone()
+                            .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB)),
+                        "flow_ends",
+                        netdb::END_VERIFY_SELECT,
+                    ),
+                    (
+                        args.net_db
+                            .clone()
+                            .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB)),
+                        "packets",
+                        netdb::PACKET_VERIFY_SELECT,
+                    ),
+                ];
+                v.push((
+                    args.hash_db
+                        .clone()
+                        .unwrap_or_else(|| PathBuf::from(DEFAULT_HASH_DB)),
+                    "file_hashes",
+                    hashdb::VERIFY_SELECT,
+                ));
+                v.extend(
+                    netdb::PEER_VERIFY
+                        .iter()
+                        .map(|(t, s)| (net.clone(), *t, *s)),
+                );
+                v
+            };
+            match &args.command {
+                Command::Verify(anchors) => verify_all(&targets, anchors.as_deref()),
+                _ => chain_heads(&targets),
+            }
+        }
         Command::Install => {
             // DB とログの置き場所を先に作ってアクセス権を絞る
             let mut dirs = vec![PathBuf::from(DATA_DIR)];
@@ -553,17 +562,29 @@ fn main() {
 }
 
 /// `--verify`: すべての DB のハッシュチェーンを確かめる。どれかが壊れていれば 1、読めなければ 2 を返す。
-fn verify_all(targets: &[(PathBuf, &str, &str)]) -> i32 {
+/// `anchors` (ホストに控えた `--chain-heads` の出力) があれば、控えた各先頭が今の DB に残っているかも確かめる
+fn verify_all(targets: &[(PathBuf, &str, &str)], anchors: Option<&std::path::Path>) -> i32 {
     let mut code = 0;
+    let anchors = match anchors.map(std::fs::read_to_string) {
+        None => Vec::new(),
+        Some(Ok(text)) => chain::parse_anchors(&text),
+        Some(Err(e)) => {
+            println!("ERROR   cannot read the anchors: {e}");
+            return 2;
+        }
+    };
     for (path, table, select) in targets {
         let name = path.display();
-        let result =
-            rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .and_then(|c| chain::verify(&c, table, select));
+        let conn =
+            rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY);
+        let result = conn
+            .as_ref()
+            .map_err(|e| e.to_string())
+            .and_then(|c| chain::verify(c, table, select).map_err(|e| e.to_string()));
         match result {
             Ok(r) => {
                 let head = format!("head id={} hash={}", r.head_id, chain::hex(&r.head));
-                match r.broken {
+                match &r.broken {
                     None => println!(
                         "OK      {name} ({table}): {} rows checked after id {}, {head}",
                         r.checked, r.anchor_id
@@ -576,6 +597,22 @@ fn verify_all(targets: &[(PathBuf, &str, &str)]) -> i32 {
                         code = code.max(1);
                     }
                 }
+                if let Ok(c) = &conn {
+                    let mine: Vec<_> = anchors.iter().filter(|a| a.table == *table).collect();
+                    if !mine.is_empty() {
+                        let check = chain::check_anchors(c, table, &r, &mine);
+                        match &check.broken {
+                            None => println!(
+                                "OK      {name} ({table}): {} host anchors match ({} removed by retention)",
+                                check.matched, check.expired
+                            ),
+                            Some((id, why)) => {
+                                println!("BROKEN  {name} ({table}): host anchor id {id}: {why}");
+                                code = code.max(1);
+                            }
+                        }
+                    }
+                }
             }
             Err(e) => {
                 println!("ERROR   {name} ({table}): {e}");
@@ -583,9 +620,31 @@ fn verify_all(targets: &[(PathBuf, &str, &str)]) -> i32 {
             }
         }
     }
-    println!(
-        "compare the head with the last \"chain head\" line in {SERVICE_LOG} to detect removed tail rows"
-    );
+    if anchors.is_empty() {
+        println!(
+            "compare the head with the last \"chain head\" line in {SERVICE_LOG} to detect removed tail rows \
+             (or check against heads recorded on another machine: --verify --anchors FILE)"
+        );
+    }
+    code
+}
+
+/// `--chain-heads`: 各チェーンの先頭 (最新の行の id と chain_hash) を `HEAD <表> <id> <ハッシュ>` で出す
+fn chain_heads(targets: &[(PathBuf, &str, &str)]) -> i32 {
+    let mut code = 0;
+    for (path, table, _) in targets {
+        let result =
+            rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .and_then(|c| chain::head(&c, table));
+        match result {
+            Ok(Some((id, hash))) => println!("HEAD {table} {id} {}", chain::hex(&hash)),
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("error: {} ({table}): {e}", path.display());
+                code = 2;
+            }
+        }
+    }
     code
 }
 
@@ -847,7 +906,19 @@ fn parse_args() -> Args {
                         .unwrap_or_else(|| usage("--show-images needs a count")),
                 )
             }
-            "--verify" => args.command = Command::Verify,
+            "--verify" => {
+                if !matches!(args.command, Command::Verify(Some(_))) {
+                    args.command = Command::Verify(None);
+                }
+            }
+            "--anchors" => {
+                let path = it
+                    .next()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| usage("--anchors needs a file"));
+                args.command = Command::Verify(Some(path));
+            }
+            "--chain-heads" => args.command = Command::ChainHeads,
             "--show-reg" => {
                 args.command = Command::ShowReg(
                     it.next()
@@ -935,6 +1006,12 @@ fn usage(msg: &str) -> ! {
     );
     eprintln!(
         "       xtrace-svc --verify [--db P] [--file-db P] [--reg-db P] [--image-db P] [--net-db P] [--hash-db P] check hash chains of all DBs"
+    );
+    eprintln!(
+        "                  [--anchors FILE]               also check chain heads recorded on another machine (--chain-heads output)"
+    );
+    eprintln!(
+        "       xtrace-svc --chain-heads [DB options]               print the head (id and hash) of every chain"
     );
     eprintln!(
         "       xtrace-svc install [OPTIONS]                        register Windows service"

@@ -233,6 +233,113 @@ pub fn verify(conn: &Connection, table: &str, select: &str) -> rusqlite::Result<
     Ok(report)
 }
 
+/// 末尾 (最新) の行の id と chain_hash。行が無ければ None
+pub fn head(conn: &Connection, table: &str) -> rusqlite::Result<Option<(i64, Hash)>> {
+    let row: Option<(i64, Option<Vec<u8>>)> = conn
+        .query_row(
+            &format!("SELECT id, chain_hash FROM {table} ORDER BY id DESC LIMIT 1"),
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(row.map(|(id, h)| (id, h.and_then(|h| h.try_into().ok()).unwrap_or([0; 32]))))
+}
+
+/// ホストに控えたチェーンの先頭 1 つ (`--chain-heads` の 1 行)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Anchor {
+    pub table: String,
+    pub id: i64,
+    pub hash: Hash,
+}
+
+/// `HEAD <表> <id> <64 桁の 16 進>` の行を読む。それ以外の行 (コメントなど) は飛ばす
+pub fn parse_anchors(text: &str) -> Vec<Anchor> {
+    text.lines()
+        .filter_map(|line| {
+            let mut it = line.split_whitespace();
+            if it.next()? != "HEAD" {
+                return None;
+            }
+            let table = it.next()?;
+            // 表の名前は SQL に入れるので、英数字と _ だけ
+            if !table
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                return None;
+            }
+            let id = it.next()?.parse().ok()?;
+            let hex = it.next()?;
+            if hex.len() != 64 {
+                return None;
+            }
+            let mut hash = [0u8; 32];
+            for (i, b) in hash.iter_mut().enumerate() {
+                *b = u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()?;
+            }
+            Some(Anchor {
+                table: table.to_string(),
+                id,
+                hash,
+            })
+        })
+        .collect()
+}
+
+/// 控えとの照合の結果
+#[derive(Debug, Default)]
+pub struct AnchorReport {
+    /// 今の DB の行と一致した控えの数
+    pub matched: u64,
+    /// 保持期間で消えた (検証の起点より前の) 控えの数
+    pub expired: u64,
+    /// 最初に食い違った控えの id と理由
+    pub broken: Option<(i64, String)>,
+}
+
+/// 控えた先頭が今の DB に同じハッシュで残っているか。チェーンは前の行をすべて含むので、
+/// 一致すればその行までは控えた時のまま。行が無ければ末尾を消したか古い DB に戻した、
+/// ハッシュが違えば行を書き換えてチェーンを計算し直した (鍵の無いチェーンだけでは見つけられない)
+pub fn check_anchors(
+    conn: &Connection,
+    table: &str,
+    verified: &VerifyReport,
+    anchors: &[&Anchor],
+) -> AnchorReport {
+    let mut report = AnchorReport::default();
+    for a in anchors {
+        if a.id <= verified.anchor_id {
+            report.expired += 1;
+            continue;
+        }
+        let stored: rusqlite::Result<Option<Option<Vec<u8>>>> = conn
+            .query_row(
+                &format!("SELECT chain_hash FROM {table} WHERE id = ?1"),
+                [a.id],
+                |r| r.get(0),
+            )
+            .optional();
+        let why = match stored {
+            Ok(Some(Some(h))) if h[..] == a.hash[..] => {
+                report.matched += 1;
+                continue;
+            }
+            Ok(Some(_)) => {
+                "the row differs from the one recorded on the host (rows were rewritten and the chain recomputed)"
+                    .to_string()
+            }
+            Ok(None) => format!(
+                "the row recorded on the host is missing (head is id {}: the tail was removed or the DB was rolled back)",
+                verified.head_id
+            ),
+            Err(e) => format!("cannot read the row: {e}"),
+        };
+        report.broken.get_or_insert((a.id, why));
+    }
+    report
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,5 +358,73 @@ mod tests {
         let d = link(&[0; 32], &[Value::Integer(0), Value::Null]);
         assert_ne!(a, b);
         assert_ne!(c, d);
+    }
+
+    /// 3 行のチェーンを持つ表 t を作る
+    fn sample() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(STATE_SCHEMA).unwrap();
+        c.execute_batch(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT, chain_hash BLOB);
+             INSERT INTO chain_state VALUES ('t', 0, zeroblob(32));",
+        )
+        .unwrap();
+        let mut prev = [0u8; 32];
+        for v in ["a", "b", "c"] {
+            prev = link(&prev, &[Value::Text(v.into())]);
+            c.execute(
+                "INSERT INTO t (v, chain_hash) VALUES (?1, ?2)",
+                params![v, &prev[..]],
+            )
+            .unwrap();
+        }
+        c
+    }
+
+    const SELECT: &str = "SELECT id, chain_hash, v FROM t WHERE id > ?1 ORDER BY id";
+
+    fn check(c: &Connection, anchors: &[Anchor]) -> AnchorReport {
+        let r = verify(c, "t", SELECT).unwrap();
+        check_anchors(c, "t", &r, &anchors.iter().collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn anchors_detect_rollback_and_recomputed_chain() {
+        let c = sample();
+        let (id, hash) = head(&c, "t").unwrap().unwrap();
+        assert_eq!(id, 3);
+        let text = format!(
+            "# 2026-12-05\nHEAD t 3 {}\nHEAD t;drop 1 {}\n",
+            hex(&hash),
+            hex(&hash)
+        );
+        let anchors = parse_anchors(&text);
+        assert_eq!(anchors.len(), 1, "表の名前が英数字でない行は読まない");
+        let ok = check(&c, &anchors);
+        assert_eq!((ok.matched, ok.broken.is_none()), (1, true));
+
+        // 末尾を消す (チェーンだけでは分からない)
+        c.execute("DELETE FROM t WHERE id = 3", []).unwrap();
+        assert!(verify(&c, "t", SELECT).unwrap().broken.is_none());
+        assert!(check(&c, &anchors).broken.unwrap().1.contains("missing"));
+
+        // 書き換えてチェーンを計算し直す (チェーンだけでは分からない)
+        let mut prev = link(&[0; 32], &[Value::Text("a".into())]);
+        for (id, v) in [(2, "B"), (3, "C")] {
+            prev = link(&prev, &[Value::Text(v.into())]);
+            c.execute(
+                "INSERT OR REPLACE INTO t (id, v, chain_hash) VALUES (?1, ?2, ?3)",
+                params![id, v, &prev[..]],
+            )
+            .unwrap();
+        }
+        assert!(verify(&c, "t", SELECT).unwrap().broken.is_none());
+        assert!(check(&c, &anchors).broken.unwrap().1.contains("rewritten"));
+
+        // 保持期間で消えた分は数えるだけ
+        c.execute("UPDATE chain_state SET anchor_id = 3", [])
+            .unwrap();
+        let r = check(&c, &anchors);
+        assert_eq!((r.expired, r.broken.is_none()), (1, true));
     }
 }

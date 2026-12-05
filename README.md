@@ -141,6 +141,8 @@ $exe = 'C:\Program Files\xtrace\xtrace-svc.exe'
 & $exe --show-peer example.com                  # 相手 (名前か IP) の DNS・持ち主・TLS 証明書・通信したプロセス
 & $exe --show-hashes 50           # hash.db の直近 50 件のハッシュの履歴とスキャンの進み具合を表示
 & $exe --verify                   # すべての DB のハッシュチェーンを検証 (改ざんがあれば BROKEN と終了コード 1)
+& $exe --verify --anchors FILE     # さらに、ほかのマシンに控えたチェーンの先頭と照合する (下の「改ざん検出」)
+& $exe --chain-heads               # 各チェーンの先頭 (HEAD <表> <id> <ハッシュ>)
 & $exe --quiet --duration 10      # コンソールで 10 秒記録 (サービスを止めてから。Ctrl+C でも終了)
 & $exe --file-events work --duration 10   # パスに "work" を含むファイル操作も画面に出す
 & $exe --reg-events XtraceTest --duration 10   # キー/値の名前に "XtraceTest" を含むレジストリ操作も画面に出す
@@ -579,7 +581,15 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 - 末尾の行をまとめて消されるとチェーンだけでは分からないので、各チェーンの先頭 (最新の id とハッシュ) を
   1 時間ごとと停止時にログ (`chain head id=... hash=...`) に出す。`--verify` の `head` と照合する
 - 導入前からある行 (移行した DB の既存行) は検証の対象外 (`after id N` の N より前)
-- DB を書き換えられる管理者がハッシュを計算し直せば通ってしまう (鍵を使わない)。ログを別の場所に送るなどで補う
+- DB を書き換えられる管理者がハッシュを計算し直せば通ってしまう (鍵を使わない)。ログも同じマシンにある。
+  そこで各チェーンの先頭を VM の外に控える: ホストの `.\scripts\chain-anchor.ps1` が VM で `xtrace-svc --chain-heads`
+  (`HEAD <表> <id> <ハッシュ>`) を実行し、`%USERPROFILE%\.xtrace\anchors\<VM>.txt` に足していく (定期的に実行する)。
+  `.\scripts\chain-anchor.ps1 -Check` はそれを VM に送って `xtrace-svc --verify --anchors <ファイル>` を実行し、
+  控えた id の行が今も同じハッシュかを確かめる。チェーンは前の行をすべて含むので、一致すればその行までは控えた時のまま。
+  行が無ければ「末尾を消したか古い DB に戻した」、ハッシュが違えば「書き換えてチェーンを計算し直した」として BROKEN (終了コード 1)。
+  保持期間で消えた行の控えは数えるだけ。控えた後に足された行は守れない (次の控えまで)
+- VM で試した結果: 15 のチェーンの控えが一致した。process.db のコピーの末尾 1000 行を消すと、チェーンだけの検証は OK のままだが、
+  控えとの照合は BROKEN (控えた id 45079 が無い) になった。書き換えてチェーンを計算し直す場合はホストのテストで確かめた
 
 ### ドライバの仕様メモ
 
