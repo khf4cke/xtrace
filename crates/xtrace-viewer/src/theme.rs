@@ -142,7 +142,7 @@ fn fonts() -> FontDefinitions {
     defs
 }
 
-fn bold_family() -> FontFamily {
+pub fn bold_family() -> FontFamily {
     FontFamily::Name("bold".into())
 }
 

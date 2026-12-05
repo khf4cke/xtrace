@@ -9,6 +9,7 @@
 mod data;
 mod diagram;
 mod graph;
+mod images;
 mod search;
 mod theme;
 mod timeline;
@@ -168,6 +169,8 @@ enum View {
     Timeline,
     /// 4 つの DB の横断検索
     Search,
+    /// 実行ファイル (イメージ) ごとの通信とプロセス
+    Images,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -281,6 +284,8 @@ struct App {
     /// 同じイメージのすべてのプロセスの通信 (プロセス数も)
     image_net: Option<(ImageKey, usize, Arc<Detail>)>,
     image_net_rx: Option<(ImageKey, usize, Receiver<Detail>)>,
+    /// 「イメージ」の画面
+    img: images::ImageState,
 }
 
 /// Ctrl+K の検索の窓: プロセスは打つたびに、他の DB は Enter で横断検索する
@@ -349,6 +354,7 @@ impl App {
             net_scope: NetScope::Process,
             image_net: None,
             image_net_rx: None,
+            img: images::ImageState::default(),
         };
         app.reload(None);
         app
@@ -701,6 +707,11 @@ impl App {
                 (View::Graph, "🔗", "親子関係の全体図"),
                 (View::Timeline, "📊", "時間軸"),
                 (View::Search, "🔍", "横断検索 (Ctrl+K でも開ける)"),
+                (
+                    View::Images,
+                    "📦",
+                    "イメージ: 実行ファイルごとのプロセスと通信",
+                ),
             ] {
                 if theme::icon_button(ui, icon, self.view == view, 38.0)
                     .on_hover_text(tip)
@@ -953,6 +964,7 @@ impl App {
             View::Graph => Some("親子関係の全体図"),
             View::Timeline => Some("時間軸"),
             View::Search => Some("横断検索"),
+            View::Images => None,
         };
         if let Some(t) = title {
             ui.heading(t);
@@ -963,6 +975,7 @@ impl App {
             View::Graph => self.graph_view(ui),
             View::Timeline => self.timeline_view(ui),
             View::Search => self.search_view(ui),
+            View::Images => self.image_view(ui),
         }
     }
 
@@ -1552,6 +1565,14 @@ impl App {
                 self.peer = None;
             }
             if self.net_scope == NetScope::Image {
+                if !p.image.is_empty()
+                    && ui
+                        .small_button("イメージの画面で開く")
+                        .on_hover_text("左端の「イメージ」で、この実行ファイルの通信とプロセスの一覧を見る")
+                        .clicked()
+                {
+                    self.open_image(&p.image);
+                }
                 ui.label(RichText::new(&p.image).monospace().weak())
                     .on_hover_text(
                         "表示期間内に、この実行ファイルで動いたすべてのプロセスの通信をまとめて出す \
@@ -1590,6 +1611,17 @@ impl App {
             d
         };
         let show_proc = self.net_scope == NetScope::Image;
+        let tag = if show_proc {
+            "all".to_owned()
+        } else {
+            p.pid.to_string()
+        };
+        self.net_lists(ui, d, show_proc, &p.name, &tag);
+    }
+
+    /// 通信の一覧 (相手ごと / 時系列)、Wireshark 用の書き出し、選んだ相手の詳しい情報。
+    /// `name` と `tag` は書き出すファイルの名前に使う
+    fn net_lists(&mut self, ui: &mut Ui, d: &Detail, show_proc: bool, name: &str, tag: &str) {
         let q = self.filter.to_lowercase();
         let keep = |s: &str| s.to_lowercase().contains(&q);
         let flows: Vec<&data::NetFlow> = d
@@ -1615,7 +1647,7 @@ impl App {
                      各通信の最初のパケットのコメントにプロセスと名前を入れる",
                 );
             if r.clicked() {
-                self.export_pcap(ui.ctx(), p, ids);
+                self.export_pcap(ui.ctx(), name, tag, ids);
             }
             if self.export_rx.is_some() {
                 ui.spinner();
@@ -1878,7 +1910,7 @@ impl App {
         }
     }
 
-    fn export_pcap(&mut self, ctx: &egui::Context, p: &data::Proc, ids: Vec<i64>) {
+    fn export_pcap(&mut self, ctx: &egui::Context, name: &str, tag: &str, ids: Vec<i64>) {
         let Some(snap) = &self.snap else { return };
         let db = snap.dir.join("network.db");
         let downloads = std::env::var_os("USERPROFILE")
@@ -1889,11 +1921,10 @@ impl App {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or_default();
-        let stem = p
-            .name
+        let stem = name
             .trim_end_matches(".exe")
             .replace(|c: char| !c.is_alphanumeric() && c != '-', "_");
-        let out = downloads.join(format!("xtrace-{stem}-{}-{stamp}.pcapng", p.pid));
+        let out = downloads.join(format!("xtrace-{stem}-{tag}-{stamp}.pcapng"));
         let (tx, rx) = channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -2879,7 +2910,13 @@ impl eframe::App for App {
             .resizable(true)
             .default_size(400.0)
             .min_size(300.0)
-            .show(ui, |ui| self.tree(ui));
+            .show(ui, |ui| {
+                if self.view == View::Images {
+                    self.image_list(ui);
+                } else {
+                    self.tree(ui);
+                }
+            });
         egui::CentralPanel::default()
             .frame(theme::central_frame(&ctx))
             .show(ui, |ui| self.central(ui));
