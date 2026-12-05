@@ -224,6 +224,50 @@ pub fn relock_driver() -> io::Result<()> {
     Ok(())
 }
 
+/// LSA の設定のキー (ログに出す NT パス)
+const LSA_KEY_NT: &str = r"\REGISTRY\MACHINE\SYSTEM\CurrentControlSet\Control\Lsa";
+
+/// LSA の保護 (lsass を PPL で動かす RunAsPPL) が有効か。読めなければ None
+pub fn lsa_protected() -> Option<bool> {
+    use windows_sys::Win32::System::Registry::{
+        HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW,
+    };
+    let key: Vec<u16> = r"SYSTEM\CurrentControlSet\Control\Lsa"
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let name: Vec<u16> = "RunAsPPL".encode_utf16().chain([0]).collect();
+    let mut value = 0u32;
+    let mut size = size_of::<u32>() as u32;
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            ptr::null_mut(),
+            (&raw mut value).cast(),
+            &mut size,
+        )
+    };
+    match rc {
+        0 => Some(value != 0),
+        2 => Some(false), // 値が無い = 既定 (無効)
+        _ => None,
+    }
+}
+
+/// サービスの起動時: LSA の保護が無いと、ドライバが守っている間 lsass はサービスのメモリに書けず、
+/// サービスの HTTPS (RDAP) が失敗するので知らせる
+pub fn warn_if_lsa_unprotected() {
+    if lsa_protected() == Some(false) {
+        crate::log!(
+            "warning: LSA protection is off ({LSA_KEY_NT} RunAsPPL); while the driver protects the service, \
+             HTTPS lookups (RDAP) fail. Set RunAsPPL = 1 and restart"
+        );
+    }
+}
+
 // ---- ホスト側 ------------------------------------------------------------------
 
 /// 秘密鍵の置き場所 (`%USERPROFILE%\.xtrace\unlock.key`、種 32 バイトの 16 進)

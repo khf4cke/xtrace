@@ -13,6 +13,7 @@ mod images;
 mod search;
 mod theme;
 mod timeline;
+mod verify;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -171,6 +172,8 @@ enum View {
     Search,
     /// 実行ファイル (イメージ) ごとの通信とプロセス
     Images,
+    /// ハッシュチェーンの検証 (改ざんの検出)
+    Verify,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -286,6 +289,8 @@ struct App {
     image_net_rx: Option<(ImageKey, usize, Receiver<Detail>)>,
     /// 「イメージ」の画面
     img: images::ImageState,
+    /// 「改ざんの検出」: 最後の検証の結果と、検証中の受け口
+    verify: verify::VerifyState,
     /// ファイルの中身の履歴の窓
     hash_hist: Option<data::HashHistory>,
 }
@@ -358,6 +363,7 @@ impl App {
             image_net_rx: None,
             img: images::ImageState::default(),
             hash_hist: None,
+            verify: Default::default(),
         };
         app.reload(None);
         app
@@ -715,6 +721,11 @@ impl App {
                     "📦",
                     "イメージ: 実行ファイルごとのプロセスと通信",
                 ),
+                (
+                    View::Verify,
+                    "🛡",
+                    "改ざんの検出: DB のハッシュチェーンを確かめる",
+                ),
             ] {
                 if theme::icon_button(ui, icon, self.view == view, 38.0)
                     .on_hover_text(tip)
@@ -968,6 +979,7 @@ impl App {
             View::Timeline => Some("時間軸"),
             View::Search => Some("横断検索"),
             View::Images => None,
+            View::Verify => Some("改ざんの検出"),
         };
         if let Some(t) = title {
             ui.heading(t);
@@ -979,6 +991,7 @@ impl App {
             View::Timeline => self.timeline_view(ui),
             View::Search => self.search_view(ui),
             View::Images => self.image_view(ui),
+            View::Verify => self.verify_view(ui),
         }
     }
 

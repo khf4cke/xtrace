@@ -573,6 +573,15 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     conn.execute_batch(&format!(
         "BEGIN; {add_columns} {SCHEMA} {VIEWS} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
     ))?;
+    // 開けない再解析ポイント (アプリ実行エイリアス) を失敗 (1920) から読まなかった扱い (-3) にした。
+    // 今の状態の表だけ直す (履歴の file_hashes はチェーンに入っているので書き換えない)
+    let n = conn.execute(
+        "UPDATE current_files SET error = ?1 WHERE error = ?2",
+        params![ERROR_REPARSE, ERROR_CANT_ACCESS_FILE],
+    )?;
+    if n > 0 {
+        crate::log!("hash: {n} unopenable reparse points are marked as not read");
+    }
     crate::chain::load(&conn, "file_hashes")?;
     Ok(conn)
 }

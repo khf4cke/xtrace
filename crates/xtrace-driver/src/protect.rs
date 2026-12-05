@@ -19,7 +19,7 @@ use core::{
 };
 
 use wdk_sys::{
-    _MODE, _OB_PREOP_CALLBACK_STATUS, HANDLE, KEY_QUERY_VALUE, KGUARDED_MUTEX, NTSTATUS,
+    _MODE, _OB_PREOP_CALLBACK_STATUS, BOOLEAN, HANDLE, KEY_QUERY_VALUE, KGUARDED_MUTEX, NTSTATUS,
     OB_CALLBACK_REGISTRATION, OB_FLT_REGISTRATION_VERSION, OB_OPERATION_HANDLE_CREATE,
     OB_OPERATION_HANDLE_DUPLICATE, OB_OPERATION_REGISTRATION, OB_PREOP_CALLBACK_STATUS,
     OBJ_CASE_INSENSITIVE, OBJ_KERNEL_HANDLE, OBJECT_ATTRIBUTES, PEPROCESS,
@@ -70,7 +70,9 @@ const PROCESS_STRIP: u32 =
 /// DIRECT_IMPERSONATION | SET_LIMITED_INFORMATION
 const THREAD_STRIP: u32 = 0x0001 | 0x0002 | 0x0010 | 0x0020 | 0x0080 | 0x0100 | 0x0200 | 0x0400;
 /// lsass からのハンドルには残す権限: VM_OPERATION | VM_WRITE | DUP_HANDLE。
-/// TLS (Schannel) などは LSA がクライアントのメモリに結果を書くので、外すと「セキュリティ パッケージがありません」で失敗する
+/// TLS (Schannel) などは LSA がクライアントのメモリに結果を書くので、外すと「セキュリティ パッケージがありません」で失敗する。
+/// lsass が PPL (LSA の保護、RunAsPPL) で動いている時だけ残す。保護されていない lsass には管理者がコードを入れられ、
+/// そこからサービスのメモリを書き換えられるため
 const LSASS_KEEP: u32 = 0x0008 | 0x0020 | 0x0040;
 
 /// `ExGetPreviousMode` / `RequestorMode` の UserMode
@@ -155,9 +157,19 @@ unsafe fn process_is_service(process: PEPROCESS) -> bool {
     unsafe { process_image_is(process, is_service_image) }
 }
 
-/// いまのプロセスが lsass.exe か (PASSIVE_LEVEL)。一度見つけたら pid を覚える
-unsafe fn current_is_lsass() -> bool {
+unsafe extern "C" {
+    /// プロセスが PPL (保護されたプロセス・ライト) か。ntoskrnl が出している (ntddk.h には無い)
+    fn PsIsProtectedProcessLight(process: PEPROCESS) -> BOOLEAN;
+}
+
+/// いまのプロセスが PPL で動いている lsass.exe か (PASSIVE_LEVEL)。一度見つけたら pid を覚える
+unsafe fn current_is_protected_lsass() -> bool {
     let pid = handle_to_u32(unsafe { PsGetCurrentProcessId() });
+    unsafe { PsIsProtectedProcessLight(IoGetCurrentProcess()) != 0 && current_is_lsass(pid) }
+}
+
+/// いまのプロセス (pid) が lsass.exe か (PASSIVE_LEVEL)。一度見つけたら pid を覚える
+unsafe fn current_is_lsass(pid: u32) -> bool {
     match LSASS_PID.load(Ordering::Relaxed) {
         0 => {
             let yes = unsafe { process_image_is(IoGetCurrentProcess(), is_lsass_image) };
@@ -233,7 +245,7 @@ unsafe extern "C" fn pre_handle(
             return OK;
         }
         let strip = if is_process {
-            if current_is_lsass() {
+            if current_is_protected_lsass() {
                 PROCESS_STRIP & !LSASS_KEEP
             } else {
                 PROCESS_STRIP

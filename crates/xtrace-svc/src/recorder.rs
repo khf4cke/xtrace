@@ -150,6 +150,18 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
             .unwrap_or_default()
     );
 
+    // 自分の DB のチェーンを定期的に確かめる (起動 10 分後と、その後 24 時間ごと)
+    let self_check = crate::selfcheck::SelfCheck::start(crate::selfcheck::targets(
+        &opts.db,
+        opts.file_db.as_deref(),
+        opts.reg_db.as_deref(),
+        opts.image_db.as_deref(),
+        opts.net_db.as_deref(),
+        opts.hash_db.as_deref(),
+    ))
+    .inspect_err(|e| log!("chain check: failed to start: {e}"))
+    .ok();
+
     let start = Instant::now();
     let mut buf = device::EventBuffer::new(64);
     let mut file_buf = device::EventBuffer::new(256);
@@ -429,6 +441,10 @@ pub fn run(opts: &RunOptions, stop: &AtomicBool) -> Result<(), String> {
         );
     }
 
+    // 検証中なら中断する (読み取り専用なので書き込みは待たせない)
+    if let Some(c) = self_check {
+        c.stop();
+    }
     // デバイスを先に閉じてから DB を閉じる
     drop(device);
     // 名前解決の受信を止める (network.db への送り口を閉じる)

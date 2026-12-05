@@ -895,7 +895,7 @@ const HASH_WINDOW: i64 = 120 * 10_000_000;
 #[derive(Debug, Clone)]
 pub struct FileHash {
     pub sha256: Option<String>,
-    /// 読めなかった時の Win32 エラー (-1 はクラウドのファイルなので読まなかった)
+    /// 読めなかった時の Win32 エラー (-1 はクラウドのファイル、-3 はアプリ実行エイリアスなので読まなかった)
     pub error: Option<i64>,
     pub size: Option<i64>,
     /// 記録した時刻 (ローカル)
@@ -915,6 +915,8 @@ impl FileHash {
             _ if self.gone => "(削除済み)".into(),
             (Some(s), _) => s.clone(),
             (None, Some(-1)) => "(クラウドのファイル: 読んでいない)".into(),
+            // 1920 は -3 にする前の記録 (履歴の行はチェーンに入っているので書き換えない)
+            (None, Some(-3 | 1920)) => "(アプリ実行エイリアスなど: 読んでいない)".into(),
             (None, Some(32)) => "(使用中で読めない)".into(),
             (None, Some(e)) => format!("(読めない: エラー {e})"),
             (None, None) => "-".into(),

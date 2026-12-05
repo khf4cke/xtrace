@@ -87,6 +87,7 @@ fn run_service() -> windows_service::Result<()> {
     let mut accept_stop = !crate::unlock::driver_enforcing();
     status.set_service_status(running(accept_stop))?;
     log!("service started");
+    crate::unlock::warn_if_lsa_unprotected();
 
     // 守りの見張り: ドライバの守りが変わったら、STOP を受け付けるかを報告し直す
     let watcher = {

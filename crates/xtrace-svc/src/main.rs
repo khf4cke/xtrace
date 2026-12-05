@@ -18,6 +18,7 @@ mod peers;
 mod recorder;
 mod regdb;
 mod regval;
+mod selfcheck;
 mod service;
 mod sign;
 mod slow;
@@ -286,84 +287,25 @@ fn main() {
             }
         }
         Command::Verify(_) | Command::ChainHeads => {
-            let targets = {
-                let net = args
-                    .net_db
-                    .clone()
-                    .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB));
-                let mut v = vec![
-                    (db.clone(), "process_events", db::VERIFY_SELECT),
-                    (
-                        args.file_db
-                            .clone()
-                            .unwrap_or_else(|| PathBuf::from(DEFAULT_FILE_DB)),
-                        "file_events",
-                        filedb::VERIFY_SELECT,
-                    ),
-                    (
-                        args.reg_db
-                            .clone()
-                            .unwrap_or_else(|| PathBuf::from(DEFAULT_REG_DB)),
-                        "reg_events",
-                        regdb::VERIFY_SELECT,
-                    ),
-                    (
-                        args.image_db
-                            .clone()
-                            .unwrap_or_else(|| PathBuf::from(DEFAULT_IMAGE_DB)),
-                        "image_loads",
-                        imagedb::VERIFY_SELECT,
-                    ),
-                    (
-                        args.net_db
-                            .clone()
-                            .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB)),
-                        "flows",
-                        netdb::VERIFY_SELECT,
-                    ),
-                    (
-                        args.net_db
-                            .clone()
-                            .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB)),
-                        "dns_queries",
-                        netdb::DNS_VERIFY_SELECT,
-                    ),
-                    (
-                        args.net_db
-                            .clone()
-                            .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB)),
-                        "flow_data",
-                        netdb::DATA_VERIFY_SELECT,
-                    ),
-                    (
-                        args.net_db
-                            .clone()
-                            .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB)),
-                        "flow_ends",
-                        netdb::END_VERIFY_SELECT,
-                    ),
-                    (
-                        args.net_db
-                            .clone()
-                            .unwrap_or_else(|| PathBuf::from(DEFAULT_NET_DB)),
-                        "packets",
-                        netdb::PACKET_VERIFY_SELECT,
-                    ),
-                ];
-                v.push((
-                    args.hash_db
-                        .clone()
-                        .unwrap_or_else(|| PathBuf::from(DEFAULT_HASH_DB)),
-                    "file_hashes",
-                    hashdb::VERIFY_SELECT,
-                ));
-                v.extend(
-                    netdb::PEER_VERIFY
-                        .iter()
-                        .map(|(t, s)| (net.clone(), *t, *s)),
-                );
-                v
+            // --no-*-db で外した DB は確かめない (ビューアが DB のコピーのフォルダだけを確かめる時など)
+            let or = |no: bool, p: &Option<PathBuf>, d: &str| {
+                (!no).then(|| p.clone().unwrap_or_else(|| PathBuf::from(d)))
             };
+            let (file, reg, image, net, hash) = (
+                or(args.no_file_db, &args.file_db, DEFAULT_FILE_DB),
+                or(args.no_reg_db, &args.reg_db, DEFAULT_REG_DB),
+                or(args.no_image_db, &args.image_db, DEFAULT_IMAGE_DB),
+                or(args.no_net_db, &args.net_db, DEFAULT_NET_DB),
+                or(args.no_hash_db, &args.hash_db, DEFAULT_HASH_DB),
+            );
+            let targets = selfcheck::targets(
+                &db,
+                file.as_deref(),
+                reg.as_deref(),
+                image.as_deref(),
+                net.as_deref(),
+                hash.as_deref(),
+            );
             match &args.command {
                 Command::Verify(anchors) => verify_all(&targets, anchors.as_deref()),
                 _ => chain_heads(&targets),
