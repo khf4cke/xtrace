@@ -39,7 +39,7 @@ Windows のプロセス起動/終了をカーネルドライバで捕捉し、SQ
 - [x] R3: `registry.db` に保存 (プロセスへの紐付け、キーは NT パスのまま、値のデータは BLOB + 読める形の `value` 列、保持期間 7 日)、`--show-reg`
 - [x] R5: Driver Verifier (standard) で負荷・アンロード/ロードを通す
 - [x] R6: オーバーヘッド測定・30 分の長時間テスト・バックグラウンド量の測定
-- [x] 補強 (プロトコル v5, fileops.db v4, registry.db v2, proclog.db v3):
+- [x] 補強 (プロトコル v5, fileops.db v4, registry.db v2, process.db v3):
   - ファイル: ファイル ID (名前変更・移動・ハードリンクをまたいで同じファイルを追える)、属性/タイムスタンプ変更、
     サイズ変更 (切り詰め)、ハードリンク作成、セキュリティ (ACL) 変更、メモリマップ経由の書き込み、削除の取り消し、
     アクセス拒否された作成/オープン
@@ -105,10 +105,6 @@ xtrace-0.1.0\
 - アンインストールは「アプリと機能」から。サービス・ドライバ・テスト証明書を外し、DB とログ (`C:\ProgramData\xtrace`) は残す
 - サイレント: `xtrace-setup-<ver>.exe /VERYSILENT /SUPPRESSMSGBOXES` (テスト署名モードが有効なマシンのみ)
 - 処理ログ: `%TEMP%\xtrace-setup.log` (実行したユーザーの TEMP)
-- 旧名 proclog から上げる場合: 旧サービス `ProcLogSvc`・旧ドライバ `ProcLog`・旧テスト証明書・
-  `C:\Program Files\proclog`・スタートメニューの「proclog ビューア」を外し、`C:\ProgramData\proclog` を
-  `C:\ProgramData\xtrace` に移す (zip 版の `install.ps1` も同じ)。DB のファイル名 (`proclog.db` など) は変えず、
-  ハッシュチェーンもそのまま続く。`proclog-svc.log` は `xtrace-svc.log` に名前を変えて引き継ぐ
 
 ### zip 版 (管理者 PowerShell)
 
@@ -147,7 +143,7 @@ $exe = 'C:\Program Files\xtrace\xtrace-svc.exe'
 & $exe --net-events 443 --duration 10      # 行に "443" を含む通信 (と DNS の問い合わせ、中身の受信) も画面に出す
 ```
 
-既定の DB は `C:\ProgramData\xtrace\proclog.db` (プロセス)、`C:\ProgramData\xtrace\fileops.db` (ファイル操作)、
+既定の DB は `C:\ProgramData\xtrace\process.db` (プロセス)、`C:\ProgramData\xtrace\fileops.db` (ファイル操作)、
 `C:\ProgramData\xtrace\registry.db` (レジストリ操作)、`C:\ProgramData\xtrace\images.db` (イメージの読み込み)、
 `C:\ProgramData\xtrace\network.db` (通信と DNS)。
 `--db` / `--file-db PATH` / `--no-file-db` / `--file-retention-days N` (既定 7、0 で消さない) /
@@ -237,7 +233,7 @@ DB は読み取り専用で開くので、サービスが動いたままでよ�
   (ファイル・レジストリ・DLL・通信) をその対象で絞り込んで出す。VM の DB (fileops 1.26M 行、registry 0.7M 行) の全期間で 1 秒前後
 - 5 つの DB は (pid, 開始時刻) でつなぐ。サービスより前から動いていたプロセスは fileops.db / registry.db / images.db / network.db の
   記録から作るので親は分からない (ツリーの根に並ぶ)。OS に照会した開始時刻は起動通知の時刻と数ミリ秒ずれるので、
-  同じ pid で 1 秒以内なら proclog.db のプロセスと同じものとみなす
+  同じ pid で 1 秒以内なら process.db のプロセスと同じものとみなす
 - 画面の時刻はすべて OS のタイムゾーンでのローカル時刻 (DB には UTC の FILETIME で入っていて、表示する時に直す)。
   別の PC からコピーした DB も、ビューアを動かしている PC のタイムゾーンで出す。
   `xtrace-svc --show*` など、サービスのコマンドの出力は UTC (末尾に Z)
@@ -282,7 +278,7 @@ DB は読み取り専用で開くので、サービスが動いたままでよ�
 
 | テーブル / ビュー | 内容 |
 |---|---|
-| `sessions` | proclog.db と同じ。加えて `app_dropped` (書き込みが追いつかずアプリ側で捨てた数) |
+| `sessions` | process.db と同じ。加えて `app_dropped` (書き込みが追いつかずアプリ側で捨てた数) |
 | `processes` | ファイルを操作したプロセス。`pid` + `start_time` で一意、`image_path`、`last_seen` |
 | `paths` | パス文字列 (1 つにつき 1 行)。`file_events` は `path_id` / `new_path_id` で参照する |
 | `volumes` | ボリュームのデバイス名とドライブ文字の対応 (`\Device\HarddiskVolume2` → `C:`)。起動時と 1 時間ごとに更新 |
@@ -307,9 +303,9 @@ DB は読み取り専用で開くので、サービスが動いたままでよ�
 - スキーマ v1, v2 (検証中の版) の fileops.db は起動時に作り直す (中身は捨てる)。v3 は列を足して v4 にする (中身は残る)
 - write はハンドルを閉じた時に 1 行 (回数とバイト数の合計)。`del` などの削除は delete op ではなく
   create 行の `flags & 8` (delete-on-close) で表れることがある (`file_ops.delete_on_close`)
-- `processes.source` 1 = ドライバの起動通知で知ったプロセス。この場合 `start_time` は proclog.db の起動行の `timestamp` と同じ値:
+- `processes.source` 1 = ドライバの起動通知で知ったプロセス。この場合 `start_time` は process.db の起動行の `timestamp` と同じ値:
   ```sql
-  ATTACH 'C:\ProgramData\xtrace\proclog.db' AS p;
+  ATTACH 'C:\ProgramData\xtrace\process.db' AS p;
   SELECT f.*, c.command_line FROM file_events f
     JOIN processes pr ON pr.id = f.process_id
     JOIN p.process_events c ON c.kind = 1 AND c.pid = pr.pid AND c.timestamp = pr.start_time;
@@ -337,7 +333,7 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 |---|---|
 | `reg_events` | 1 操作 1 行。`op` (1 create_key / 2 set_value / 3 delete_key / 4 delete_value / 5 rename_key)、`key_id`、`new_key_id` (rename_key の変更後のキー)、`value_name`、`value_type`、`data` (BLOB, 1MB で切り詰め)、`data_size` (元のサイズ)、`value` (文字列型はそのまま・MULTI_SZ は改行区切り、数値型は 10 進)、`old_value_type` / `old_data` / `old_data_size` / `old_value` (上書き・削除で消えた前の値)、`status`、`flags`、`chain_hash` |
 | `keys` | キーの NT パス (`\REGISTRY\MACHINE\...`, `\REGISTRY\USER\<SID>\...`)。1 回だけ保存して id で参照 |
-| `processes` | 操作したプロセス (fileops.db と同じ。`pid` + `start_time` で proclog.db の `process_events` と結合できる) |
+| `processes` | 操作したプロセス (fileops.db と同じ。`pid` + `start_time` で process.db の `process_events` と結合できる) |
 | `sessions` / `drop_stats` | 実行ごとの記録とドロップ数 |
 | `reg_ops` (ビュー) | `time_utc`、`op` 名、`process`、`key`、`value_type` 名などを結合して読みやすくしたもの |
 
@@ -363,7 +359,7 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 | `image_ops` (ビュー) | `time_utc`、`process`、`path`、`dos_path`、`sha256`、`signer`、`sign_status` (valid / untrusted / none / unreadable)、`sign_kind`、`kernel`、`signature` (unchecked / unsigned / authenticode / microsoft / windows など)、`signature_type` |
 
 - カーネルのイメージ (ドライバ) は pid 0 で届くので System (pid 4) に紐付ける
-- SHA-256 はサイズと更新時刻が同じならキャッシュを使う (proclog.db の実行ファイルのハッシュと同じ仕組み)
+- SHA-256 はサイズと更新時刻が同じならキャッシュを使う (process.db の実行ファイルのハッシュと同じ仕組み)
 - デジタル署名はサービスが `WinVerifyTrust` で調べる。埋め込みの署名 (Authenticode) を先に見て、無ければ Windows のカタログ
   (`CryptCATAdmin*`、SHA-256 → SHA-1 の順) から探す。Windows 付属の DLL の多くはカタログ署名。失効は確かめない (ネットワークに出ないため)。
   署名者は署名に使った証明書のサブジェクトの表示名 (`Microsoft Windows`、`Microsoft Corporation` など)
@@ -564,7 +560,7 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
   サービスのメモリは SQLite キャッシュ (32MB) とパスのキャッシュ (5 万件) が埋まるまで増える (30 分で 45MB)
 - 保持期間: 約 45 万行を 8 日前にずらして起動 → 起動時に削除され、使われなくなったパス・プロセスも消え、
   ファイルは 159MB → 53MB に縮んだ (修正前は `incremental_vacuum` が 1 ページ分しか動いておらず縮まなかった)
-- proclog.db との結合: ドライバの起動通知で知ったプロセス 373 件すべてが `process_events` の起動行と一致
+- process.db との結合: ドライバの起動通知で知ったプロセス 373 件すべてが `process_events` の起動行と一致
 - 停止時は溜まった分を書き終えるまで待つ (上記負荷の直後で 21 秒)
 
 ### テスト結果 (補強, Win10 22H2 VM)
@@ -614,7 +610,7 @@ DebugView (Sysinternals, Capture Kernel) には DriverEntry / unload の行だ�
 - 何もしない 40 分 (ログオンなし):
   - 非ページプール (プールタグ `PLog`、今の `XTrc`): 2000 ハンドルを開いた間は 2069 件まで増え、閉じてから 8 分で 70 件 (約 10KB) に戻った。
     その後 30 分以上 70～72 件で横ばいで、リークはない
-  - DB の増え方: registry.db 毎分 345 行・74KB、fileops.db 毎分 235 行・34KB、proclog.db 毎分 17 行。
+  - DB の増え方: registry.db 毎分 345 行・74KB、fileops.db 毎分 235 行・34KB、process.db 毎分 17 行。
     保持期間 7 日で registry.db 約 0.74GB、fileops.db 約 0.34GB
 
 ### テスト結果 (コードレビューの修正, Win10 22H2 VM)

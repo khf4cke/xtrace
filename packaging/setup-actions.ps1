@@ -15,7 +15,7 @@ try {
     switch ($Action) {
         'Check' { if (-not (Test-TestSigning)) { $code = 2 } }
         # ファイルを置き換える前に、exe を掴んでいるサービスを止めて外す
-        'Prepare' { Remove-LegacyProcLog; Remove-XTraceService }
+        'Prepare' { Remove-XTraceService }
         'Install' {
             Set-TestCertTrust (Join-Path $InstallDir 'XTraceTestCert.cer')
             Remove-XTraceService

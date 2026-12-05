@@ -1,8 +1,8 @@
-//! 4 つの DB (proclog.db / fileops.db / registry.db / images.db) を読み取り専用で開いて、
+//! 4 つの DB (process.db / fileops.db / registry.db / images.db) を読み取り専用で開いて、
 //! プロセスの親子ツリーと、各プロセスが操作したファイル・レジストリ、読み込んだ DLL をまとめる。
 //!
 //! プロセスは (pid, 開始時刻 FILETIME) で一意。fileops.db / registry.db の `processes.start_time` は
-//! proclog.db の create 行の `timestamp` と同じ値なので、これで 3 つをつなぐ。
+//! process.db の create 行の `timestamp` と同じ値なので、これで 3 つをつなぐ。
 
 use std::{
     collections::HashMap,
@@ -48,7 +48,7 @@ fn local_time(col: &str, with_ms: bool) -> String {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum Origin {
-    /// proclog.db に起動の記録がある
+    /// process.db に起動の記録がある
     Logged,
     /// サービスより前から動いていた (fileops/registry 側で OS に照会した)
     Earlier,
@@ -76,7 +76,7 @@ pub struct Proc {
     pub origin: Origin,
     /// 表示期間の外にいた親 (子をつなぐために読み足した)
     pub context: bool,
-    /// proclog.db の sessions.id (起動の記録を書いたセッション)。記録が無ければ 0
+    /// process.db の sessions.id (起動の記録を書いたセッション)。記録が無ければ 0
     pub session: i64,
     /// まだ動いている (終了の記録が無く、今の起動以降 / 最新のセッションで起動した)
     pub alive: bool,
@@ -185,7 +185,7 @@ struct AliveRule {
     boot: Option<i64>,
     /// `boot` が OS から取ったもの (この PC の DB)
     local: bool,
-    /// proclog.db の最新のセッション
+    /// process.db の最新のセッション
     latest_session: i64,
 }
 
@@ -279,12 +279,12 @@ pub fn load(dir: &Path, from: Option<i64>) -> Snapshot {
         local: false,
         latest_session: 0,
     };
-    match open(&dir.join("proclog.db")).and_then(|c| {
+    match open(&dir.join("process.db")).and_then(|c| {
         rule = AliveRule::read(&c)?;
         load_processes(&c, from, rule.boot, &mut snap, &mut index)
     }) {
         Ok(()) => {}
-        Err(e) => snap.warnings.push(format!("proclog.db: {e}")),
+        Err(e) => snap.warnings.push(format!("process.db: {e}")),
     }
     snap.alive_basis = rule.basis();
     for (file, kind) in [
@@ -304,7 +304,7 @@ pub fn load(dir: &Path, from: Option<i64>) -> Snapshot {
         }
     }
     // 親が表示期間より前に起動していた場合、親を読み足す (ツリーが途切れないように)
-    if let Ok(c) = open(&dir.join("proclog.db")) {
+    if let Ok(c) = open(&dir.join("process.db")) {
         link(&mut snap.procs);
         for _ in 0..16 {
             if add_missing_parents(&c, &mut snap, &mut index).unwrap_or(0) == 0 {
@@ -387,7 +387,7 @@ enum Kind {
 /// OS に照会した開始時刻と起動通知の時刻を同じプロセスとみなす差 (1 秒)
 const SAME_START: i64 = FILETIME_SEC;
 
-/// 表示期間に操作したプロセスごとの件数。proclog.db に無いプロセス (サービスより前から動いていた) も足す
+/// 表示期間に操作したプロセスごとの件数。process.db に無いプロセス (サービスより前から動いていた) も足す
 fn load_activity(
     c: &Connection,
     kind: Kind,
@@ -524,7 +524,7 @@ fn link(procs: &mut [Proc]) {
     }
 }
 
-/// 親の見つからないプロセスについて、proclog.db から親の起動記録を読み足す。足した数を返す
+/// 親の見つからないプロセスについて、process.db から親の起動記録を読み足す。足した数を返す
 fn add_missing_parents(
     c: &Connection,
     snap: &mut Snapshot,

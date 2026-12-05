@@ -53,49 +53,6 @@ function Remove-XTraceDriver {
     }
 }
 
-# 旧名 proclog の版を外し、データのフォルダを移す (DB のファイル名は proclog.db などのまま)。
-# 何度呼んでもよい。ハッシュチェーンは名前に依存しないので、移した DB はそのまま --verify できる
-function Remove-LegacyProcLog {
-    foreach ($n in 'ProcLogSvc', 'ProcLog') {
-        if (Get-Service $n -ErrorAction SilentlyContinue) { Wait-Stopped $n }
-    }
-    if (Get-Service 'ProcLogSvc' -ErrorAction SilentlyContinue) {
-        sc.exe delete ProcLogSvc | Out-Null
-        Write-Host 'Removed legacy service ProcLogSvc'
-    }
-    Get-WindowsDriver -Online |
-        Where-Object { $_.OriginalFileName -like '*\proclog_driver.inf' } |
-        ForEach-Object { Invoke-Native pnputil.exe /delete-driver $_.Driver /uninstall /force }
-    if (Get-Service 'ProcLog' -ErrorAction SilentlyContinue) {
-        sc.exe delete ProcLog | Out-Null
-        Write-Host 'Removed legacy driver service ProcLog'
-    }
-    # 旧名のテスト証明書
-    foreach ($store in 'Root', 'TrustedPublisher') {
-        Get-ChildItem "Cert:\LocalMachine\$store" |
-            Where-Object { $_.Subject -eq 'CN=ProcLog Test Cert' } |
-            ForEach-Object { Remove-Item $_.PSPath; Write-Host "Removed legacy certificate from LocalMachine\$store" }
-    }
-    # データ (DB・ログ)。ログは --verify で末尾の確認に使うので名前を合わせて引き継ぐ
-    $old = Join-Path $env:ProgramData 'proclog'
-    if (Test-Path $old) {
-        if (Test-Path $DataDir) {
-            Write-Host "WARNING: both $old and $DataDir exist; leaving $old as is"
-        } else {
-            Move-Item $old $DataDir
-            foreach ($s in '', '.old') {
-                $log = Join-Path $DataDir "proclog-svc.log$s"
-                if (Test-Path $log) { Rename-Item $log "xtrace-svc.log$s" }
-            }
-            Write-Host "Moved $old to $DataDir"
-        }
-    }
-    # 旧名のプログラムのフォルダ (古い開発版の C:\proclog も)
-    foreach ($d in (Join-Path $env:ProgramFiles 'proclog'), 'C:\proclog') {
-        if (Test-Path $d) { Remove-Item $d -Recurse -Force; Write-Host "Removed $d" }
-    }
-}
-
 # テスト証明書を LocalMachine の Root / TrustedPublisher に登録 (または削除) する
 function Set-TestCertTrust([string]$cerPath, [switch]$Remove) {
     $cer = New-Object Security.Cryptography.X509Certificates.X509Certificate2 $cerPath

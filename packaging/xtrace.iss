@@ -9,7 +9,7 @@ AppVerName=xtrace {#AppVersion}
 AppPublisher=xtrace
 ; スクリプトは C:\Program Files\xtrace 固定を前提にしているので場所は選ばせない
 DefaultDirName={autopf}\xtrace
-; 旧名 proclog の版から上げるとき (AppId は同じ) も前のフォルダを使わない
+; 前の版が別の場所に入っていても、そこは使わない
 UsePreviousAppDir=no
 DisableDirPage=yes
 DisableProgramGroupPage=yes
@@ -39,9 +39,8 @@ Source: "{#StageDir}\symbols\*"; DestDir: "{app}\symbols"; Flags: ignoreversion
 Source: "{#StageDir}\common.ps1"; DestDir: "{app}\setup"; Flags: ignoreversion
 Source: "{#StageDir}\setup-actions.ps1"; DestDir: "{app}\setup"; Flags: ignoreversion
 
-; 前の名前のビューア (proclog のフォルダとサービスは setup-actions.ps1 の Prepare で外す)
+; 前の名前のビューア
 [InstallDelete]
-Type: files; Name: "{autoprograms}\proclog ビューア.lnk"
 Type: files; Name: "{autoprograms}\xtrace ビューア.lnk"
 Type: files; Name: "{app}\xtrace-gui.exe"
 

@@ -1,7 +1,7 @@
 ﻿<#
 .SYNOPSIS
   [管理者] xtrace をインストール/更新する。ドライバは Driver Store 経由、サービスは Program Files に配置。
-  例: .\install.ps1 [-DbPath D:\logs\proclog.db] [-EnableTestSigning]
+  例: .\install.ps1 [-DbPath D:\logs\process.db] [-EnableTestSigning]
 #>
 [CmdletBinding()]
 param(
@@ -27,7 +27,6 @@ if (-not (Test-TestSigning)) {
 Set-TestCertTrust (Join-Path $PSScriptRoot 'XTraceTestCert.cer')
 
 # 既存のものを止めて外す (旧バージョン・sc create で作った開発版も含む)
-Remove-LegacyProcLog
 Remove-XTraceService
 Remove-XTraceDriver
 

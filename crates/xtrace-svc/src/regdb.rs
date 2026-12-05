@@ -64,11 +64,11 @@ CREATE TABLE IF NOT EXISTS sessions (
     app_dropped       INTEGER NOT NULL DEFAULT 0  -- 書き込みが追いつかずアプリ側で捨てた数
 );
 
--- レジストリを操作したプロセス。pid + start_time で一意 (proclog.db の process_events と結合できる)
+-- レジストリを操作したプロセス。pid + start_time で一意 (process.db の process_events と結合できる)
 CREATE TABLE IF NOT EXISTS processes (
     id          INTEGER PRIMARY KEY,
     pid         INTEGER NOT NULL,
-    start_time  INTEGER NOT NULL,   -- source=1: proclog.db の create.timestamp と同じ値
+    start_time  INTEGER NOT NULL,   -- source=1: process.db の create.timestamp と同じ値
     start_utc   TEXT    NOT NULL,
     image_path  TEXT,               -- NT パス
     source      INTEGER NOT NULL,   -- 1 = ドライバの起動通知, 2 = 起動済みプロセスを照会, 0 = 不明

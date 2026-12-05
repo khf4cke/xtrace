@@ -255,7 +255,7 @@ pub fn search(dir: &Path, snap: &Snapshot, query: &str, scope: Scope) -> Results
         }
     };
     if scope.processes {
-        run("proclog.db", &|c, r| processes(c, snap, from, q, r));
+        run("process.db", &|c, r| processes(c, snap, from, q, r));
     }
     if scope.files {
         run("fileops.db", &|c, r| files(c, &map, from, q, r));
